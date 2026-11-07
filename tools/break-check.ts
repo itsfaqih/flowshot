@@ -101,6 +101,15 @@ const breaks: readonly Break[] = [
     testName: "leaves the session running",
   },
   {
+    name: "--version alone prints usage",
+    file: "packages/flowshot/src/cli.ts",
+    find: "if (values.version === true) {",
+    replace: "if (values.version === true && command !== undefined) {",
+    project: "integration",
+    testFile: "src/cli.int.test.ts",
+    testName: "prints the package version",
+  },
+  {
     name: "the search box ignores the query",
     file: "apps/viewer/src/lib/manifest.ts",
     find: 'matchesQuery(screen, search.q ?? "")',

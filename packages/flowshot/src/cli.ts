@@ -143,14 +143,14 @@ const main = async (argv: readonly string[]): Promise<void> => {
 
   const [command, target] = positionals;
 
-  if (values.help === true || command === undefined) {
-    process.stdout.write(usage);
+  if (values.version === true) {
+    process.stdout.write(`${pkg.version}\n`);
 
     return;
   }
 
-  if (values.version === true) {
-    process.stdout.write(`${pkg.version}\n`);
+  if (values.help === true || command === undefined) {
+    process.stdout.write(usage);
 
     return;
   }
