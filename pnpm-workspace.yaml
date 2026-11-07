@@ -1,0 +1,30 @@
+packages:
+  - packages/*
+  - apps/*
+allowBuilds:
+  agent-browser: true
+  lefthook: false
+catalog:
+  "@types/node": 24.19.2
+  "@playwright/test": 1.65.0
+  playwright-core: 1.65.0
+  fast-check: 4.10.2
+  zod: 4.6.7
+  vite: npm:@voidzero-dev/vite-plus-core@1.5.0
+  vite-plus: 1.5.0
+minimumReleaseAgeExclude:
+  - "@tsrs/darwin-arm64@0.23.0-ts7.1.0-beta"
+  - "@tsrs/darwin-x64@0.23.0-ts7.1.0-beta"
+  - "@tsrs/linux-arm64-gnu@0.23.0-ts7.1.0-beta"
+  - "@tsrs/linux-arm64-musl@0.23.0-ts7.1.0-beta"
+  - "@tsrs/linux-x64-gnu@0.23.0-ts7.1.0-beta"
+  - "@tsrs/linux-x64-musl@0.23.0-ts7.1.0-beta"
+  - "@tsrs/win32-x64@0.23.0-ts7.1.0-beta"
+  - tsrs@0.23.0-ts7.1.0-beta
+overrides:
+  vite@*: "catalog:"
+peerDependencyRules:
+  allowAny:
+    - vite
+  allowedVersions:
+    vite: "*"
