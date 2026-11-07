@@ -61,6 +61,7 @@ describe("MCP server", () => {
     const listed = textOf(await call("list_screens", {}));
     const id = /^- (\S+) \/ /m.exec(listed)?.[1];
     expect(id).toBeDefined();
+    expect(listed).toContain(`(page, reached from ${id ?? ""} via link "Products";`);
 
     const screen = await call("get_screen", { id: id ?? "" });
     expect(screen.content).toContainEqual(

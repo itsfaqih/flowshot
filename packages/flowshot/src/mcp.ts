@@ -58,12 +58,12 @@ const failure = (body: string): CallToolResult => ({ ...text(body), isError: tru
 const summary = (screen: Screen): string => {
   const unvisited = screen.examples.filter((example) => !example.visited).length;
 
-  const kind =
-    screen.kind === "state"
-      ? `state of ${screen.parentId} via ${formatTrigger(screen.trigger)}`
-      : "page";
+  const reached =
+    screen.reachedFrom === null
+      ? "start"
+      : `reached from ${screen.reachedFrom.screenId} via ${formatTrigger(screen.reachedFrom.trigger)}`;
 
-  return `- ${screen.id} ${screen.urlPattern} "${screen.title}" (${kind}; ${screen.examples.length} URLs, ${unvisited} matched without loading)`;
+  return `- ${screen.id} ${screen.urlPattern} "${screen.title}" (${screen.kind}, ${reached}; ${screen.examples.length} URLs, ${unvisited} matched without loading)`;
 };
 
 const describeManifest = (manifest: Manifest, dir: string): string =>

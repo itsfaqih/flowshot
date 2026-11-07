@@ -1,7 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { Manifest, manifestFileName } from "./manifest.ts";
+import { Manifest, manifestFileName, manifestVersion } from "./manifest.ts";
+
+const Versioned = z.object({ version: z.number() });
 
 export type ManifestRead =
   | { readonly kind: "ok"; readonly manifest: Manifest }
@@ -39,6 +41,13 @@ export const readManifest = async (dir: string): Promise<ManifestRead> => {
   const parsed = Manifest.safeParse(json.json);
 
   if (parsed.success) return { kind: "ok", manifest: parsed.data };
+  const versioned = Versioned.safeParse(json.json);
+
+  if (versioned.success && versioned.data.version !== manifestVersion)
+    return {
+      kind: "invalid",
+      message: `This manifest was written by another flowshot version. Crawl again. (${path})`,
+    };
 
   return {
     kind: "invalid",

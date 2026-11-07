@@ -1,12 +1,11 @@
 import { Link } from "@tanstack/react-router";
-import { shotUrl, type Screen } from "flowshot/manifest";
+import { shotUrl, type Screen, type Trigger } from "flowshot/manifest";
 import { MousePointerClick } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { pluralize } from "@/lib/format";
 import type { ViewerSearch } from "@/lib/manifest";
 
-export const triggerLabel = (screen: Extract<Screen, { kind: "state" }>): string =>
-  `${screen.trigger.role} “${screen.trigger.name}”`;
+export const triggerLabel = (trigger: Trigger): string => `${trigger.role} “${trigger.name}”`;
 
 export const screenTitle = (screen: Screen): string =>
   screen.title.trim() === "" ? "Untitled screen" : screen.title;
@@ -51,7 +50,7 @@ export const ScreenCard = ({
             <MousePointerClick data-icon="inline-start" aria-hidden="true" />
             <span className="truncate">
               <span className="sr-only">State opened by </span>
-              {triggerLabel(screen)}
+              {triggerLabel(screen.reachedFrom.trigger)}
             </span>
           </Badge>
         ) : null}

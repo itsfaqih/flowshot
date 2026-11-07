@@ -10,6 +10,8 @@ import {
   type CrawlError,
   type Example,
   type Manifest,
+  manifestVersion,
+  type Reach,
   type Screen,
   type Trigger,
 } from "./manifest.ts";
@@ -71,14 +73,17 @@ const triggerSelector = [
 ].join(", ");
 
 type PageRecord = {
+  readonly kind: "page";
   readonly id: string;
   readonly title: string;
   readonly structureHash: string;
   pattern: UrlPattern;
   readonly examples: Example[];
+  readonly reachedFrom: Reach | null;
 };
 
 type StateRecord = {
+  readonly kind: "state";
   readonly id: string;
   readonly url: string;
   readonly title: string;
@@ -87,7 +92,12 @@ type StateRecord = {
   readonly trigger: Trigger;
 };
 
-type QueueItem = { readonly url: URL; readonly depth: number };
+type QueueItem = { readonly url: URL; readonly depth: number; readonly from: Reach | null };
+
+type Labelled = { readonly label: string | null; readonly text: string | null };
+
+const accessibleName = ({ label, text }: Labelled): string =>
+  (label ?? text ?? "").trim().replace(/\s+/g, " ").slice(0, 80);
 
 const firstLine = (text: string): string => text.split("\n")[0] ?? "";
 
@@ -154,12 +164,15 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
   await rm(join(settings.outDir, manifestFileName), { force: true });
   await mkdir(shotsDir, { recursive: true });
 
-  const pages: PageRecord[] = [];
-  const states: StateRecord[] = [];
+  const records: (PageRecord | StateRecord)[] = [];
+
+  const pages = (): PageRecord[] =>
+    records.flatMap((record) => (record.kind === "page" ? [record] : []));
+
   const errors: CrawlError[] = [];
   const families = new Map<string, { visits: number; record: PageRecord }>();
   const seen = new Set<string>([start.href]);
-  const queue: QueueItem[] = [{ url: start, depth: 0 }];
+  const queue: QueueItem[] = [{ url: start, depth: 0, from: null }];
   let pagesVisited = 0;
   let urlsMatchedWithoutVisit = 0;
   let statesExplored = 0;
@@ -191,7 +204,7 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
     if (family !== undefined && family.visits >= settings.samplesPerPattern) return family.record;
 
     return (
-      pages.find(
+      pages().find(
         (record) =>
           matches(record.pattern, url) &&
           record.pattern.segments.some(
@@ -205,8 +218,9 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
   const recordPage = async (
     url: URL,
     hash: string,
+    reachedFrom: Reach | null,
   ): Promise<{ record: PageRecord; isNew: boolean }> => {
-    const existing = pages.find(
+    const existing = pages().find(
       (record) => record.structureHash === hash && alignable(record.pattern, url),
     );
 
@@ -221,28 +235,34 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
     const title = (await page.title()).trim() || formatPattern(pattern);
 
     const record: PageRecord = {
+      kind: "page",
       id: shortHash(`page:${formatPattern(pattern)}:${hash}`),
       title,
       structureHash: hash,
       pattern,
       examples: [{ url: url.href, visited: true }],
+      reachedFrom,
     };
 
-    pages.push(record);
+    records.push(record);
     await shoot(record.id);
 
     return { record, isNew: true };
   };
 
-  const enqueueLinks = async (from: QueueItem): Promise<void> => {
+  const enqueueLinks = async (from: QueueItem, screenId: string): Promise<void> => {
     if (from.depth >= settings.maxDepth) return;
 
-    const hrefs = await page
-      .locator("a[href]")
-      .evaluateAll((links) => links.map((link) => link.getAttribute("href") ?? ""));
+    const links = await page.locator("a[href]").evaluateAll((anchors) =>
+      anchors.map((anchor) => ({
+        href: anchor.getAttribute("href") ?? "",
+        label: anchor.getAttribute("aria-label"),
+        text: anchor.textContent,
+      })),
+    );
 
-    for (const href of hrefs) {
-      const url = canonicalize(href, page.url());
+    for (const link of links) {
+      const url = canonicalize(link.href, page.url());
 
       if (
         url === null ||
@@ -252,20 +272,26 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
       )
         continue;
       seen.add(url.href);
-      queue.push({ url, depth: from.depth + 1 });
+      const name = accessibleName(link) || url.pathname;
+      queue.push({
+        url,
+        depth: from.depth + 1,
+        from: { screenId, trigger: { role: "link", name } },
+      });
     }
   };
 
-  const findTriggers = (): Promise<Trigger[]> =>
-    page.locator(triggerSelector).evaluateAll((elements) =>
-      elements.map((element) => ({
+  const findTriggers = async (): Promise<Trigger[]> => {
+    const elements = await page.locator(triggerSelector).evaluateAll((found) =>
+      found.map((element) => ({
         role: element.getAttribute("role") ?? element.tagName.toLowerCase(),
-        name: (element.getAttribute("aria-label") ?? element.textContent ?? "")
-          .trim()
-          .replace(/\s+/g, " ")
-          .slice(0, 80),
+        label: element.getAttribute("aria-label"),
+        text: element.textContent,
       })),
     );
+
+    return elements.map((element) => ({ role: element.role, name: accessibleName(element) }));
+  };
 
   const exploreStates = async (parent: PageRecord, url: URL, parentHash: string): Promise<void> => {
     const triggers = (await findTriggers())
@@ -293,11 +319,15 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
 
         if (
           hash === parentHash ||
-          states.some((state) => state.parent === parent && state.structureHash === hash)
+          records.some(
+            (record) =>
+              record.kind === "state" && record.parent === parent && record.structureHash === hash,
+          )
         )
           continue;
 
         const state: StateRecord = {
+          kind: "state",
           id: shortHash(`state:${parent.id}:${hash}`),
           url: url.href,
           title: `${parent.title} · ${trigger.name}`,
@@ -306,7 +336,7 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
           trigger,
         };
 
-        states.push(state);
+        records.push(state);
         await shoot(state.id);
         settings.onEvent?.({ kind: "state", screenId: state.id, trigger });
       } catch (error) {
@@ -343,7 +373,7 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
         seen.add(landed.href);
         pagesVisited += 1;
         const hash = await settledHash(page);
-        const { record, isNew } = await recordPage(landed, hash);
+        const { record, isNew } = await recordPage(landed, hash, item.from);
         const key = familyKey(item.url);
 
         if (key !== null) {
@@ -352,7 +382,7 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
         }
 
         settings.onEvent?.({ kind: "visited", url: landed.href, screenId: record.id, isNew });
-        await enqueueLinks(item);
+        await enqueueLinks(item, record.id);
 
         if (isNew && settings.states) await exploreStates(record, landed, hash);
       } catch (error) {
@@ -365,31 +395,35 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
     await page.close();
   }
 
-  const screens: Screen[] = [
-    ...pages.map((record): Screen => ({
-      kind: "page",
-      id: record.id,
-      title: record.title,
-      urlPattern: formatPattern(record.pattern),
-      structureHash: record.structureHash,
-      image: imagePath(record.id),
-      examples: record.examples,
-    })),
-    ...states.map((record): Screen => ({
-      kind: "state",
-      id: record.id,
-      title: record.title,
-      urlPattern: formatPattern(record.parent.pattern),
-      structureHash: record.structureHash,
-      image: imagePath(record.id),
-      examples: [{ url: record.url, visited: true }],
-      parentId: record.parent.id,
-      trigger: record.trigger,
-    })),
-  ];
+  const screens = records.map((record): Screen => {
+    switch (record.kind) {
+      case "page":
+        return {
+          kind: "page",
+          id: record.id,
+          title: record.title,
+          urlPattern: formatPattern(record.pattern),
+          structureHash: record.structureHash,
+          image: imagePath(record.id),
+          examples: record.examples,
+          reachedFrom: record.reachedFrom,
+        };
+      case "state":
+        return {
+          kind: "state",
+          id: record.id,
+          title: record.title,
+          urlPattern: formatPattern(record.parent.pattern),
+          structureHash: record.structureHash,
+          image: imagePath(record.id),
+          examples: [{ url: record.url, visited: true }],
+          reachedFrom: { screenId: record.parent.id, trigger: record.trigger },
+        };
+    }
+  });
 
   const manifest: Manifest = {
-    version: 1,
+    version: manifestVersion,
     startUrl: start.href,
     createdAt: new Date(started).toISOString(),
     viewport,

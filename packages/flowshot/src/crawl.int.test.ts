@@ -20,6 +20,9 @@ let manifest: Manifest;
 const pageWith = (pattern: string): Screen | undefined =>
   manifest.screens.find((screen) => screen.kind === "page" && screen.urlPattern === pattern);
 
+const titled = (title: string): Screen | undefined =>
+  manifest.screens.find((screen) => screen.title === title);
+
 beforeAll(async () => {
   site = await startFixtureSite();
   browser = await chromium.launch();
@@ -82,11 +85,52 @@ describe("crawl", () => {
 
   test("captures dialogs and unselected tabs as states, skipping destructive triggers", () => {
     const triggers = manifest.screens.flatMap((screen) =>
-      screen.kind === "state" ? [screen.trigger.name] : [],
+      screen.kind === "state" ? [screen.reachedFrom.trigger.name] : [],
     );
 
     expect(triggers).toEqual(expect.arrayContaining(["Open settings", "History"]));
     expect(triggers).not.toContain("Delete account");
+  });
+
+  test("starts the flow at the start page, which no link led to", () => {
+    expect(pageWith("/")?.reachedFrom).toBeNull();
+  });
+
+  test("records the link that first led to each page", () => {
+    expect(pageWith("/products/:id")?.reachedFrom).toEqual({
+      screenId: titled("Products")?.id,
+      trigger: { role: "link", name: "Product 101" },
+    });
+  });
+
+  test("records the control that opened each state on its page", () => {
+    expect(titled("About · History")?.reachedFrom).toEqual({
+      screenId: titled("About")?.id,
+      trigger: { role: "tab", name: "History" },
+    });
+    expect(titled("Home · Open settings")?.reachedFrom).toEqual({
+      screenId: titled("Home")?.id,
+      trigger: { role: "button", name: "Open settings" },
+    });
+  });
+
+  test("lists screens in crawl order, each after the screen it was reached from", () => {
+    const order = manifest.screens.map((screen) => [
+      screen.title,
+      manifest.screens.findIndex((candidate) => candidate.id === screen.reachedFrom?.screenId),
+    ]);
+
+    expect(order).toEqual([
+      ["Home", -1],
+      ["Home · Open settings", 0],
+      ["Products", 0],
+      ["About", 0],
+      ["About · History", 3],
+      ["Pricing", 0],
+      ["Terms", 0],
+      ["Product 101", 2],
+      ["hello-world", 2],
+    ]);
   });
 
   test("never follows the logout link", () => {

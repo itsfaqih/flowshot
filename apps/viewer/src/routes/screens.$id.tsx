@@ -167,10 +167,12 @@ const Examples = ({ screen }: { readonly screen: Screen }) => {
 };
 
 const Facts = ({ screen, manifest }: { readonly screen: Screen; readonly manifest: Manifest }) => {
-  const parent =
-    screen.kind === "state"
-      ? manifest.screens.find((candidate) => candidate.id === screen.parentId)
-      : undefined;
+  const { reachedFrom } = screen;
+
+  const source =
+    reachedFrom === null
+      ? undefined
+      : manifest.screens.find((candidate) => candidate.id === reachedFrom.screenId);
 
   return (
     <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-2 text-sm">
@@ -178,27 +180,27 @@ const Facts = ({ screen, manifest }: { readonly screen: Screen; readonly manifes
       <dd>{screen.kind === "page" ? "Page" : "State"}</dd>
       <dt className="text-muted-foreground">URL pattern</dt>
       <dd className="font-mono text-xs leading-5 break-all">{screen.urlPattern}</dd>
-      {screen.kind === "state" ? (
+      {reachedFrom === null ? null : (
         <>
-          <dt className="text-muted-foreground">Parent screen</dt>
+          <dt className="text-muted-foreground">Reached from</dt>
           <dd>
-            {parent === undefined ? (
-              <span className="font-mono text-xs">{screen.parentId}</span>
+            {source === undefined ? (
+              <span className="font-mono text-xs">{reachedFrom.screenId}</span>
             ) : (
               <Link
                 to="/screens/$id"
-                params={{ id: parent.id }}
+                params={{ id: source.id }}
                 search={(search) => search}
                 className="rounded-sm font-medium underline underline-offset-4 outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
               >
-                {screenTitle(parent)}
+                {screenTitle(source)}
               </Link>
             )}
           </dd>
-          <dt className="text-muted-foreground">Trigger</dt>
-          <dd>{triggerLabel(screen)}</dd>
+          <dt className="text-muted-foreground">Via</dt>
+          <dd>{triggerLabel(reachedFrom.trigger)}</dd>
         </>
-      ) : null}
+      )}
     </dl>
   );
 };

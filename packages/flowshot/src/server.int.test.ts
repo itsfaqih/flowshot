@@ -9,7 +9,7 @@ import { startViewer, type Viewer } from "./server.ts";
 const ErrorBody = z.object({ error: z.string() });
 
 const manifest: Manifest = {
-  version: 1,
+  version: 2,
   startUrl: "http://site.test/",
   createdAt: "2026-11-07T00:00:00.000Z",
   viewport: { width: 1280, height: 720 },
@@ -23,6 +23,7 @@ const manifest: Manifest = {
       structureHash: "0123456789ab",
       image: "screens/abc.png",
       examples: [{ url: "http://site.test/", visited: true }],
+      reachedFrom: null,
     },
   ],
   errors: [],
@@ -75,6 +76,15 @@ describe("viewer server", () => {
     const response = await fetch(new URL("api/manifest", await serve()));
     expect(response.status).toBe(500);
     expect(ErrorBody.parse(await response.json()).error).toContain("not a flowshot manifest");
+  });
+
+  test("answers 500 asking for a new crawl when another flowshot version wrote the manifest", async () => {
+    await writeFile(join(crawlDir, "manifest.json"), JSON.stringify({ ...manifest, version: 1 }));
+    const response = await fetch(new URL("api/manifest", await serve()));
+    expect(response.status).toBe(500);
+    expect(ErrorBody.parse(await response.json()).error).toContain(
+      "This manifest was written by another flowshot version. Crawl again.",
+    );
   });
 
   test("serves screenshots as PNG", async () => {

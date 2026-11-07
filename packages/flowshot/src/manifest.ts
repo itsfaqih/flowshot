@@ -19,6 +19,8 @@ export const shotUrl = (screen: { readonly image: string }): string =>
     .map(encodeURIComponent)
     .join("/")}`;
 
+export const manifestVersion = 2;
+
 export const ScreenKind = z.enum(["page", "state"]);
 
 const Example = z.object({
@@ -29,6 +31,11 @@ const Example = z.object({
 const Trigger = z.object({
   role: z.string(),
   name: z.string(),
+});
+
+const Reach = z.object({
+  screenId: z.string(),
+  trigger: Trigger,
 });
 
 const ScreenBase = z.object({
@@ -42,12 +49,12 @@ const ScreenBase = z.object({
 
 const PageScreen = ScreenBase.extend({
   kind: z.literal(ScreenKind.enum.page),
+  reachedFrom: Reach.nullable(),
 });
 
 const StateScreen = ScreenBase.extend({
   kind: z.literal(ScreenKind.enum.state),
-  parentId: z.string(),
-  trigger: Trigger,
+  reachedFrom: Reach,
 });
 
 export const Screen = z.discriminatedUnion("kind", [PageScreen, StateScreen]);
@@ -58,7 +65,7 @@ const CrawlError = z.object({
 });
 
 export const Manifest = z.object({
-  version: z.literal(1),
+  version: z.literal(manifestVersion),
   startUrl: z.string(),
   createdAt: z.string(),
   viewport: z.object({ width: z.number().int().positive(), height: z.number().int().positive() }),
@@ -75,6 +82,8 @@ export const Manifest = z.object({
 export type Example = z.infer<typeof Example>;
 
 export type Trigger = z.infer<typeof Trigger>;
+
+export type Reach = z.infer<typeof Reach>;
 
 export type Screen = z.infer<typeof Screen>;
 
