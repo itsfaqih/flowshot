@@ -16,6 +16,7 @@ Every check here is a command with a deterministic verdict. A check done by hand
 - **Screenshots**: you capture an image for a PR or report → `docs/screenshots.md`
 - **Pull request**: you open or update a PR → `docs/pull-requests.md`
 - **Lessons**: you make the same mistake twice (the user corrects it twice, or a fix undoes earlier work) → `docs/lessons.md`
+- **Flows**: you change how screens connect into flows or how the viewer draws them → `docs/flows.md`
 - **Template dedup design**: you change how pages are grouped into screens → `docs/research/2026-11-07-template-aware-site-screenshots.md`
 
 ## Project facts

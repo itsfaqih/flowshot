@@ -5,7 +5,7 @@ description: Screenshot every distinct screen of a website once per template, th
 
 # flowshot
 
-flowshot crawls a site and keeps one screenshot per template. Pages that share a layout and differ only in data (`/products/1`, `/products/2`) become one screen whose URLs are listed as examples. Dialogs, menus, tabs and disclosures become extra "state" screens.
+flowshot crawls a site and keeps one screenshot per template. Pages that share a layout and differ only in data (`/products/1`, `/products/2`) become one screen whose URLs are listed as examples. Dialogs, menus, tabs and disclosures become extra "state" screens. Each screen records the link or control that first led to it, so the viewer shows the site as flows and `list_screens` says how each screen was reached.
 
 ## Crawl in the agent-browser session you already have
 
