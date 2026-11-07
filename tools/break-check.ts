@@ -1,0 +1,185 @@
+import { spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+/**
+ * Applies each deliberate break in turn, runs the test that guards it, and checks the test goes red.
+ * A break whose test stays green means the test cannot catch the bug it claims to.
+ */
+type Break = {
+  readonly name: string;
+  /** `file` is relative to the repo root; a unit or integration `testFile` to `packages/flowshot`. */
+  readonly file: string;
+  readonly find: string;
+  readonly replace: string;
+  readonly project: "unit" | "integration" | "e2e";
+  readonly testFile: string;
+  readonly testName: string;
+};
+
+const breaks: readonly Break[] = [
+  {
+    name: "id-pattern URLs are never skipped",
+    file: "packages/flowshot/src/crawl.ts",
+    find: "family.visits >= settings.samplesPerPattern",
+    replace: "family.visits >= Number.POSITIVE_INFINITY",
+    project: "integration",
+    testFile: "src/crawl.int.test.ts",
+    testName: "records every product URL",
+  },
+  {
+    name: "learned params skip after two values",
+    file: "packages/flowshot/src/crawl.ts",
+    find: "values.size >= 3",
+    replace: "values.size >= 2",
+    project: "integration",
+    testFile: "src/crawl.int.test.ts",
+    testName: "learns a slug parameter",
+  },
+  {
+    name: "logout links are followed",
+    file: "packages/flowshot/src/crawl.ts",
+    find: "settings.exclude.test(url.pathname)",
+    replace: "settings.exclude.test('')",
+    project: "integration",
+    testFile: "src/crawl.int.test.ts",
+    testName: "never follows the logout link",
+  },
+  {
+    name: "destructive triggers are clicked",
+    file: "packages/flowshot/src/crawl.ts",
+    find: "!destructiveName.test(trigger.name)",
+    replace: "!destructiveName.test('')",
+    project: "integration",
+    testFile: "src/crawl.int.test.ts",
+    testName: "captures dialogs and unselected tabs",
+  },
+  {
+    name: "text nodes count as structure",
+    file: "packages/flowshot/src/fingerprint.ts",
+    find: 'const dataOnlyRoles = new Set(["text", "img"]);',
+    replace: "const dataOnlyRoles = new Set<string>();",
+    project: "unit",
+    testFile: "src/fingerprint.test.ts",
+    testName: "ignores text and image nodes",
+  },
+  {
+    name: "screenshot paths may escape the screens folder",
+    file: "packages/flowshot/src/server.ts",
+    find: "target === base || target.startsWith(base + sep) ? target : null",
+    replace: "target",
+    project: "integration",
+    testFile: "src/server.int.test.ts",
+    testName: "refuses",
+  },
+  {
+    name: "get_screen omits the image",
+    file: "packages/flowshot/src/mcp.ts",
+    find: '{ type: "image", data: image.toString("base64"), mimeType: "image/png" },',
+    replace: "",
+    project: "integration",
+    testFile: "src/mcp.int.test.ts",
+    testName: "crawls, lists, returns a screenshot",
+  },
+  {
+    name: "the crawl drives the session's open tab",
+    file: "packages/flowshot/src/crawl.ts",
+    find: "const page = await context.newPage();",
+    replace: "const page = context.pages()[0] ?? (await context.newPage());",
+    project: "integration",
+    testFile: "src/browser.int.test.ts",
+    testName: "leaves the session running",
+  },
+  {
+    name: "detaching shuts the agent-browser browser down",
+    file: "packages/flowshot/src/browser.ts",
+    find: "return { context, close: () => browser.close() };",
+    replace:
+      'return { context, close: async () => { await (await browser.newBrowserCDPSession()).send("Browser.close").catch(() => undefined); } };',
+    project: "integration",
+    testFile: "src/browser.int.test.ts",
+    testName: "leaves the session running",
+  },
+  {
+    name: "the search box ignores the query",
+    file: "apps/viewer/src/lib/manifest.ts",
+    find: 'matchesQuery(screen, search.q ?? "")',
+    replace: 'matchesQuery(screen, "")',
+    project: "e2e",
+    testFile: "e2e/viewer.spec.ts",
+    testName: "user searches and filters screens",
+  },
+  {
+    name: "the kind filter shows every screen",
+    file: "apps/viewer/src/lib/manifest.ts",
+    find: "(search.kind === undefined || screen.kind === search.kind)",
+    replace: "true",
+    project: "e2e",
+    testFile: "e2e/viewer.spec.ts",
+    testName: "user searches and filters screens",
+  },
+  {
+    name: "every example URL is labelled matched",
+    file: "apps/viewer/src/routes/screens.$id.tsx",
+    find: '{example.visited ? "loaded" : "matched"}',
+    replace: '{"matched"}',
+    project: "e2e",
+    testFile: "e2e/viewer.spec.ts",
+    testName: "user browses the screens of a crawl",
+  },
+  {
+    name: "a missing crawl shows the load error",
+    file: "apps/viewer/src/routes/index.tsx",
+    find: "return <CrawlMissing message={load.message} />;",
+    replace: "return <LoadFailed message={load.message} />;",
+    project: "e2e",
+    testFile: "e2e/viewer.spec.ts",
+    testName: "user opens the viewer before any crawl",
+  },
+];
+
+const root = resolve(import.meta.dirname, "..");
+
+const command = (item: Break): readonly string[] =>
+  item.project === "e2e"
+    ? ["run", "test:e2e:flow", item.testName]
+    : ["test", "run", "--project", item.project, item.testFile, "-t", item.testName];
+
+const only = process.argv[2];
+let failures = 0;
+
+for (const item of breaks.filter(
+  (candidate) => only === undefined || candidate.name.includes(only),
+)) {
+  const path = resolve(root, item.file);
+  const original = readFileSync(path, "utf8");
+
+  if (!original.includes(item.find)) {
+    process.stdout.write(`STALE  ${item.name}: "${item.find}" is no longer in ${item.file}\n`);
+    failures += 1;
+    continue;
+  }
+
+  writeFileSync(path, original.replace(item.find, item.replace));
+
+  try {
+    const run = spawnSync("vp", command(item), {
+      cwd: item.project === "e2e" ? root : resolve(root, "packages/flowshot"),
+      encoding: "utf8",
+    });
+
+    const red = run.status !== 0 && /\d+ failed/.test(run.stdout);
+
+    process.stdout.write(`${red ? "RED   " : "GREEN "} ${item.name}\n`);
+
+    if (!red) failures += 1;
+  } finally {
+    writeFileSync(path, original);
+  }
+}
+
+process.stdout.write(
+  failures === 0 ? "Every break was caught.\n" : `${failures} break(s) not caught.\n`,
+);
+
+process.exitCode = failures === 0 ? 0 : 1;
