@@ -1,10 +1,12 @@
-import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { BrowserContext, Page } from "playwright-core";
-import { AriaTree, hashStructure, structureOf } from "./fingerprint.ts";
+import { AriaTree, shortHash, structureOf } from "./fingerprint.ts";
 import {
+  formatTrigger,
+  imagePath,
   manifestFileName,
+  screensDirName,
   type CrawlError,
   type Example,
   type Manifest,
@@ -17,6 +19,7 @@ import {
   formatPattern,
   generalize,
   matches,
+  pathSegments,
   patternOf,
   type UrlPattern,
 } from "./url-pattern.ts";
@@ -53,6 +56,7 @@ export const crawlDefaults = {
   maxStatesPerScreen: 5,
   fullPage: true,
   exclude: /\/(log-?out|sign-?out|logoff)\b/i,
+  viewport: { width: 1280, height: 720 },
 };
 
 const destructiveName =
@@ -67,7 +71,6 @@ const triggerSelector = [
 ].join(", ");
 
 type PageRecord = {
-  readonly kind: "page";
   readonly id: string;
   readonly title: string;
   readonly structureHash: string;
@@ -76,8 +79,8 @@ type PageRecord = {
 };
 
 type StateRecord = {
-  readonly kind: "state";
   readonly id: string;
+  readonly url: string;
   readonly title: string;
   readonly structureHash: string;
   readonly parent: PageRecord;
@@ -85,9 +88,6 @@ type StateRecord = {
 };
 
 type QueueItem = { readonly url: URL; readonly depth: number };
-
-const shortHash = (text: string): string =>
-  createHash("sha256").update(text).digest("hex").slice(0, 10);
 
 const firstLine = (text: string): string => text.split("\n")[0] ?? "";
 
@@ -99,7 +99,7 @@ const nextFrame = (page: Page): Promise<void> =>
     () => new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 100))),
   );
 
-/** Waits until two consecutive accessibility snapshots agree, so late-rendering content is in the shot. */
+/** Waits until two consecutive accessibility snapshots agree, so late-rendering content is in the shot, and returns the structure hash. */
 const settle = async (page: Page): Promise<string> => {
   await page.evaluate(() => document.fonts.ready.then(() => undefined));
   let previous = await structure(page);
@@ -108,17 +108,17 @@ const settle = async (page: Page): Promise<string> => {
     await nextFrame(page);
     const current = await structure(page);
 
-    if (current === previous) return current;
+    if (current === previous) return shortHash(current);
     previous = current;
   }
 
-  return previous;
+  return shortHash(previous);
 };
 
 const learnedValuesOk = (record: PageRecord, samples: number): boolean => {
-  const visited = record.examples
-    .filter((example) => example.visited)
-    .map((example) => new URL(example.url));
+  const visited = record.examples.flatMap((example) =>
+    example.visited ? [pathSegments(new URL(example.url))] : [],
+  );
 
   if (visited.length < samples) return false;
   const hasLiteral = record.pattern.segments.some((segment) => segment.kind === "literal");
@@ -126,9 +126,7 @@ const learnedValuesOk = (record: PageRecord, samples: number): boolean => {
   return record.pattern.segments.every((segment, i) => {
     if (segment.kind === "literal" || segment.source === "id") return true;
 
-    const values = new Set(
-      visited.map((url) => url.pathname.split("/").filter((part) => part !== "")[i]),
-    );
+    const values = new Set(visited.map((segments) => segments[i]));
 
     return hasLiteral && values.size >= 3;
   });
@@ -152,7 +150,7 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
   const start = canonicalize(settings.startUrl, settings.startUrl);
 
   if (start === null) throw new Error(`Not an http(s) URL: ${settings.startUrl}`);
-  const shotsDir = join(settings.outDir, "screens");
+  const shotsDir = join(settings.outDir, screensDirName);
   await rm(shotsDir, { recursive: true, force: true });
   await rm(join(settings.outDir, manifestFileName), { force: true });
   await mkdir(shotsDir, { recursive: true });
@@ -168,11 +166,11 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
   let statesExplored = 0;
 
   const page = await context.newPage();
-  const viewport = page.viewportSize() ?? { width: 1280, height: 720 };
+  const viewport = page.viewportSize() ?? crawlDefaults.viewport;
 
   const shoot = async (id: string): Promise<void> => {
     await page.screenshot({
-      path: join(shotsDir, `${id}.png`),
+      path: join(settings.outDir, imagePath(id)),
       fullPage: settings.fullPage,
       animations: "disabled",
       caret: "hide",
@@ -224,7 +222,6 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
     const title = (await page.title()).trim() || formatPattern(pattern);
 
     const record: PageRecord = {
-      kind: "page",
       id: shortHash(`page:${formatPattern(pattern)}:${hash}`),
       title,
       structureHash: hash,
@@ -277,17 +274,20 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
       .filter(({ trigger }) => trigger.name !== "" && !destructiveName.test(trigger.name))
       .slice(0, settings.maxStatesPerScreen);
 
-    for (const { trigger, index } of triggers) {
+    for (const [position, { trigger, index }] of triggers.entries()) {
       try {
-        await page.goto(url.href, { waitUntil: "load" });
-        await settle(page);
+        // The page is still settled on the parent for the first trigger; later ones start from a fresh load.
+        if (position > 0) {
+          await page.goto(url.href, { waitUntil: "load" });
+          await settle(page);
+        }
+
         await page.locator(triggerSelector).nth(index).click({ timeout: 5_000 });
-        const after = await settle(page);
+        const hash = await settle(page);
         statesExplored += 1;
         const landed = canonicalize(page.url(), url.href);
 
         if (landed === null || landed.href !== url.href) continue;
-        const hash = hashStructure(after);
 
         if (
           hash === parentHash ||
@@ -296,8 +296,8 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
           continue;
 
         const state: StateRecord = {
-          kind: "state",
           id: shortHash(`state:${parent.id}:${hash}`),
+          url: url.href,
           title: `${parent.title} · ${trigger.name}`,
           structureHash: hash,
           parent,
@@ -309,7 +309,7 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
         settings.onEvent?.({ kind: "state", screenId: state.id, trigger });
       } catch (error) {
         errors.push({
-          url: `${url.href} (${trigger.role} "${trigger.name}")`,
+          url: `${url.href} (${formatTrigger(trigger)})`,
           message: firstLine(error instanceof Error ? error.message : String(error)),
         });
       }
@@ -317,10 +317,9 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
   };
 
   try {
-    while (queue.length > 0 && pagesVisited < settings.maxPages) {
-      const item = queue.shift();
-
-      if (item === undefined) break;
+    // for...of also visits the items enqueueLinks pushes while the loop runs.
+    for (const item of queue) {
+      if (pagesVisited >= settings.maxPages) break;
       const target = skipTarget(item.url);
 
       if (target !== null) {
@@ -340,7 +339,7 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
         if (landed.origin !== start.origin) continue;
         seen.add(landed.href);
         pagesVisited += 1;
-        const hash = hashStructure(await settle(page));
+        const hash = await settle(page);
         const { record, isNew } = await recordPage(landed, hash);
         const key = familyKey(item.url);
 
@@ -370,7 +369,7 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
       title: record.title,
       urlPattern: formatPattern(record.pattern),
       structureHash: record.structureHash,
-      image: `screens/${record.id}.png`,
+      image: imagePath(record.id),
       examples: record.examples,
     })),
     ...states.map((record): Screen => ({
@@ -379,8 +378,8 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
       title: record.title,
       urlPattern: formatPattern(record.parent.pattern),
       structureHash: record.structureHash,
-      image: `screens/${record.id}.png`,
-      examples: [record.parent.examples[0] ?? { url: start.href, visited: true }],
+      image: imagePath(record.id),
+      examples: [{ url: record.url, visited: true }],
       parentId: record.parent.id,
       trigger: record.trigger,
     })),

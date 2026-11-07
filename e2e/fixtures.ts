@@ -1,6 +1,7 @@
 import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
-import { test as base, expect } from "@playwright/test";
+import { test as base, expect, mergeTests } from "@playwright/test";
+import { test as flowshotTest } from "../packages/flowshot/src/playwright.ts";
 
 const artifactsRoot = resolve(import.meta.dirname, "../e2e-artifacts");
 
@@ -29,7 +30,7 @@ type Fixtures = {
   readonly step: (title: string, body: () => Promise<void>) => Promise<void>;
 };
 
-export const test = base.extend<Fixtures>({
+const e2eTest = base.extend<Fixtures>({
   viewerUrl: async ({}, use) => use(env("FLOWSHOT_E2E_URL")),
   emptyViewerUrl: async ({}, use) => use(env("FLOWSHOT_E2E_EMPTY_URL")),
   siteUrl: async ({}, use) => use(env("FLOWSHOT_E2E_SITE_URL")),
@@ -44,7 +45,7 @@ export const test = base.extend<Fixtures>({
 
     let count = 0;
     await use(async (title, body) => {
-      await test.step(title, body);
+      await base.step(title, body);
       count += 1;
       const path = join(dir, `${String(count).padStart(2, "0")}-${slug(title)}.png`);
 
@@ -66,5 +67,8 @@ export const test = base.extend<Fixtures>({
     await testInfo.attach("video", { path: target, contentType: "video/webm" });
   },
 });
+
+/** The e2e fixtures plus flowshot's own Playwright fixture, so a spec can crawl the fixture site. */
+export const test = mergeTests(e2eTest, flowshotTest);
 
 export { expect };

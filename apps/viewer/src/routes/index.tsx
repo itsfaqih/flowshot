@@ -3,7 +3,7 @@ import type { Manifest } from "flowshot/manifest";
 import { ImageOff, Search, SearchX } from "lucide-react";
 import { CrawlErrors } from "@/components/crawl-errors";
 import { CrawlSummary } from "@/components/crawl-summary";
-import { CrawlMissing, GallerySkeleton, LoadFailed, PageShell } from "@/components/load-states";
+import { GallerySkeleton, ManifestUnavailable, PageShell } from "@/components/load-states";
 import { ScreenCard } from "@/components/screen-card";
 import { Button } from "@/components/ui/button";
 import {
@@ -17,7 +17,8 @@ import {
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { pluralize } from "@/lib/format";
-import { filterScreens, loadManifest, ScreenKind, type ViewerSearch } from "@/lib/manifest";
+import { ScreenKind } from "flowshot/manifest";
+import { filterScreens, loadManifest, type ViewerSearch } from "@/lib/manifest";
 
 const kindFilters = [
   { value: "all", label: "All" },
@@ -181,14 +182,11 @@ const Gallery = ({ manifest }: { readonly manifest: Manifest }) => {
 const GalleryPage = () => {
   const load = Route.useLoaderData();
 
-  switch (load.kind) {
-    case "ok":
-      return <Gallery manifest={load.manifest} />;
-    case "missing":
-      return <CrawlMissing message={load.message} />;
-    case "failed":
-      return <LoadFailed message={load.message} />;
-  }
+  return load.kind === "ok" ? (
+    <Gallery manifest={load.manifest} />
+  ) : (
+    <ManifestUnavailable load={load} />
+  );
 };
 
 export const Route = createFileRoute("/")({

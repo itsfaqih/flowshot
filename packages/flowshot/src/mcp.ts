@@ -3,13 +3,18 @@ import { join, resolve } from "node:path";
 import { type CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
+import pkg from "../package.json" with { type: "json" };
 import type { BrowserSource } from "./browser.ts";
 import { crawlSite } from "./index.ts";
 import { readManifest } from "./manifest-file.ts";
-import type { Manifest, Screen } from "./manifest.ts";
+import {
+  defaultOutDir,
+  describeCrawl,
+  formatTrigger,
+  type Manifest,
+  type Screen,
+} from "./manifest.ts";
 import { startViewer, type Viewer } from "./server.ts";
-
-const defaultOut = "flowshot-output";
 
 const CrawlInput = z.object({
   url: z.url({ protocol: /^https?$/ }).describe("Start URL; links on the same origin are followed"),
@@ -17,7 +22,7 @@ const CrawlInput = z.object({
     .string()
     .optional()
     .describe(
-      `Output directory, relative to the server's working directory (default ${defaultOut})`,
+      `Output directory, relative to the server's working directory (default ${defaultOutDir})`,
     ),
   maxPages: z.number().int().positive().optional().describe("Pages to load at most"),
   maxDepth: z.number().int().nonnegative().optional().describe("Link hops from the start URL"),
@@ -39,7 +44,7 @@ const CrawlInput = z.object({
 });
 
 const DirInput = z.object({
-  dir: z.string().optional().describe(`Crawl output directory (default ${defaultOut})`),
+  dir: z.string().optional().describe(`Crawl output directory (default ${defaultOutDir})`),
 });
 
 const ScreenInput = DirInput.extend({
@@ -48,17 +53,14 @@ const ScreenInput = DirInput.extend({
 
 const text = (body: string): CallToolResult => ({ content: [{ type: "text", text: body }] });
 
-const failure = (body: string): CallToolResult => ({
-  content: [{ type: "text", text: body }],
-  isError: true,
-});
+const failure = (body: string): CallToolResult => ({ ...text(body), isError: true });
 
 const summary = (screen: Screen): string => {
   const unvisited = screen.examples.filter((example) => !example.visited).length;
 
   const kind =
     screen.kind === "state"
-      ? `state of ${screen.parentId} via ${screen.trigger.role} "${screen.trigger.name}"`
+      ? `state of ${screen.parentId} via ${formatTrigger(screen.trigger)}`
       : "page";
 
   return `- ${screen.id} ${screen.urlPattern} "${screen.title}" (${kind}; ${screen.examples.length} URLs, ${unvisited} matched without loading)`;
@@ -66,7 +68,7 @@ const summary = (screen: Screen): string => {
 
 const describeManifest = (manifest: Manifest, dir: string): string =>
   [
-    `${manifest.screens.length} screens in ${dir}, from ${manifest.stats.pagesVisited} pages loaded and ${manifest.stats.urlsMatchedWithoutVisit} URLs matched without loading.`,
+    `${describeCrawl(manifest)} Output in ${dir}.`,
     ...manifest.screens.map(summary),
     ...(manifest.errors.length === 0
       ? []
@@ -90,9 +92,9 @@ export type FlowshotMcp = {
 
 /** Builds the flowshot MCP server. Relative directories in tool input resolve against `cwd`. */
 export const createMcpServer = (cwd = process.cwd()): FlowshotMcp => {
-  const server = new McpServer({ name: "flowshot", version: "0.1.0" });
+  const server = new McpServer({ name: "flowshot", version: pkg.version });
   const viewers = new Map<string, Viewer>();
-  const dirOf = (dir: string | undefined): string => resolve(cwd, dir ?? defaultOut);
+  const dirOf = (dir: string | undefined): string => resolve(cwd, dir ?? defaultOutDir);
 
   server.registerTool(
     "crawl_site",
@@ -137,9 +139,9 @@ export const createMcpServer = (cwd = process.cwd()): FlowshotMcp => {
         case "ok":
           return text(describeManifest(read.manifest, dir));
         case "missing":
-          return failure(`No crawl at ${read.path}. Call crawl_site first.`);
+          return failure(`${read.message} Call crawl_site first.`);
         case "invalid":
-          return failure(`${read.path} is not a flowshot manifest: ${read.message}`);
+          return failure(read.message);
       }
     },
   );
@@ -156,7 +158,7 @@ export const createMcpServer = (cwd = process.cwd()): FlowshotMcp => {
       const dir = dirOf(input.dir);
       const read = await readManifest(dir);
 
-      if (read.kind !== "ok") return failure(`No readable crawl at ${dir}. Call crawl_site first.`);
+      if (read.kind !== "ok") return failure(read.message);
       const screen = read.manifest.screens.find((candidate) => candidate.id === input.id);
 
       if (screen === undefined)

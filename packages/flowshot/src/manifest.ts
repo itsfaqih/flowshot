@@ -2,6 +2,15 @@ import { z } from "zod";
 
 export const manifestFileName = "manifest.json";
 
+export const defaultOutDir = "flowshot-output";
+
+export const screensDirName = "screens";
+
+/** Where a screen's screenshot lives, relative to the crawl directory. */
+export const imagePath = (id: string): string => `${screensDirName}/${id}.png`;
+
+export const ScreenKind = z.enum(["page", "state"]);
+
 const Example = z.object({
   url: z.string(),
   visited: z.boolean(),
@@ -22,11 +31,11 @@ const ScreenBase = z.object({
 });
 
 const PageScreen = ScreenBase.extend({
-  kind: z.literal("page"),
+  kind: z.literal(ScreenKind.enum.page),
 });
 
 const StateScreen = ScreenBase.extend({
-  kind: z.literal("state"),
+  kind: z.literal(ScreenKind.enum.state),
   parentId: z.string(),
   trigger: Trigger,
 });
@@ -62,3 +71,8 @@ export type Screen = z.infer<typeof Screen>;
 export type Manifest = z.infer<typeof Manifest>;
 
 export type CrawlError = z.infer<typeof CrawlError>;
+
+export const formatTrigger = (trigger: Trigger): string => `${trigger.role} "${trigger.name}"`;
+
+export const describeCrawl = (manifest: Manifest): string =>
+  `${manifest.screens.length} screens from ${manifest.stats.pagesVisited} pages loaded, ${manifest.stats.urlsMatchedWithoutVisit} URLs matched without loading, ${manifest.errors.length} errors.`;

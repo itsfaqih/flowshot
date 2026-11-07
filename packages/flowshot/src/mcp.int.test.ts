@@ -58,7 +58,7 @@ describe("MCP server", () => {
 
   test("crawls, lists, returns a screenshot, and serves the viewer", async () => {
     const crawled = await call("crawl_site", { url: site.url, maxPages: 6, states: false });
-    expect(textOf(crawled)).toMatch(/^\d+ screens in /);
+    expect(textOf(crawled)).toMatch(/^\d+ screens from /);
 
     const listed = textOf(await call("list_screens", {}));
     const id = /^- (\S+) \/ /m.exec(listed)?.[1];

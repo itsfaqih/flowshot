@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
 import { resolve } from "node:path";
+import { defaultOutDir } from "../packages/flowshot/src/manifest.ts";
 import { startViewer } from "../packages/flowshot/src/server.ts";
 
 const root = resolve(import.meta.dirname, "..");
-const dir = resolve(root, process.env["FLOWSHOT_DIR"] ?? "flowshot-output");
+const dir = resolve(root, process.env["FLOWSHOT_DIR"] ?? defaultOutDir);
 const api = await startViewer({ dir });
 
 process.stdout.write(

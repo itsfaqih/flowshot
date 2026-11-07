@@ -9,7 +9,6 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 import { ViewerSearch } from "@/lib/manifest";
-import { cn } from "@/lib/utils";
 
 const NotFound = () => (
   <main className="mx-auto w-full max-w-7xl px-4 py-16 sm:px-6">
@@ -21,7 +20,7 @@ const NotFound = () => (
         <EmptyDescription>This address is not part of the viewer.</EmptyDescription>
       </EmptyHeader>
       <EmptyContent>
-        <Link to="/" className={cn(buttonVariants({ variant: "outline" }))}>
+        <Link to="/" className={buttonVariants({ variant: "outline" })}>
           Back to all screens
         </Link>
       </EmptyContent>

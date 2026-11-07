@@ -45,7 +45,7 @@ const decode = (part: string): string => {
   }
 };
 
-const pathSegments = (url: URL): string[] =>
+export const pathSegments = (url: URL): string[] =>
   url.pathname
     .split("/")
     .filter((part) => part !== "")

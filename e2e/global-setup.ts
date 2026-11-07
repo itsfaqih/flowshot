@@ -47,10 +47,8 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   const crawlDir = join(work, "crawl");
   const crawl = runCli(["crawl", site.url, "-o", crawlDir]);
   crawl.stdout?.resume();
-  await finished(crawl);
-
+  const [empty] = await Promise.all([view(join(work, "empty")), finished(crawl)]);
   const full = await view(crawlDir);
-  const empty = await view(join(work, "empty"));
   process.env["FLOWSHOT_E2E_URL"] = full.url;
   process.env["FLOWSHOT_E2E_EMPTY_URL"] = empty.url;
   process.env["FLOWSHOT_E2E_SITE_URL"] = site.url;

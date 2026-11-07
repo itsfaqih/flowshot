@@ -57,5 +57,5 @@ function layoutChildren(nodes: readonly AriaNode[]): string[] {
 export const structureOf = (tree: readonly AriaNode[]): string =>
   collapseRuns(layoutChildren(tree)).join(",");
 
-export const hashStructure = (structure: string): string =>
-  createHash("sha256").update(structure).digest("hex").slice(0, 12);
+export const shortHash = (text: string): string =>
+  createHash("sha256").update(text).digest("hex").slice(0, 12);

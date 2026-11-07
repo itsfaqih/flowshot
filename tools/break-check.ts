@@ -129,9 +129,9 @@ const breaks: readonly Break[] = [
   },
   {
     name: "a missing crawl shows the load error",
-    file: "apps/viewer/src/routes/index.tsx",
-    find: "return <CrawlMissing message={load.message} />;",
-    replace: "return <LoadFailed message={load.message} />;",
+    file: "apps/viewer/src/components/load-states.tsx",
+    find: 'load.kind === "missing" ? (',
+    replace: 'load.kind === "never" ? (',
     project: "e2e",
     testFile: "e2e/viewer.spec.ts",
     testName: "user opens the viewer before any crawl",

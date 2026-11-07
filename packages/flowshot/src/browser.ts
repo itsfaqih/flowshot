@@ -7,6 +7,7 @@ import {
   type BrowserContextOptions,
   type LaunchOptions,
 } from "playwright-core";
+import { crawlDefaults } from "./crawl.ts";
 
 export type BrowserSource =
   | {
@@ -63,7 +64,7 @@ export const openBrowser = async (source: BrowserSource): Promise<OpenBrowser> =
       if (source.channel !== undefined) launchOptions.channel = source.channel;
 
       const contextOptions: BrowserContextOptions = {
-        viewport: source.viewport ?? { width: 1280, height: 720 },
+        viewport: source.viewport ?? crawlDefaults.viewport,
       };
 
       if (source.storageState !== undefined) contextOptions.storageState = source.storageState;

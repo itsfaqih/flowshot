@@ -5,8 +5,7 @@ import { Manifest, manifestFileName } from "./manifest.ts";
 
 export type ManifestRead =
   | { readonly kind: "ok"; readonly manifest: Manifest }
-  | { readonly kind: "missing"; readonly path: string }
-  | { readonly kind: "invalid"; readonly path: string; readonly message: string };
+  | { readonly kind: "missing" | "invalid"; readonly message: string };
 
 const readText = async (path: string): Promise<string | null> => {
   try {
@@ -29,13 +28,20 @@ export const readManifest = async (dir: string): Promise<ManifestRead> => {
   const path = join(dir, manifestFileName);
   const text = await readText(path);
 
-  if (text === null) return { kind: "missing", path };
+  if (text === null) return { kind: "missing", message: `No crawl found: ${path} does not exist.` };
   const json = parseJson(text);
 
-  if ("error" in json) return { kind: "invalid", path, message: `not JSON: ${json.error}` };
+  if ("error" in json)
+    return {
+      kind: "invalid",
+      message: `${path} is not a flowshot manifest: not JSON: ${json.error}`,
+    };
   const parsed = Manifest.safeParse(json.json);
 
   if (parsed.success) return { kind: "ok", manifest: parsed.data };
 
-  return { kind: "invalid", path, message: z.prettifyError(parsed.error) };
+  return {
+    kind: "invalid",
+    message: `${path} is not a flowshot manifest: ${z.prettifyError(parsed.error)}`,
+  };
 };

@@ -5,7 +5,7 @@ import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { closeServer, listen } from "./listen.ts";
 import { readManifest } from "./manifest-file.ts";
-import type { Manifest } from "./manifest.ts";
+import { screensDirName, type Manifest } from "./manifest.ts";
 
 export type ViewerOptions = {
   readonly dir: string;
@@ -19,7 +19,7 @@ export type Viewer = {
   readonly close: () => Promise<void>;
 };
 
-export const bundledAssetsDir = fileURLToPath(new URL("./viewer/", import.meta.url));
+const bundledAssetsDir = fileURLToPath(new URL("./viewer/", import.meta.url));
 
 const contentTypes = new Map([
   [".html", "text/html; charset=utf-8"],
@@ -94,17 +94,15 @@ export const startViewer = async (options: ViewerOptions): Promise<Viewer> => {
           return sendJson(res, 200, read.manifest);
         case "missing":
           return sendJson(res, 404, {
-            error: `No crawl found: ${read.path} does not exist. Run \`flowshot crawl <url>\` first.`,
+            error: `${read.message} Run \`flowshot crawl <url>\` first.`,
           });
         case "invalid":
-          return sendJson(res, 500, {
-            error: `${read.path} is not a flowshot manifest: ${read.message}`,
-          });
+          return sendJson(res, 500, { error: read.message });
       }
     }
 
     if (path.startsWith("/shots/")) {
-      const file = inside(join(options.dir, "screens"), path.slice("/shots/".length));
+      const file = inside(join(options.dir, screensDirName), path.slice("/shots/".length));
 
       if (file === null || !(await isFile(file)))
         return sendJson(res, 404, { error: "Screenshot not found" });

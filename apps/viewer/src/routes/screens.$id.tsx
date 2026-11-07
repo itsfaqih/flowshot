@@ -9,7 +9,7 @@ import {
   Maximize2,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { CrawlMissing, DetailSkeleton, LoadFailed, PageShell } from "@/components/load-states";
+import { DetailSkeleton, ManifestUnavailable, PageShell } from "@/components/load-states";
 import { screenTitle, triggerLabel } from "@/components/screen-card";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -23,7 +23,6 @@ import {
 } from "@/components/ui/empty";
 import { pluralize } from "@/lib/format";
 import { filterScreens, loadManifest, shotUrl, type ViewerSearch } from "@/lib/manifest";
-import { cn } from "@/lib/utils";
 
 const collapsedExamples = 5;
 
@@ -105,7 +104,7 @@ const StepLink = ({
       search={search}
       aria-keyshortcuts={direction === "previous" ? "ArrowLeft" : "ArrowRight"}
       title={screenTitle(screen)}
-      className={cn(buttonVariants({ variant: "outline" }))}
+      className={buttonVariants({ variant: "outline" })}
     >
       {content}
     </Link>
@@ -233,7 +232,7 @@ const ScreenDetail = ({
             to="/"
             search={search}
             aria-keyshortcuts="Escape"
-            className={cn(buttonVariants({ variant: "ghost", className: "-ml-2.5" }))}
+            className={buttonVariants({ variant: "ghost", className: "-ml-2.5" })}
           >
             <ArrowLeft data-icon="inline-start" aria-hidden="true" />
             All screens
@@ -300,7 +299,7 @@ const UnknownScreen = ({ id }: { readonly id: string }) => (
         </EmptyDescription>
       </EmptyHeader>
       <EmptyContent>
-        <Link to="/" className={cn(buttonVariants({ variant: "outline" }))}>
+        <Link to="/" className={buttonVariants({ variant: "outline" })}>
           <ArrowLeft data-icon="inline-start" aria-hidden="true" />
           Back to all screens
         </Link>
@@ -313,22 +312,14 @@ const ScreenPage = () => {
   const load = Route.useLoaderData();
   const { id } = Route.useParams();
 
-  switch (load.kind) {
-    case "ok": {
-      const screen = load.manifest.screens.find((candidate) => candidate.id === id);
+  if (load.kind !== "ok") return <ManifestUnavailable load={load} />;
+  const screen = load.manifest.screens.find((candidate) => candidate.id === id);
 
-      return screen === undefined ? (
-        <UnknownScreen id={id} />
-      ) : (
-        <ScreenDetail manifest={load.manifest} screen={screen} />
-      );
-    }
-
-    case "missing":
-      return <CrawlMissing message={load.message} />;
-    case "failed":
-      return <LoadFailed message={load.message} />;
-  }
+  return screen === undefined ? (
+    <UnknownScreen id={id} />
+  ) : (
+    <ScreenDetail manifest={load.manifest} screen={screen} />
+  );
 };
 
 export const Route = createFileRoute("/screens/$id")({

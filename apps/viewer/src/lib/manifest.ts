@@ -1,4 +1,4 @@
-import { Manifest, type Screen } from "flowshot/manifest";
+import { Manifest, ScreenKind, screensDirName, type Screen } from "flowshot/manifest";
 import { z } from "zod";
 
 export type ManifestLoad =
@@ -8,13 +8,11 @@ export type ManifestLoad =
 
 const ServerError = z.object({ error: z.string() });
 
-const readJson = async (
-  response: Response,
-): Promise<{ readonly json: unknown } | { readonly error: string }> => {
+const readJson = async (response: Response): Promise<{ readonly json: unknown } | null> => {
   try {
     return { json: await response.json() };
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : String(error) };
+  } catch {
+    return null;
   }
 };
 
@@ -31,7 +29,7 @@ const fetchManifest = async (): Promise<ManifestLoad> => {
 
   const body = await readJson(response);
 
-  if ("error" in body)
+  if (body === null)
     return {
       kind: "failed",
       message: `The server sent a response that is not JSON (HTTP ${response.status}).`,
@@ -63,16 +61,12 @@ export const loadManifest = (): Promise<ManifestLoad> => {
   return pending;
 };
 
-/** The manifest's `image` is relative to the crawl directory (`screens/<id>.png`); the server serves that folder at `/shots/`. */
+/** The manifest's `image` is relative to the crawl directory, inside the screens folder; the server serves that folder at `/shots/`. */
 export const shotUrl = (screen: Screen): string => {
-  const relative = screen.image.replace(/^screens\//, "");
+  const relative = screen.image.slice(`${screensDirName}/`.length);
 
   return `/shots/${relative.split("/").map(encodeURIComponent).join("/")}`;
 };
-
-export const ScreenKind = z.enum(["page", "state"]);
-
-export type ScreenKind = z.infer<typeof ScreenKind>;
 
 export const ViewerSearch = z.object({
   q: z.string().optional().catch(undefined),
@@ -81,7 +75,7 @@ export const ViewerSearch = z.object({
 
 export type ViewerSearch = z.infer<typeof ViewerSearch>;
 
-export const matchesQuery = (screen: Screen, query: string): boolean => {
+const matchesQuery = (screen: Screen, query: string): boolean => {
   const needle = query.trim().toLowerCase();
 
   if (needle === "") return true;

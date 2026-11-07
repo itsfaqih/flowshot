@@ -11,12 +11,13 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
+import type { ManifestLoad } from "@/lib/manifest";
 
 export const PageShell = ({ children }: { readonly children: ReactNode }) => (
   <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 sm:py-8">{children}</main>
 );
 
-export const CrawlMissing = ({ message }: { readonly message: string }) => (
+const CrawlMissing = ({ message }: { readonly message: string }) => (
   <PageShell>
     <Empty className="border py-16">
       <EmptyHeader>
@@ -38,7 +39,7 @@ export const CrawlMissing = ({ message }: { readonly message: string }) => (
   </PageShell>
 );
 
-export const LoadFailed = ({ message }: { readonly message: string }) => (
+const LoadFailed = ({ message }: { readonly message: string }) => (
   <PageShell>
     <div className="mx-auto flex max-w-2xl flex-col items-start gap-4 py-10">
       <Alert variant="destructive">
@@ -106,3 +107,15 @@ export const DetailSkeleton = () => (
     </div>
   </PageShell>
 );
+
+/** What a route shows when the crawl could not be loaded. */
+export const ManifestUnavailable = ({
+  load,
+}: {
+  readonly load: Exclude<ManifestLoad, { kind: "ok" }>;
+}) =>
+  load.kind === "missing" ? (
+    <CrawlMissing message={load.message} />
+  ) : (
+    <LoadFailed message={load.message} />
+  );

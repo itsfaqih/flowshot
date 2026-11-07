@@ -2,9 +2,11 @@
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { z } from "zod";
+import pkg from "../package.json" with { type: "json" };
 import type { BrowserSource } from "./browser.ts";
 import { crawlDefaults, type CrawlEvent } from "./crawl.ts";
 import { crawlSite } from "./index.ts";
+import { defaultOutDir, describeCrawl, formatTrigger } from "./manifest.ts";
 import { serveMcp } from "./mcp.ts";
 import { startViewer } from "./server.ts";
 
@@ -16,7 +18,7 @@ Usage:
   flowshot mcp                     Run the MCP server on stdio
 
 Crawl options:
-  -o, --out <dir>             Output directory (default: flowshot-output)
+  -o, --out <dir>             Output directory (default: ${defaultOutDir})
       --max-pages <n>         Pages to load at most (default: ${crawlDefaults.maxPages})
       --max-depth <n>         Link hops from the start URL (default: ${crawlDefaults.maxDepth})
       --samples <n>           Pages to load per URL pattern before matching the rest unvisited (default: ${crawlDefaults.samplesPerPattern})
@@ -42,7 +44,7 @@ const PositiveInt = z.coerce.number().int().positive();
 
 const CrawlArgs = z.object({
   url: z.url({ protocol: /^https?$/ }),
-  out: z.string().default("flowshot-output"),
+  out: z.string().default(defaultOutDir),
   "max-pages": PositiveInt.optional(),
   "max-depth": z.coerce.number().int().nonnegative().optional(),
   samples: PositiveInt.optional(),
@@ -58,7 +60,7 @@ const CrawlArgs = z.object({
 });
 
 const ViewArgs = z.object({
-  dir: z.string().default("flowshot-output"),
+  dir: z.string().default(defaultOutDir),
   port: z.coerce.number().int().min(0).max(65_535).optional(),
   host: z.string().optional(),
 });
@@ -85,7 +87,7 @@ const describe = (event: CrawlEvent): string => {
     case "matched":
       return `match  ${event.url}`;
     case "state":
-      return `state  ${event.trigger.role} "${event.trigger.name}"`;
+      return `state  ${formatTrigger(event.trigger)}`;
     case "error":
       return `error  ${event.url}: ${event.message}`;
   }
@@ -148,7 +150,7 @@ const main = async (argv: readonly string[]): Promise<void> => {
   }
 
   if (values.version === true) {
-    process.stdout.write("0.1.0\n");
+    process.stdout.write(`${pkg.version}\n`);
 
     return;
   }
@@ -175,10 +177,7 @@ const main = async (argv: readonly string[]): Promise<void> => {
         sourceOf(args),
       );
 
-      const { stats } = manifest;
-      process.stdout.write(
-        `\n${manifest.screens.length} screens from ${stats.pagesVisited} pages loaded, ${stats.urlsMatchedWithoutVisit} URLs matched without loading, ${manifest.errors.length} errors.\nWrote ${outDir}\n`,
-      );
+      process.stdout.write(`\n${describeCrawl(manifest)}\nWrote ${outDir}\n`);
 
       if (args.view) await view(outDir, undefined, undefined);
 
