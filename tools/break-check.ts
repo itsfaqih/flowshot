@@ -136,6 +136,15 @@ const breaks: readonly Break[] = [
     testFile: "e2e/viewer.spec.ts",
     testName: "user opens the viewer before any crawl",
   },
+  {
+    name: "the Playwright fixture crawls in a fresh context",
+    file: "packages/flowshot/src/playwright.ts",
+    find: "const manifest = await crawl(context, {",
+    replace: "const manifest = await crawl(await (context.browser()?.newContext() ?? context), {",
+    project: "e2e",
+    testFile: "e2e/playwright-fixture.spec.ts",
+    testName: "a Playwright test crawls with its own browser context",
+  },
 ];
 
 const root = resolve(import.meta.dirname, "..");

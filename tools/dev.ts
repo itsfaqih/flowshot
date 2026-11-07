@@ -14,10 +14,12 @@ const viewer = spawn("vp", ["exec", "portless", "run", "vp", "dev"], {
   cwd: resolve(root, "apps/viewer"),
   env: { ...process.env, FLOWSHOT_API: api.url.replace(/\/$/, "") },
   stdio: "inherit",
+  detached: true,
 });
 
+// The viewer runs in its own process group so stopping this script also stops portless and vp dev beneath it.
 const stop = (): void => {
-  viewer.kill("SIGTERM");
+  if (viewer.pid !== undefined) process.kill(-viewer.pid, "SIGTERM");
 };
 
 process.once("SIGINT", stop);
