@@ -2,7 +2,14 @@ import { defineConfig } from "vite-plus";
 
 export default defineConfig({
   pack: {
-    entry: ["src/index.ts", "src/cli.ts", "src/mcp.ts", "src/playwright.ts", "src/manifest.ts"],
+    entry: [
+      "src/index.ts",
+      "src/cli.ts",
+      "src/mcp.ts",
+      "src/playwright.ts",
+      "src/manifest.ts",
+      "src/flow.ts",
+    ],
     dts: {
       generator: "tsgo",
     },

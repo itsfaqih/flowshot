@@ -19,6 +19,10 @@
       "source": "./src/manifest.ts",
       "default": "./dist/manifest.mjs"
     },
+    "./flow": {
+      "source": "./src/flow.ts",
+      "default": "./dist/flow.mjs"
+    },
     "./package.json": "./package.json"
   },
   "scripts": {
