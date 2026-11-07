@@ -1,4 +1,5 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import { buildFlows, flowOrder } from "flowshot/flow";
 import { shotUrl, type Manifest, type Screen } from "flowshot/manifest";
 import {
   ArrowLeft,
@@ -22,7 +23,7 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 import { pluralize } from "@/lib/format";
-import { filterScreens, loadManifest, type ViewerSearch } from "@/lib/manifest";
+import { loadManifest, searchFlows, type ViewerSearch } from "@/lib/manifest";
 
 const collapsedExamples = 5;
 
@@ -213,11 +214,14 @@ const ScreenDetail = ({
   readonly screen: Screen;
 }) => {
   const search = Route.useSearch();
-  const filtered = filterScreens(manifest.screens, search);
 
-  const sequence = filtered.some((candidate) => candidate.id === screen.id)
-    ? filtered
-    : manifest.screens;
+  const matching = flowOrder(searchFlows(manifest.screens, search))
+    .filter((node) => node.matched)
+    .map((node) => node.screen);
+
+  const sequence = matching.some((candidate) => candidate.id === screen.id)
+    ? matching
+    : flowOrder(buildFlows(manifest.screens)).map((node) => node.screen);
 
   const position = sequence.findIndex((candidate) => candidate.id === screen.id);
   const previous = sequence[position - 1];

@@ -1,3 +1,4 @@
+import { buildFlows, filterFlows, type FlowNode } from "flowshot/flow";
 import { Manifest, ScreenKind, type Screen } from "flowshot/manifest";
 import { z } from "zod";
 
@@ -81,9 +82,9 @@ const matchesQuery = (screen: Screen, query: string): boolean => {
   return haystack.some((text) => text.toLowerCase().includes(needle));
 };
 
-export const filterScreens = (screens: readonly Screen[], search: ViewerSearch): Screen[] =>
-  screens.filter(
-    (screen) =>
-      (search.kind === undefined || screen.kind === search.kind) &&
-      matchesQuery(screen, search.q ?? ""),
-  );
+const matchesSearch = (screen: Screen, search: ViewerSearch): boolean =>
+  (search.kind === undefined || screen.kind === search.kind) &&
+  matchesQuery(screen, search.q ?? "");
+
+export const searchFlows = (screens: readonly Screen[], search: ViewerSearch): FlowNode[] =>
+  filterFlows(buildFlows(screens), (screen) => matchesSearch(screen, search));

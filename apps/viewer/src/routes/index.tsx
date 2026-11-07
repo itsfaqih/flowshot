@@ -4,7 +4,7 @@ import { ImageOff, Search, SearchX } from "lucide-react";
 import { CrawlErrors } from "@/components/crawl-errors";
 import { CrawlSummary } from "@/components/crawl-summary";
 import { GallerySkeleton, ManifestUnavailable, PageShell } from "@/components/load-states";
-import { ScreenCard } from "@/components/screen-card";
+import { FlowTree } from "@/components/flow-tree";
 import { Button } from "@/components/ui/button";
 import {
   Empty,
@@ -18,7 +18,8 @@ import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { pluralize } from "@/lib/format";
 import { ScreenKind } from "flowshot/manifest";
-import { filterScreens, loadManifest, type ViewerSearch } from "@/lib/manifest";
+import { flowOrder } from "flowshot/flow";
+import { loadManifest, searchFlows, type ViewerSearch } from "@/lib/manifest";
 
 const kindFilters = [
   { value: "all", label: "All" },
@@ -139,9 +140,12 @@ const NoScreens = () => (
 
 const Gallery = ({ manifest }: { readonly manifest: Manifest }) => {
   const search = Route.useSearch();
-  const visible = filterScreens(manifest.screens, search);
+
+  const flows = searchFlows(manifest.screens, search);
+
+  const matches = flowOrder(flows).filter((node) => node.matched).length;
   const aspectRatio = manifest.viewport.width / manifest.viewport.height;
-  const filtered = visible.length !== manifest.screens.length;
+  const total = pluralize(manifest.screens.length, "screen");
 
   return (
     <PageShell>
@@ -154,23 +158,14 @@ const Gallery = ({ manifest }: { readonly manifest: Manifest }) => {
           <section aria-label="Screens" className="flex flex-col gap-4">
             <Toolbar manifest={manifest} search={search} />
             <p aria-live="polite" className="text-sm text-muted-foreground">
-              {filtered
-                ? `Showing ${visible.length.toLocaleString()} of ${pluralize(manifest.screens.length, "screen")}`
-                : pluralize(manifest.screens.length, "screen")}
+              {matches === manifest.screens.length
+                ? total
+                : `${matches.toLocaleString()} of ${total} match`}
             </p>
-            {visible.length === 0 ? (
+            {flows.length === 0 ? (
               <NoMatches search={search} />
             ) : (
-              <ul className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                {visible.map((screen) => (
-                  <ScreenCard
-                    key={screen.id}
-                    screen={screen}
-                    aspectRatio={aspectRatio}
-                    search={search}
-                  />
-                ))}
-              </ul>
+              <FlowTree flows={flows} aspectRatio={aspectRatio} search={search} />
             )}
           </section>
         )}
