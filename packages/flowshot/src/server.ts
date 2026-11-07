@@ -5,7 +5,7 @@ import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { closeServer, listen } from "./listen.ts";
 import { readManifest } from "./manifest-file.ts";
-import { screensDirName, type Manifest } from "./manifest.ts";
+import { screensDirName, shotsRoute, type Manifest } from "./manifest.ts";
 
 export type ViewerOptions = {
   readonly dir: string;
@@ -51,8 +51,7 @@ const decode = (text: string): string | null => {
   }
 };
 
-/** Resolves the URL-encoded `relative` inside `root`, or null when it is malformed or would escape it. */
-const inside = (root: string, relative: string): string | null => {
+const resolveEncodedWithin = (root: string, relative: string): string | null => {
   const decoded = decode(relative);
 
   if (decoded === null) return null;
@@ -101,8 +100,11 @@ export const startViewer = async (options: ViewerOptions): Promise<Viewer> => {
       }
     }
 
-    if (path.startsWith("/shots/")) {
-      const file = inside(join(options.dir, screensDirName), path.slice("/shots/".length));
+    if (path.startsWith(shotsRoute)) {
+      const file = resolveEncodedWithin(
+        join(options.dir, screensDirName),
+        path.slice(shotsRoute.length),
+      );
 
       if (file === null || !(await isFile(file)))
         return sendJson(res, 404, { error: "Screenshot not found" });
@@ -110,7 +112,7 @@ export const startViewer = async (options: ViewerOptions): Promise<Viewer> => {
       return sendFile(res, file);
     }
 
-    const asset = inside(assets, path.slice(1));
+    const asset = resolveEncodedWithin(assets, path.slice(1));
 
     if (asset !== null && (await isFile(asset))) return sendFile(res, asset);
     const index = join(assets, "index.html");

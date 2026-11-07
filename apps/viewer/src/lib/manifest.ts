@@ -1,4 +1,4 @@
-import { Manifest, ScreenKind, screensDirName, type Screen } from "flowshot/manifest";
+import { Manifest, ScreenKind, type Screen } from "flowshot/manifest";
 import { z } from "zod";
 
 export type ManifestLoad =
@@ -54,18 +54,10 @@ const fetchManifest = async (): Promise<ManifestLoad> => {
 
 let pending: Promise<ManifestLoad> | undefined;
 
-/** Fetches the manifest once per page load; every route shares the result. */
 export const loadManifest = (): Promise<ManifestLoad> => {
   pending ??= fetchManifest();
 
   return pending;
-};
-
-/** The manifest's `image` is relative to the crawl directory, inside the screens folder; the server serves that folder at `/shots/`. */
-export const shotUrl = (screen: Screen): string => {
-  const relative = screen.image.slice(`${screensDirName}/`.length);
-
-  return `/shots/${relative.split("/").map(encodeURIComponent).join("/")}`;
 };
 
 export const ViewerSearch = z.object({

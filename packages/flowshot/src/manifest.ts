@@ -9,6 +9,16 @@ export const screensDirName = "screens";
 /** Where a screen's screenshot lives, relative to the crawl directory. */
 export const imagePath = (id: string): string => `${screensDirName}/${id}.png`;
 
+/** The viewer server serves the screens folder under this route. */
+export const shotsRoute = "/shots/";
+
+export const shotUrl = (screen: { readonly image: string }): string =>
+  `${shotsRoute}${screen.image
+    .slice(`${screensDirName}/`.length)
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/")}`;
+
 export const ScreenKind = z.enum(["page", "state"]);
 
 const Example = z.object({

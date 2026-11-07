@@ -108,7 +108,6 @@ export const DetailSkeleton = () => (
   </PageShell>
 );
 
-/** What a route shows when the crawl could not be loaded. */
 export const ManifestUnavailable = ({
   load,
 }: {

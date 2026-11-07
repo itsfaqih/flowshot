@@ -20,21 +20,17 @@ const env = (name: string): string => {
 };
 
 type Fixtures = {
-  /** The viewer serving a crawl of the fixture site. */
   readonly viewerUrl: string;
-  /** The viewer serving a directory with no crawl. */
   readonly emptyViewerUrl: string;
-  /** The fixture site that was crawled. */
   readonly siteUrl: string;
-  /** Runs `body` as a named report step, then saves and attaches a full-page screenshot. */
-  readonly step: (title: string, body: () => Promise<void>) => Promise<void>;
+  readonly screenshotStep: (title: string, body: () => Promise<void>) => Promise<void>;
 };
 
 const e2eTest = base.extend<Fixtures>({
   viewerUrl: async ({}, use) => use(env("FLOWSHOT_E2E_URL")),
   emptyViewerUrl: async ({}, use) => use(env("FLOWSHOT_E2E_EMPTY_URL")),
   siteUrl: async ({}, use) => use(env("FLOWSHOT_E2E_SITE_URL")),
-  step: async ({ page }, use, testInfo) => {
+  screenshotStep: async ({ page }, use, testInfo) => {
     const dir = join(artifactsRoot, slug(testInfo.title));
     const writes = testInfo.repeatEachIndex === 0;
 
@@ -68,7 +64,6 @@ const e2eTest = base.extend<Fixtures>({
   },
 });
 
-/** The e2e fixtures plus flowshot's own Playwright fixture, so a spec can crawl the fixture site. */
 export const test = mergeTests(e2eTest, flowshotTest);
 
 export { expect };

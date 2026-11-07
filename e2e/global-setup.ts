@@ -16,7 +16,6 @@ const finished = (child: ChildProcess): Promise<void> =>
     ),
   );
 
-/** Starts `flowshot view` and resolves with the URL it prints, failing after 60 seconds. */
 const view = (dir: string): Promise<{ url: string; child: ChildProcess }> => {
   const child = runCli(["view", dir]);
 

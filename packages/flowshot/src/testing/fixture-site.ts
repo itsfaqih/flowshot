@@ -3,7 +3,6 @@ import { closeServer, listen } from "../listen.ts";
 
 export type FixtureSite = {
   readonly url: string;
-  /** Paths requested so far, in order. */
   readonly requests: readonly string[];
   readonly close: () => Promise<void>;
 };
@@ -129,7 +128,6 @@ const render = (path: string): string | null => {
   return null;
 };
 
-/** A small multi-template site on a free port: list and detail pages with id URLs, slug posts, a dialog, tabs, and a logout link. */
 export const startFixtureSite = async (): Promise<FixtureSite> => {
   const requests: string[] = [];
 

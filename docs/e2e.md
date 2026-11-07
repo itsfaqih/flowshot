@@ -25,7 +25,7 @@ A comment at the top of the e2e config states what the suite leaves out: the bro
 
 ## Writing a spec
 
-Explore the flow with the app driver (`docs/app-use.md`) first. Each spec seeds its own data, walks the flow in named steps through the `step` fixture (`e2e/fixtures`), and ends by asserting the outcome the user came for. Run the red check from `docs/falsifiable-tests.md` on the outcome assertion, then run that flow three times in a row (`test:e2e:flow "<flow name>"` with the runner's repeat option). Done when the flow's spec has been seen red and the repeated run passes with zero retries.
+Explore the flow with the app driver (`docs/app-use.md`) first. Each spec seeds its own data, walks the flow in named steps through the `screenshotStep` fixture (`e2e/fixtures`), and ends by asserting the outcome the user came for. Run the red check from `docs/falsifiable-tests.md` on the outcome assertion, then run that flow three times in a row (`test:e2e:flow "<flow name>"` with the runner's repeat option). Done when the flow's spec has been seen red and the repeated run passes with zero retries.
 
 ## Reliability rules
 

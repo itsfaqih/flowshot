@@ -1,9 +1,9 @@
 import { Link } from "@tanstack/react-router";
-import type { Screen } from "flowshot/manifest";
+import { shotUrl, type Screen } from "flowshot/manifest";
 import { MousePointerClick } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { pluralize } from "@/lib/format";
-import { shotUrl, type ViewerSearch } from "@/lib/manifest";
+import type { ViewerSearch } from "@/lib/manifest";
 
 export const triggerLabel = (screen: Extract<Screen, { kind: "state" }>): string =>
   `${screen.trigger.role} “${screen.trigger.name}”`;

@@ -14,9 +14,7 @@ let closeServer: () => Promise<void>;
 const call = async (
   name: string,
   args: Readonly<Record<string, string | number | boolean>>,
-): Promise<CallToolResult> =>
-  // SAFETY: flowshot's tools return CallToolResult content, never the legacy toolResult shape
-  (await client.callTool({ name, arguments: args })) as CallToolResult;
+): Promise<CallToolResult> => client.callTool({ name, arguments: args });
 
 const textOf = (result: CallToolResult): string =>
   result.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");

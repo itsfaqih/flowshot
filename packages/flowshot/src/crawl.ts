@@ -99,8 +99,7 @@ const nextFrame = (page: Page): Promise<void> =>
     () => new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 100))),
   );
 
-/** Waits until two consecutive accessibility snapshots agree, so late-rendering content is in the shot, and returns the structure hash. */
-const settle = async (page: Page): Promise<string> => {
+const settledHash = async (page: Page): Promise<string> => {
   await page.evaluate(() => document.fonts.ready.then(() => undefined));
   let previous = await structure(page);
 
@@ -274,16 +273,19 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
       .filter(({ trigger }) => trigger.name !== "" && !destructiveName.test(trigger.name))
       .slice(0, settings.maxStatesPerScreen);
 
+    const returnToParent = async (): Promise<void> => {
+      await page.goto(url.href, { waitUntil: "load" });
+      await settledHash(page);
+    };
+
     for (const [position, { trigger, index }] of triggers.entries()) {
       try {
-        // The page is still settled on the parent for the first trigger; later ones start from a fresh load.
-        if (position > 0) {
-          await page.goto(url.href, { waitUntil: "load" });
-          await settle(page);
-        }
+        const pageIsStillOnParent = position === 0;
+
+        if (!pageIsStillOnParent) await returnToParent();
 
         await page.locator(triggerSelector).nth(index).click({ timeout: 5_000 });
-        const hash = await settle(page);
+        const hash = await settledHash(page);
         statesExplored += 1;
         const landed = canonicalize(page.url(), url.href);
 
@@ -317,9 +319,10 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
   };
 
   try {
-    // for...of also visits the items enqueueLinks pushes while the loop runs.
-    for (const item of queue) {
-      if (pagesVisited >= settings.maxPages) break;
+    while (queue.length > 0 && pagesVisited < settings.maxPages) {
+      const item = queue.shift();
+
+      if (item === undefined) break;
       const target = skipTarget(item.url);
 
       if (target !== null) {
@@ -339,7 +342,7 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
         if (landed.origin !== start.origin) continue;
         seen.add(landed.href);
         pagesVisited += 1;
-        const hash = await settle(page);
+        const hash = await settledHash(page);
         const { record, isNew } = await recordPage(landed, hash);
         const key = familyKey(item.url);
 

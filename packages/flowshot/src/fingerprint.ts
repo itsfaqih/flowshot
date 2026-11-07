@@ -49,7 +49,6 @@ const skeletonOf = (node: AriaNode): string => {
   return kept.length === 0 ? `${node.role}${level}` : `${node.role}${level}(${kept.join(",")})`;
 };
 
-/** Skeletons of the nodes that carry layout, dropping text and images, which carry data. */
 function layoutChildren(nodes: readonly AriaNode[]): string[] {
   return nodes.flatMap((node) => (dataOnlyRoles.has(node.role) ? [] : [skeletonOf(node)]));
 }

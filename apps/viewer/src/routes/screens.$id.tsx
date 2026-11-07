@@ -1,5 +1,5 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import type { Manifest, Screen } from "flowshot/manifest";
+import { shotUrl, type Manifest, type Screen } from "flowshot/manifest";
 import {
   ArrowLeft,
   ChevronLeft,
@@ -22,7 +22,7 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 import { pluralize } from "@/lib/format";
-import { filterScreens, loadManifest, shotUrl, type ViewerSearch } from "@/lib/manifest";
+import { filterScreens, loadManifest, type ViewerSearch } from "@/lib/manifest";
 
 const collapsedExamples = 5;
 
@@ -30,7 +30,6 @@ const isTyping = (target: EventTarget | null): boolean =>
   target instanceof HTMLElement &&
   (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
 
-/** Escape returns to the gallery; the arrow keys step through the screens the gallery was showing. */
 const useScreenKeys = (previous: Screen | undefined, next: Screen | undefined) => {
   const navigate = useNavigate({ from: "/screens/$id" });
 

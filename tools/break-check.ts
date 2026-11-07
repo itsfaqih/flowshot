@@ -2,13 +2,8 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-/**
- * Applies each deliberate break in turn, runs the test that guards it, and checks the test goes red.
- * A break whose test stays green means the test cannot catch the bug it claims to.
- */
 type Break = {
   readonly name: string;
-  /** `file` is relative to the repo root; a unit or integration `testFile` to `packages/flowshot`. */
   readonly file: string;
   readonly find: string;
   readonly replace: string;
@@ -24,7 +19,7 @@ const breaks: readonly Break[] = [
     find: "family.visits >= settings.samplesPerPattern",
     replace: "family.visits >= Number.POSITIVE_INFINITY",
     project: "integration",
-    testFile: "src/crawl.int.test.ts",
+    testFile: "packages/flowshot/src/crawl.int.test.ts",
     testName: "records every product URL",
   },
   {
@@ -33,7 +28,7 @@ const breaks: readonly Break[] = [
     find: "values.size >= 3",
     replace: "values.size >= 2",
     project: "integration",
-    testFile: "src/crawl.int.test.ts",
+    testFile: "packages/flowshot/src/crawl.int.test.ts",
     testName: "learns a slug parameter",
   },
   {
@@ -42,7 +37,7 @@ const breaks: readonly Break[] = [
     find: "settings.exclude.test(url.pathname)",
     replace: "settings.exclude.test('')",
     project: "integration",
-    testFile: "src/crawl.int.test.ts",
+    testFile: "packages/flowshot/src/crawl.int.test.ts",
     testName: "never follows the logout link",
   },
   {
@@ -51,7 +46,7 @@ const breaks: readonly Break[] = [
     find: "!destructiveName.test(trigger.name)",
     replace: "!destructiveName.test('')",
     project: "integration",
-    testFile: "src/crawl.int.test.ts",
+    testFile: "packages/flowshot/src/crawl.int.test.ts",
     testName: "captures dialogs and unselected tabs",
   },
   {
@@ -60,7 +55,7 @@ const breaks: readonly Break[] = [
     find: 'const dataOnlyRoles = new Set(["text", "img"]);',
     replace: "const dataOnlyRoles = new Set<string>();",
     project: "unit",
-    testFile: "src/fingerprint.test.ts",
+    testFile: "packages/flowshot/src/fingerprint.test.ts",
     testName: "ignores text and image nodes",
   },
   {
@@ -69,7 +64,7 @@ const breaks: readonly Break[] = [
     find: "target === base || target.startsWith(base + sep) ? target : null",
     replace: "target",
     project: "integration",
-    testFile: "src/server.int.test.ts",
+    testFile: "packages/flowshot/src/server.int.test.ts",
     testName: "refuses",
   },
   {
@@ -78,7 +73,7 @@ const breaks: readonly Break[] = [
     find: '{ type: "image", data: image.toString("base64"), mimeType: "image/png" },',
     replace: "",
     project: "integration",
-    testFile: "src/mcp.int.test.ts",
+    testFile: "packages/flowshot/src/mcp.int.test.ts",
     testName: "crawls, lists, returns a screenshot",
   },
   {
@@ -87,7 +82,7 @@ const breaks: readonly Break[] = [
     find: "const page = await context.newPage();",
     replace: "const page = context.pages()[0] ?? (await context.newPage());",
     project: "integration",
-    testFile: "src/browser.int.test.ts",
+    testFile: "packages/flowshot/src/browser.int.test.ts",
     testName: "leaves the session running",
   },
   {
@@ -97,7 +92,7 @@ const breaks: readonly Break[] = [
     replace:
       'return { context, close: async () => { await (await browser.newBrowserCDPSession()).send("Browser.close").catch(() => undefined); } };',
     project: "integration",
-    testFile: "src/browser.int.test.ts",
+    testFile: "packages/flowshot/src/browser.int.test.ts",
     testName: "leaves the session running",
   },
   {
@@ -106,7 +101,7 @@ const breaks: readonly Break[] = [
     find: "if (values.version === true) {",
     replace: "if (values.version === true && command !== undefined) {",
     project: "integration",
-    testFile: "src/cli.int.test.ts",
+    testFile: "packages/flowshot/src/cli.int.test.ts",
     testName: "prints the package version",
   },
   {
@@ -161,7 +156,7 @@ const root = resolve(import.meta.dirname, "..");
 const command = (item: Break): readonly string[] =>
   item.project === "e2e"
     ? ["run", "test:e2e:flow", item.testName]
-    : ["test", "run", "--project", item.project, item.testFile, "-t", item.testName];
+    : ["test", "run", "--project", item.project, resolve(root, item.testFile), "-t", item.testName];
 
 const only = process.argv[2];
 let failures = 0;
