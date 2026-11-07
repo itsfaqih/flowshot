@@ -3,7 +3,8 @@ import { extname, join, resolve } from "node:path";
 import { test as base, expect, mergeTests } from "@playwright/test";
 import { test as flowshotTest } from "../packages/flowshot/src/playwright.ts";
 
-const artifactsRoot = resolve(import.meta.dirname, "../e2e-artifacts");
+const artifactsRoot =
+  process.env["E2E_ARTIFACTS_DIR"] ?? resolve(import.meta.dirname, "../e2e-artifacts");
 
 const slug = (text: string): string =>
   text

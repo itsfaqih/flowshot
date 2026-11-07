@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 type Break = {
   readonly name: string;
@@ -153,6 +154,9 @@ const breaks: readonly Break[] = [
 
 const root = resolve(import.meta.dirname, "..");
 
+// Red runs write screenshots of broken screens; keep them out of e2e-artifacts.
+const artifactsDir = mkdtempSync(join(tmpdir(), "flowshot-break-check-"));
+
 const command = (item: Break): readonly string[] =>
   item.project === "e2e"
     ? ["run", "test:e2e:flow", item.testName]
@@ -179,17 +183,24 @@ for (const item of breaks.filter(
     const run = spawnSync("vp", command(item), {
       cwd: item.project === "e2e" ? root : resolve(root, "packages/flowshot"),
       encoding: "utf8",
+      env: { ...process.env, E2E_ARTIFACTS_DIR: artifactsDir },
     });
 
     const red = run.status !== 0 && /\d+ failed/.test(run.stdout);
 
     process.stdout.write(`${red ? "RED   " : "GREEN "} ${item.name}\n`);
 
-    if (!red) failures += 1;
+    if (!red) {
+      failures += 1;
+      const output = `${run.stdout}${run.stderr}`.trim().split("\n").slice(-15).join("\n");
+      process.stdout.write(`       exit ${run.status ?? run.signal}\n${output}\n`);
+    }
   } finally {
     writeFileSync(path, original);
   }
 }
+
+rmSync(artifactsDir, { recursive: true, force: true });
 
 process.stdout.write(
   failures === 0 ? "Every break was caught.\n" : `${failures} break(s) not caught.\n`,
