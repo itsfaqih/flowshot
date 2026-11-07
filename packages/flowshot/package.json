@@ -1,0 +1,55 @@
+{
+  "name": "flowshot",
+  "version": "0.1.0",
+  "description": "Screenshot every distinct screen of a website once per template, then browse them in a local viewer. CLI, MCP server, library, Playwright fixture, and agent-browser attach mode.",
+  "license": "MIT",
+  "bin": {
+    "flowshot": "./dist/cli.mjs"
+  },
+  "files": [
+    "dist",
+    "skills"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./dist/index.mjs",
+    "./playwright": "./dist/playwright.mjs",
+    "./mcp": "./dist/mcp.mjs",
+    "./manifest": {
+      "source": "./src/manifest.ts",
+      "default": "./dist/manifest.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "vp pack && node scripts/copy-viewer.ts",
+    "test": "vp test run --project unit",
+    "test:integration": "vp test run --project integration"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@playwright/test": "catalog:",
+    "@types/node": "catalog:",
+    "agent-browser": "0.41.2",
+    "fast-check": "catalog:",
+    "playwright-core": "catalog:",
+    "typescript": "7.0.2",
+    "vite-plus": "catalog:"
+  },
+  "peerDependencies": {
+    "@playwright/test": ">=1.63.0",
+    "playwright-core": ">=1.63.0"
+  },
+  "peerDependenciesMeta": {
+    "@playwright/test": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
