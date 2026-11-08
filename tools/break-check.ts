@@ -252,10 +252,30 @@ const breaks: readonly Break[] = [
     testName: "user browses the screens of a crawl",
   },
   {
-    name: "Next follows manifest order instead of flow order",
+    name: "Next lists branches the search hides",
     file: "apps/viewer/src/routes/screens.$id.tsx",
-    find: "    ? matching\n",
-    replace: "    ? manifest.screens\n",
+    find: "filtered?.node.children ?? children;",
+    replace: "children ?? filtered?.node.children;",
+    project: "e2e",
+    testFile: "e2e/viewer.spec.ts",
+    testName: "user follows a crawl's flows",
+  },
+  {
+    name: "Next lists grandchildren beside the branches",
+    file: "apps/viewer/src/routes/screens.$id.tsx",
+    find: "const branches = filtered?.node.children ?? children;",
+    replace:
+      "const branches = (filtered?.node.children ?? children).flatMap((child) => [child, ...child.children]);",
+    project: "e2e",
+    testFile: "e2e/viewer.spec.ts",
+    testName: "user follows a crawl's flows",
+  },
+  {
+    name: "Previous goes to the start of the flow",
+    file: "apps/viewer/src/routes/screens.$id.tsx",
+    find: "const previous = place?.parent?.screen;",
+    replace:
+      "const previous = place?.parent === undefined ? undefined : buildFlows(manifest.screens)[0]?.screen;",
     project: "e2e",
     testFile: "e2e/viewer.spec.ts",
     testName: "user follows a crawl's flows",

@@ -19,7 +19,7 @@ import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { pluralize } from "@/lib/format";
 import { ScreenKind } from "flowshot/manifest";
-import { flowOrder } from "flowshot/flow";
+import { buildFlows, flowOrder } from "flowshot/flow";
 import { loadManifest, searchFlows, type ViewerSearch } from "@/lib/manifest";
 
 const kindFilters = [
@@ -142,7 +142,10 @@ const NoScreens = () => (
 const Gallery = ({ manifest }: { readonly manifest: Manifest }) => {
   const search = Route.useSearch();
 
-  const flows = useMemo(() => searchFlows(manifest.screens, search), [manifest.screens, search]);
+  const flows = useMemo(
+    () => searchFlows(buildFlows(manifest.screens), search),
+    [manifest.screens, search],
+  );
 
   const matches = flowOrder(flows).filter((node) => node.matched).length;
   const total = pluralize(manifest.screens.length, "screen");

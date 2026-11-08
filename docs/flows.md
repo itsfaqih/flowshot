@@ -18,7 +18,9 @@ Only the link that first queued a URL counts. Most sites repeat one navigation b
 
 ## Order
 
-`manifest.screens` lists screens in the order the crawl created them: pages in visit order, each state right after the page it was found on. A screen's source therefore always comes before it, and siblings keep the order the crawl discovered them. `flowshot/flow` builds the trees from that order (`buildFlows`), filters them while keeping matching screens' ancestors as context (`filterFlows`), and walks them parent first (`flowOrder`), which is the order Previous and Next follow on a screen's page. A screen whose source is missing from the list, or listed after it, starts its own flow.
+`manifest.screens` lists screens in the order the crawl created them: pages in visit order, each state right after the page it was found on. A screen's source therefore always comes before it, and siblings keep the order the crawl discovered them. `flowshot/flow` builds the trees from that order (`buildFlows`), filters them while keeping matching screens' ancestors as context (`filterFlows`), walks them parent first (`flowOrder`), and finds a screen with its parent (`findFlowPlace`). A screen whose source is missing from the list, or listed after it, starts its own flow.
+
+On a screen's page, Previous goes to the screen it was reached from, and Next lists the screens it leads to, each named by the trigger that reached it, in up to two lines. While a search or kind filter is active, Next keeps only the branches that lead to a match and says how many it hides.
 
 ## How the viewer draws them
 

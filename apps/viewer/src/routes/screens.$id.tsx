@@ -1,5 +1,5 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { buildFlows, flowOrder } from "flowshot/flow";
+import { buildFlows, findFlowPlace, type FlowNode } from "flowshot/flow";
 import { shotUrl, type Manifest, type Screen } from "flowshot/manifest";
 import {
   ArrowLeft,
@@ -9,7 +9,7 @@ import {
   FileQuestion,
   Maximize2,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { DetailSkeleton, ManifestUnavailable, PageShell } from "@/components/load-states";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -66,27 +66,19 @@ const useScreenKeys = (previous: Screen | undefined, next: Screen | undefined) =
   }, [navigate, previous, next]);
 };
 
-const StepLink = ({
+const PreviousLink = ({
   screen,
-  direction,
   search,
 }: {
   readonly screen: Screen | undefined;
-  readonly direction: "previous" | "next";
   readonly search: ViewerSearch;
 }) => {
-  const content =
-    direction === "previous" ? (
-      <>
-        <ChevronLeft data-icon="inline-start" aria-hidden="true" />
-        Previous
-      </>
-    ) : (
-      <>
-        Next
-        <ChevronRight data-icon="inline-end" aria-hidden="true" />
-      </>
-    );
+  const content = (
+    <>
+      <ChevronLeft data-icon="inline-start" aria-hidden="true" />
+      Previous
+    </>
+  );
 
   if (screen === undefined) {
     return (
@@ -101,12 +93,115 @@ const StepLink = ({
       to="/screens/$id"
       params={{ id: screen.id }}
       search={search}
-      aria-keyshortcuts={direction === "previous" ? "ArrowLeft" : "ArrowRight"}
+      aria-keyshortcuts="ArrowLeft"
       title={screenTitle(screen)}
       className={buttonVariants({ variant: "outline" })}
     >
       {content}
     </Link>
+  );
+};
+
+const Branch = ({
+  screen,
+  first,
+  search,
+}: {
+  readonly screen: Screen;
+  readonly first: boolean;
+  readonly search: ViewerSearch;
+}) => {
+  const detailsId = useId();
+  const trigger = screen.reachedFrom?.trigger;
+  const name = trigger?.name ?? screenTitle(screen);
+
+  return (
+    <li className="min-w-0">
+      <Link
+        to="/screens/$id"
+        params={{ id: screen.id }}
+        search={search}
+        aria-label={name}
+        aria-describedby={detailsId}
+        aria-keyshortcuts={first ? "ArrowRight" : undefined}
+        title={name}
+        className="flex min-w-0 items-center gap-3 rounded-xl border px-3 py-2 outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50"
+      >
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="line-clamp-2 text-sm font-medium break-words">{name}</span>
+          <span
+            id={detailsId}
+            className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground"
+          >
+            <span className="truncate">
+              {trigger?.role ?? screen.kind} ·{" "}
+              <span className="font-mono">{screen.urlPattern}</span>
+            </span>
+            {screen.kind === "state" ? (
+              <>
+                {" "}
+                <Badge variant="outline">State</Badge>
+              </>
+            ) : null}
+          </span>
+        </span>
+        <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+      </Link>
+    </li>
+  );
+};
+
+const Branches = ({
+  screen,
+  branches,
+  hidden,
+  search,
+}: {
+  readonly screen: Screen;
+  readonly branches: readonly FlowNode[];
+  readonly hidden: number;
+  readonly search: ViewerSearch;
+}) => {
+  const titleId = useId();
+
+  return (
+    <nav aria-labelledby={titleId} className="flex flex-col gap-3">
+      <h2 id={titleId} className="text-sm font-medium">
+        Next{" "}
+        <span className="font-normal text-muted-foreground">
+          ({branches.length.toLocaleString()})
+        </span>
+      </h2>
+      {branches.length > 0 ? (
+        <ul className="grid gap-2 sm:grid-cols-2">
+          {branches.map((branch, index) => (
+            <Branch
+              key={branch.screen.id}
+              screen={branch.screen}
+              first={index === 0}
+              search={search}
+            />
+          ))}
+        </ul>
+      ) : hidden === 0 ? (
+        <p className="text-sm text-muted-foreground">
+          End of this flow. The crawl reached no other screen from here.
+        </p>
+      ) : null}
+      {hidden > 0 ? (
+        <p className="text-sm text-muted-foreground">
+          {pluralize(hidden, "more screen")} hidden by the filter.{" "}
+          <Link
+            to="/screens/$id"
+            params={{ id: screen.id }}
+            search={{}}
+            className="rounded-sm font-medium text-foreground underline underline-offset-4 outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+          >
+            Show all
+          </Link>
+        </p>
+      ) : null}
+    </nav>
   );
 };
 
@@ -214,19 +309,16 @@ const ScreenDetail = ({
 }) => {
   const search = Route.useSearch();
 
-  const matching = flowOrder(searchFlows(manifest.screens, search))
-    .filter((node) => node.matched)
-    .map((node) => node.screen);
-
-  const sequence = matching.some((candidate) => candidate.id === screen.id)
-    ? matching
-    : flowOrder(buildFlows(manifest.screens)).map((node) => node.screen);
-
-  const position = sequence.findIndex((candidate) => candidate.id === screen.id);
-  const previous = sequence[position - 1];
-  const next = sequence[position + 1];
+  const flows = useMemo(() => buildFlows(manifest.screens), [manifest.screens]);
+  const place = findFlowPlace(flows, screen.id);
+  const filtered = findFlowPlace(searchFlows(flows, search), screen.id);
+  const previous = place?.parent?.screen;
+  const children = place?.node.children ?? [];
+  // A screen opened by URL outside the search's matches shows its whole flow.
+  const branches = filtered?.node.children ?? children;
+  const hidden = children.length - branches.length;
   const src = shotUrl(screen);
-  useScreenKeys(previous, next);
+  useScreenKeys(previous, branches[0]?.screen);
 
   return (
     <PageShell>
@@ -241,13 +333,7 @@ const ScreenDetail = ({
             <ArrowLeft data-icon="inline-start" aria-hidden="true" />
             All screens
           </Link>
-          <div className="flex items-center gap-2">
-            <StepLink screen={previous} direction="previous" search={search} />
-            <span className="min-w-16 text-center text-sm text-muted-foreground tabular-nums">
-              {position + 1} of {sequence.length}
-            </span>
-            <StepLink screen={next} direction="next" search={search} />
-          </div>
+          <PreviousLink screen={previous} search={search} />
         </nav>
 
         <header className="flex flex-col gap-4">
@@ -258,6 +344,8 @@ const ScreenDetail = ({
           </div>
           <Facts screen={screen} manifest={manifest} />
         </header>
+
+        <Branches screen={screen} branches={branches} hidden={hidden} search={search} />
 
         <figure className="flex flex-col gap-2">
           <div className="overflow-auto rounded-xl border bg-muted">

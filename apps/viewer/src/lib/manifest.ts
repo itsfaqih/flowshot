@@ -1,4 +1,4 @@
-import { buildFlows, filterFlows, type FlowNode } from "flowshot/flow";
+import { filterFlows, type FlowNode } from "flowshot/flow";
 import { Manifest, ScreenKind, type Screen } from "flowshot/manifest";
 import { z } from "zod";
 
@@ -86,5 +86,5 @@ const matchesSearch = (screen: Screen, search: ViewerSearch): boolean =>
   (search.kind === undefined || screen.kind === search.kind) &&
   matchesQuery(screen, search.q ?? "");
 
-export const searchFlows = (screens: readonly Screen[], search: ViewerSearch): FlowNode[] =>
-  filterFlows(buildFlows(screens), (screen) => matchesSearch(screen, search));
+export const searchFlows = (flows: readonly FlowNode[], search: ViewerSearch): FlowNode[] =>
+  filterFlows(flows, (screen) => matchesSearch(screen, search));

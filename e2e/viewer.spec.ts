@@ -33,10 +33,9 @@ test("user browses the screens of a crawl", async ({
     await expect(examples.getByRole("listitem").filter({ hasText: /loaded$/ })).toHaveCount(2);
   });
 
-  await screenshotStep("screenshotStep to the next screen and back to the gallery", async () => {
-    const title = await page.getByRole("heading", { level: 1 }).textContent();
-    await page.getByRole("link", { name: "Next" }).click();
-    await expect(page.getByRole("heading", { level: 1 })).not.toHaveText(title ?? "");
+  await screenshotStep("step back to the screen that led here, then to the gallery", async () => {
+    await page.getByRole("link", { name: "Previous" }).click();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Products");
     await page.getByRole("link", { name: "All screens" }).click();
     await expect(productCard).toBeVisible();
   });
@@ -79,6 +78,8 @@ test("user follows a crawl's flows", async ({ page, screenshotStep, viewerUrl })
     name: /^About · History, .*; reached by tab “History” from About$/,
   });
 
+  const next = page.getByRole("navigation", { name: /^Next/ });
+
   await screenshotStep("see each screen under the screen it was reached from", async () => {
     await page.goto(viewerUrl);
     await expect(product).toHaveAttribute("aria-level", "3");
@@ -93,10 +94,54 @@ test("user follows a crawl's flows", async ({ page, screenshotStep, viewerUrl })
     await expect(page.getByText("link “Product 101”")).toBeVisible();
   });
 
-  await screenshotStep("step to the next screen in flow order", async () => {
-    await page.getByRole("link", { name: "Next" }).click();
-    await expect(page.getByRole("heading", { level: 1 })).toHaveText("hello-world");
-    await expect(page.getByText("5 of 9")).toBeVisible();
+  await screenshotStep("see that the flow ends here and step back to its source", async () => {
+    await expect(next).toContainText(
+      "End of this flow. The crawl reached no other screen from here.",
+    );
+    await page.getByRole("link", { name: "Previous" }).click();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Products");
+  });
+
+  await screenshotStep("go back to the start and see every branch it leads to", async () => {
+    await page.keyboard.press("ArrowLeft");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Home");
+    await expect(next.getByRole("list")).toMatchAriaSnapshot(`
+      - list:
+        - /children: equal
+        - listitem:
+          - link "Open settings"
+        - listitem:
+          - link "Products"
+        - listitem:
+          - link "About"
+        - listitem:
+          - link "Pricing"
+        - listitem:
+          - link "Terms"
+    `);
+  });
+
+  await screenshotStep("follow a branch, then its first branch from the keyboard", async () => {
+    await next.getByRole("link", { name: "About", exact: true }).click();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("About");
+    await page.keyboard.press("ArrowRight");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("About · History");
+  });
+
+  await screenshotStep("see only the branches that lead to a search match", async () => {
+    await page.goto(viewerUrl);
+    await page.getByRole("searchbox", { name: "Search screens" }).fill("/blog/");
+    await flows.getByRole("treeitem", { name: /^Home,/ }).click();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Home");
+    await expect(next.getByRole("listitem")).toHaveCount(1);
+    await expect(next.getByRole("listitem").getByRole("link")).toHaveAccessibleName("Products");
+    await expect(next).toContainText("4 more screens hidden by the filter.");
+  });
+
+  await screenshotStep("show every branch again", async () => {
+    await next.getByRole("link", { name: "Show all" }).click();
+    await expect(next.getByRole("listitem")).toHaveCount(5);
+    await expect(next).not.toContainText("hidden by the filter");
   });
 });
 
