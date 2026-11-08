@@ -103,6 +103,13 @@ describe("crawl", () => {
     });
   });
 
+  test("names a link by its rendered text, with a space where its lines break", () => {
+    expect(titled("hello-world")?.reachedFrom?.trigger).toEqual({
+      role: "link",
+      name: "hello-world Read the post",
+    });
+  });
+
   test("records the control that opened each state on its page", () => {
     expect(titled("About · History")?.reachedFrom).toEqual({
       screenId: titled("About")?.id,

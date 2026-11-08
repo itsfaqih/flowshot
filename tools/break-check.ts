@@ -252,6 +252,15 @@ const breaks: readonly Break[] = [
     testName: "user follows a crawl's flows",
   },
   {
+    name: "link names join block children without spaces",
+    file: "packages/flowshot/src/crawl.ts",
+    find: "text: anchor instanceof HTMLElement ? anchor.innerText : anchor.textContent,",
+    replace: "text: anchor.textContent,",
+    project: "integration",
+    testFile: "packages/flowshot/src/crawl.int.test.ts",
+    testName: "names a link by its rendered text",
+  },
+  {
     name: "the Playwright fixture crawls in a fresh context",
     file: "packages/flowshot/src/playwright.ts",
     find: "const manifest = await crawl(context, {",

@@ -60,7 +60,7 @@ const pages = new Map<string, () => string>([
     () =>
       layout(
         "Blog",
-        `<h1>Blog</h1><ul>${postSlugs.map((slug) => `<li><a href="/blog/${slug}">${slug}</a></li>`).join("")}</ul>`,
+        `<h1>Blog</h1><ul>${postSlugs.map((slug) => `<li><a href="/blog/${slug}"><span style="display:block">${slug}</span><span>Read the post</span></a></li>`).join("")}</ul>`,
       ),
   ],
   [

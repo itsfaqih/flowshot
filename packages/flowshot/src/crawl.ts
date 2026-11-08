@@ -257,7 +257,7 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
       anchors.map((anchor) => ({
         href: anchor.getAttribute("href") ?? "",
         label: anchor.getAttribute("aria-label"),
-        text: anchor.textContent,
+        text: anchor instanceof HTMLElement ? anchor.innerText : anchor.textContent,
       })),
     );
 
@@ -286,7 +286,7 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
       found.map((element) => ({
         role: element.getAttribute("role") ?? element.tagName.toLowerCase(),
         label: element.getAttribute("aria-label"),
-        text: element.textContent,
+        text: element instanceof HTMLElement ? element.innerText : element.textContent,
       })),
     );
 

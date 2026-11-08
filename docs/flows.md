@@ -6,7 +6,7 @@ The viewer draws a crawl as **flows**: trees of screens in which each screen sit
 
 Every screen in `manifest.json` (version 2) has a `reachedFrom` field:
 
-- A **page** records the page whose link first queued its URL: `{ screenId, trigger: { role: "link", name } }`. The name is the link's `aria-label`, else its text (whitespace collapsed, at most 80 characters), else the URL's path. `screenId` is the screen that page was grouped into, so a link on `/blog` reports the screen that `/blog` and `/products` share.
+- A **page** records the page whose link first queued its URL: `{ screenId, trigger: { role: "link", name } }`. The name is the link's `aria-label`, else its rendered text (`innerText`, so a line break between block children becomes a space; whitespace collapsed, at most 80 characters), else the URL's path. `screenId` is the screen that page was grouped into, so a link on `/blog` reports the screen that `/blog` and `/products` share.
 - A **state** records the page it was opened on and the control that opened it, such as `{ role: "tab", name: "History" }`.
 - `reachedFrom` is `null` only for a page no link led to: the start page, or the page a redirecting start URL landed on.
 
