@@ -22,4 +22,10 @@ Only the link that first queued a URL counts. Most sites repeat one navigation b
 
 ## How the viewer draws them
 
-`apps/viewer/src/components/flow-tree.tsx` renders each flow as nested lists. A screen's children form a list to its right, top-aligned with it, and CSS pseudo-elements draw the connectors: a stub from the parent card, a spine down the children, and a stub into each child carrying the trigger's label. All lines sit at one height, `--flow-y`, the middle of a card's thumbnail, so they meet the cards without measuring the layout.
+`apps/viewer/src/components/flow-canvas.tsx` draws the flows with `@diagram/view`, the read-only canvas from the Diagram project. The component turns the filtered flows into plain data: one card per screen in flow order, and one edge from each screen to each child, labelled with the child's trigger. A child that is a state gets a dashed `state` edge; a page gets a solid `navigation` edge. The canvas lays the forest out left to right, pans and zooms, and makes every card a `treeitem` whose name says how it was reached. Clicking a card or pressing Enter on it opens the screen's page.
+
+While a search or kind filter is active, matching screens get the accent ring and the ancestors kept for context are dimmed. `.flow-canvas` in `apps/viewer/src/index.css` maps the shadcn tokens onto the canvas's `--diagram-*` variables, so it follows light and dark mode with the rest of the viewer.
+
+### Updating `@diagram/view`
+
+The package is not published. The viewer depends on a packed tarball checked in at `vendor/diagram-view-<version>.tgz`. To take a newer build, run `vp run build`, then `vp pm pack --pack-destination <flowshot>/vendor` in the Diagram repo's `packages/view`, point `apps/viewer/package.json` at the new file, run `vp install`, and delete the old tarball.

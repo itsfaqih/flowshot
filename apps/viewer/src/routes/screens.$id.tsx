@@ -11,7 +11,6 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { DetailSkeleton, ManifestUnavailable, PageShell } from "@/components/load-states";
-import { screenTitle, triggerLabel } from "@/components/screen-card";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
@@ -22,7 +21,7 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
-import { pluralize } from "@/lib/format";
+import { pluralize, screenTitle, triggerLabel } from "@/lib/format";
 import { loadManifest, searchFlows, type ViewerSearch } from "@/lib/manifest";
 
 const collapsedExamples = 5;

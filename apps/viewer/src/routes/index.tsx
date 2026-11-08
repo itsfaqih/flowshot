@@ -1,10 +1,11 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { useMemo } from "react";
 import type { Manifest } from "flowshot/manifest";
 import { ImageOff, Search, SearchX } from "lucide-react";
 import { CrawlErrors } from "@/components/crawl-errors";
 import { CrawlSummary } from "@/components/crawl-summary";
 import { GallerySkeleton, ManifestUnavailable, PageShell } from "@/components/load-states";
-import { FlowTree } from "@/components/flow-tree";
+import { FlowCanvas } from "@/components/flow-canvas";
 import { Button } from "@/components/ui/button";
 import {
   Empty,
@@ -141,10 +142,9 @@ const NoScreens = () => (
 const Gallery = ({ manifest }: { readonly manifest: Manifest }) => {
   const search = Route.useSearch();
 
-  const flows = searchFlows(manifest.screens, search);
+  const flows = useMemo(() => searchFlows(manifest.screens, search), [manifest.screens, search]);
 
   const matches = flowOrder(flows).filter((node) => node.matched).length;
-  const aspectRatio = manifest.viewport.width / manifest.viewport.height;
   const total = pluralize(manifest.screens.length, "screen");
 
   return (
@@ -165,7 +165,7 @@ const Gallery = ({ manifest }: { readonly manifest: Manifest }) => {
             {flows.length === 0 ? (
               <NoMatches search={search} />
             ) : (
-              <FlowTree flows={flows} aspectRatio={aspectRatio} search={search} />
+              <FlowCanvas flows={flows} viewport={manifest.viewport} search={search} />
             )}
           </section>
         )}

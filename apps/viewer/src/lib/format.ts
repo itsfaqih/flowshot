@@ -1,3 +1,5 @@
+import type { Screen, Trigger } from "flowshot/manifest";
+
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
 export const formatDate = (iso: string): string => {
@@ -18,3 +20,8 @@ export const formatDuration = (ms: number): string => {
 
 export const pluralize = (count: number, singular: string): string =>
   `${count.toLocaleString()} ${singular}${count === 1 ? "" : "s"}`;
+
+export const triggerLabel = (trigger: Trigger): string => `${trigger.role} “${trigger.name}”`;
+
+export const screenTitle = (screen: Screen): string =>
+  screen.title.trim() === "" ? "Untitled screen" : screen.title;

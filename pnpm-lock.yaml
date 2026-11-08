@@ -220,6 +220,9 @@ importers:
       '@base-ui/react':
         specifier: 1.9.0
         version: 1.9.0(@types/react@19.3.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@diagram/view':
+        specifier: file:../../vendor/diagram-view-0.1.0.tgz
+        version: file:vendor/diagram-view-0.1.0.tgz
       '@fontsource-variable/geist':
         specifier: 5.3.0
         version: 5.3.0
@@ -483,6 +486,10 @@ packages:
 
   '@cacheable/utils@2.5.0':
     resolution: {integrity: sha512-buipgOVDkkPXNR5+xBpDw7Zk2n1EvU7qBJCNUcL7rhQ//kfpOXPAvQ511Os0vpLYJ1pZnvudNytkQt2hst3wqA==}
+
+  '@diagram/view@file:vendor/diagram-view-0.1.0.tgz':
+    resolution: {integrity: sha512-/Mk7drh/yoaE1P1SUjj+bZqi91xL16Eid2Jn6/7Z3Kcpxp563djAbdzV02CMYqJYlDUPVqA/nZGQoJvq+5LHog==, tarball: file:vendor/diagram-view-0.1.0.tgz}
+    version: 0.1.0
 
   '@dotenvx/dotenvx@1.75.1':
     resolution: {integrity: sha512-/BITOC9dmS/edY2zQwZNicQ059O6RKabtQfyEafV0nGtfYRNHYy1DIPiYVcov40+tob9hfmBnbR963dS+EQ1DQ==}
@@ -3195,6 +3202,8 @@ snapshots:
     dependencies:
       hashery: 1.5.1
       keyv: 5.6.0
+
+  '@diagram/view@file:vendor/diagram-view-0.1.0.tgz': {}
 
   '@dotenvx/dotenvx@1.75.1':
     dependencies:
