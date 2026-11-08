@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vite-plus/test";
-import { buildFlows, filterFlows, flowOrder } from "./flow.ts";
+import { buildFlows, filterFlows, findFlowPlace, flowOrder } from "./flow.ts";
 import type { Reach, Screen } from "./manifest.ts";
 
 const base = (id: string) => ({
@@ -148,5 +148,42 @@ describe("flowOrder", () => {
       "about",
       "history",
     ]);
+  });
+});
+
+describe("findFlowPlace", () => {
+  test("finds a root screen with no parent", () => {
+    const place = findFlowPlace(buildFlows(crawl), "home");
+
+    expect(place?.node.screen).toBe(home);
+    expect(place?.parent).toBeUndefined();
+  });
+
+  test("finds a nested screen with the screen it was reached from and the screens it leads to", () => {
+    const place = findFlowPlace(buildFlows(crawl), "products");
+
+    expect(place?.parent?.screen).toBe(home);
+    expect(place?.node.children.map((child) => child.screen.id)).toEqual(["product"]);
+  });
+
+  test("finds a leaf two levels down under its own parent", () => {
+    const place = findFlowPlace(buildFlows(crawl), "history");
+
+    expect(place?.parent?.screen).toBe(about);
+    expect(place?.node.children).toEqual([]);
+  });
+
+  test("finds nothing for a screen the flows do not hold", () => {
+    expect(findFlowPlace(buildFlows(crawl), "gone")).toBeUndefined();
+  });
+
+  test("in filtered flows, lists only the children the filter kept", () => {
+    const flows = filterFlows(buildFlows(crawl), (candidate) => candidate.kind === "state");
+
+    expect(findFlowPlace(flows, "home")?.node.children.map((child) => child.screen.id)).toEqual([
+      "settings",
+      "about",
+    ]);
+    expect(findFlowPlace(flows, "products")).toBeUndefined();
   });
 });

@@ -116,6 +116,15 @@ const breaks: readonly Break[] = [
     testName: "lists each screen before its children",
   },
   {
+    name: "a nested screen loses the screen it was reached from",
+    file: "packages/flowshot/src/flow.ts",
+    find: "findUnder(node.children, screenId, node)",
+    replace: "findUnder(node.children, screenId, parent)",
+    project: "unit",
+    testFile: "packages/flowshot/src/flow.test.ts",
+    testName: "finds a nested screen",
+  },
+  {
     name: "text nodes count as structure",
     file: "packages/flowshot/src/fingerprint.ts",
     find: 'const dataOnlyRoles = new Set(["text", "img"]);',

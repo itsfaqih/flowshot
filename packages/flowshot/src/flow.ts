@@ -42,3 +42,29 @@ export const filterFlows = (
 /** Every node, each parent before its children and siblings in order. */
 export const flowOrder = (flows: readonly FlowNode[]): FlowNode[] =>
   flows.flatMap((node) => [node, ...flowOrder(node.children)]);
+
+export type FlowPlace = {
+  readonly node: FlowNode;
+  /** The node this one sits under; undefined at the root of a flow. */
+  readonly parent: FlowNode | undefined;
+};
+
+const findUnder = (
+  flows: readonly FlowNode[],
+  screenId: string,
+  parent: FlowNode | undefined,
+): FlowPlace | undefined => {
+  for (const node of flows) {
+    if (node.screen.id === screenId) return { node, parent };
+    const found = findUnder(node.children, screenId, node);
+
+    if (found !== undefined) return found;
+  }
+
+  return undefined;
+};
+
+export const findFlowPlace = (
+  flows: readonly FlowNode[],
+  screenId: string,
+): FlowPlace | undefined => findUnder(flows, screenId, undefined);
