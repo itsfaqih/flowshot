@@ -40,7 +40,7 @@ const pages = new Map<string, () => string>([
       layout(
         "Home",
         `<h1>Welcome</h1>
-<button type="button" aria-haspopup="dialog" onclick="document.getElementById('settings').showModal()">Open settings</button>
+<button type="button" aria-haspopup="dialog" onclick="document.getElementById('settings').showModal()"><span style="display:block">Open</span><span>settings</span></button>
 <button type="button" aria-haspopup="dialog" onclick="document.getElementById('danger').showModal()">Delete account</button>
 <dialog id="settings" aria-label="Settings"><h2>Settings</h2><label>Name <input></label><button type="button" onclick="this.closest('dialog').close()">Close</button></dialog>
 <dialog id="danger" aria-label="Danger"><h2>Danger zone</h2><button type="button">Confirm</button></dialog>
@@ -52,7 +52,7 @@ const pages = new Map<string, () => string>([
     () =>
       layout(
         "Products",
-        `<h1>Products</h1><ul>${productIds.map((id) => `<li><a href="/products/${id}">Product ${id}</a></li>`).join("")}</ul>`,
+        `<h1>Products</h1><ul>${productIds.map((id) => `<li><a href="/products/${id}"><h2>Product ${id}</h2></a></li>`).join("")}</ul>`,
       ),
   ],
   [
@@ -60,7 +60,7 @@ const pages = new Map<string, () => string>([
     () =>
       layout(
         "Blog",
-        `<h1>Blog</h1><ul>${postSlugs.map((slug) => `<li><a href="/blog/${slug}"><span style="display:block">${slug}</span><span>Read the post</span></a></li>`).join("")}</ul>`,
+        `<h1>Blog</h1><ul>${postSlugs.map((slug) => `<li><a href="/blog/${slug}"><span>Post</span><h2>${slug}</h2><span>Read the post</span></a></li>`).join("")}</ul>`,
       ),
   ],
   [

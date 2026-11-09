@@ -103,10 +103,10 @@ describe("crawl", () => {
     });
   });
 
-  test("names a link by its rendered text, with a space where its lines break", () => {
+  test("names a link by the heading inside it", () => {
     expect(titled("hello-world")?.reachedFrom?.trigger).toEqual({
       role: "link",
-      name: "hello-world Read the post",
+      name: "hello-world",
     });
   });
 

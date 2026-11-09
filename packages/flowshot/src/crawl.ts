@@ -94,10 +94,33 @@ type StateRecord = {
 
 type QueueItem = { readonly url: URL; readonly depth: number; readonly from: Reach | null };
 
-type Labelled = { readonly label: string | null; readonly text: string | null };
+type ElementNames = {
+  readonly role: string;
+  readonly href: string;
+  readonly label: string | null;
+  readonly heading: string | null;
+  readonly text: string | null;
+};
 
-const accessibleName = ({ label, text }: Labelled): string =>
-  (label ?? text ?? "").trim().replace(/\s+/g, " ").slice(0, 80);
+// Playwright serializes this into the page, so it must not reference anything outside its body.
+const readNames = (elements: Element[]): ElementNames[] =>
+  elements.map((element) => {
+    const rendered = (node: Element | null): string | null =>
+      node instanceof HTMLElement ? node.innerText : (node?.textContent ?? null);
+
+    return {
+      role: element.getAttribute("role") ?? element.tagName.toLowerCase(),
+      href: element.getAttribute("href") ?? "",
+      label: element.getAttribute("aria-label"),
+      heading: rendered(element.querySelector("h1, h2, h3, h4, h5, h6, [role='heading']")),
+      text: rendered(element),
+    };
+  });
+
+const accessibleName = ({ label, heading, text }: ElementNames): string =>
+  [label, heading, text]
+    .map((name) => (name ?? "").trim().replace(/\s+/g, " ").slice(0, 80))
+    .find((name) => name !== "") ?? "";
 
 const firstLine = (text: string): string => text.split("\n")[0] ?? "";
 
@@ -253,13 +276,7 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
   const enqueueLinks = async (from: QueueItem, screenId: string): Promise<void> => {
     if (from.depth >= settings.maxDepth) return;
 
-    const links = await page.locator("a[href]").evaluateAll((anchors) =>
-      anchors.map((anchor) => ({
-        href: anchor.getAttribute("href") ?? "",
-        label: anchor.getAttribute("aria-label"),
-        text: anchor instanceof HTMLElement ? anchor.innerText : anchor.textContent,
-      })),
-    );
+    const links = await page.locator("a[href]").evaluateAll(readNames);
 
     for (const link of links) {
       const url = canonicalize(link.href, page.url());
@@ -282,13 +299,7 @@ export const crawl = async (context: BrowserContext, options: CrawlOptions): Pro
   };
 
   const findTriggers = async (): Promise<Trigger[]> => {
-    const elements = await page.locator(triggerSelector).evaluateAll((found) =>
-      found.map((element) => ({
-        role: element.getAttribute("role") ?? element.tagName.toLowerCase(),
-        label: element.getAttribute("aria-label"),
-        text: element instanceof HTMLElement ? element.innerText : element.textContent,
-      })),
-    );
+    const elements = await page.locator(triggerSelector).evaluateAll(readNames);
 
     return elements.map((element) => ({ role: element.role, name: accessibleName(element) }));
   };
