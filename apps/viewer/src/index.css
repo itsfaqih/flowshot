@@ -120,22 +120,6 @@
   }
 }
 
-.flow-canvas {
-  --diagram-background: var(--muted);
-  --diagram-card: var(--card);
-  --diagram-card-line: var(--border);
-  --diagram-card-line-hover: color-mix(in oklch, var(--foreground) 25%, transparent);
-  --diagram-ink: var(--card-foreground);
-  --diagram-muted: var(--muted-foreground);
-  --diagram-edge: color-mix(in oklch, var(--foreground) 25%, transparent);
-  --diagram-accent: var(--ring);
-  --diagram-accent-ring: color-mix(in oklch, var(--ring) 50%, transparent);
-  --diagram-badge-fill: var(--secondary);
-  --diagram-badge-ink: var(--secondary-foreground);
-  --diagram-well: var(--muted);
-  --diagram-font: "Geist Variable", sans-serif;
-}
-
 @layer base {
   * {
     @apply border-border outline-ring/50;

@@ -24,10 +24,14 @@ On a screen's page, Previous goes to the screen it was reached from, and Next li
 
 ## How the viewer draws them
 
-`apps/viewer/src/components/flow-canvas.tsx` draws the flows with `@diagram/view`, the read-only canvas from the Diagram project. The component turns the filtered flows into plain data: one card per screen in flow order, and one edge from each screen to each child, labelled with the child's trigger. A child that is a state gets a dashed `state` edge; a page gets a solid `navigation` edge. The canvas lays the forest out left to right, pans and zooms, and makes every card a `treeitem` whose name says how it was reached. Clicking a card or pressing Enter on it opens the screen's page.
+`apps/viewer/src/components/flow-canvas.tsx` draws the flows with `@diagram/view`, the read-only WebGL2 canvas from the Diagram project. The component turns the filtered flows into plain data: one card per screen in flow order, and one edge from each screen to each child, labelled with the child's trigger. A child that is a state gets a dashed `state` edge; a page gets a solid `navigation` edge. The canvas lays the forest out left to right, pans and zooms, and makes every card a `treeitem` whose name says how it was reached. Clicking a card or pressing Enter on it opens the screen's page.
 
-While a search or kind filter is active, matching screens get the accent ring and the ancestors kept for context are dimmed. `.flow-canvas` in `apps/viewer/src/index.css` maps the shadcn tokens onto the canvas's `--diagram-*` variables, so it follows light and dark mode with the rest of the viewer.
+While a search or kind filter is active, matching screens get the accent ring and the ancestors kept for context are dimmed.
+
+The package draws nothing of its own look; the viewer passes every colour and font as a theme. `apps/viewer/src/lib/canvas-theme.ts` names each canvas colour in the viewer's shadcn tokens, resolves them as the page currently does, and hands the canvas the `#rrggbbaa` values it takes. The component resolves them again whenever `prefers-color-scheme` changes, so the canvas follows light and dark mode with the rest of the viewer.
+
+The package has no buttons either. The viewer draws Zoom out, Zoom in and Fit to view in the canvas's bottom-right corner and calls the view's `zoom` and `fit`. The view's own keys (`+`, `-`, `0`) still work. A browser without WebGL2 gets a short message in place of the canvas.
 
 ### Updating `@diagram/view`
 
-The package is not published. The viewer depends on a packed tarball checked in at `vendor/diagram-view-<version>.tgz`. To take a newer build, run `vp run build`, then `vp pm pack --pack-destination <flowshot>/vendor` in the Diagram repo's `packages/view`, point `apps/viewer/package.json` at the new file, run `vp install`, and delete the old tarball.
+The package is not published. The viewer depends on a packed tarball checked in at `vendor/diagram-view-<version>-<commit>.tgz`, where `<commit>` is the Diagram commit it was built from. The commit keeps each build's file name unique, so pnpm never reuses an older tarball of the same version. To take a newer build, run `vp run build`, then `vp pm pack --pack-destination <dir>` in the Diagram repo's `packages/view`, copy the tarball into `vendor/` with the commit added to its name, point `apps/viewer/package.json` at the new file, run `vp install`, and delete the old tarball.

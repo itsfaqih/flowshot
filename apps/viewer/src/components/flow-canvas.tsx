@@ -9,7 +9,10 @@ import {
 import { useNavigate } from "@tanstack/react-router";
 import { flowOrder, type FlowNode } from "flowshot/flow";
 import { shotUrl, type Manifest, type Screen } from "flowshot/manifest";
-import { useEffect, useEffectEvent, useMemo, useRef } from "react";
+import { Maximize, ZoomIn, ZoomOut } from "lucide-react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { resolveCanvasTheme } from "@/lib/canvas-theme";
 import { pluralize, screenTitle, triggerLabel } from "@/lib/format";
 import type { ViewerSearch } from "@/lib/manifest";
 
@@ -54,6 +57,23 @@ const highlightOf = (flows: readonly FlowNode[]): Highlight | null => {
   return { match: ids(true), context: ids(false) };
 };
 
+const lacksWebGL2 = (): boolean => document.createElement("canvas").getContext("webgl2") === null;
+
+/** The canvas theme, read again from the tokens whenever the colour scheme flips. */
+const useCanvasTheme = () => {
+  const [theme, setTheme] = useState(resolveCanvasTheme);
+
+  useEffect(() => {
+    const scheme = matchMedia("(prefers-color-scheme: dark)");
+    const change = () => setTheme(resolveCanvasTheme());
+    scheme.addEventListener("change", change);
+
+    return () => scheme.removeEventListener("change", change);
+  }, []);
+
+  return theme;
+};
+
 export const FlowCanvas = ({
   flows,
   viewport,
@@ -66,6 +86,8 @@ export const FlowCanvas = ({
   const navigate = useNavigate();
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<DiagramView | null>(null);
+  const [unsupported] = useState(lacksWebGL2);
+  const theme = useCanvasTheme();
   const data = useMemo(() => toDiagram(flows, viewport), [flows, viewport]);
   const highlight = useMemo(() => highlightOf(flows), [flows]);
 
@@ -73,13 +95,14 @@ export const FlowCanvas = ({
     data,
     label: "Flows",
     highlight,
+    theme,
     onActivate: (id) => void navigate({ to: "/screens/$id", params: { id }, search }),
   };
 
   const create = useEffectEvent((element: HTMLElement) => mount(element, props));
 
   useEffect(() => {
-    if (host.current === null) return;
+    if (host.current === null || unsupported) return;
     const mounted = create(host.current);
     view.current = mounted;
 
@@ -87,14 +110,46 @@ export const FlowCanvas = ({
       mounted.destroy();
       view.current = null;
     };
-  }, []);
+  }, [unsupported]);
 
   useEffect(() => view.current?.update(props));
 
   return (
-    <div
-      ref={host}
-      className="flow-canvas -mx-4 h-[min(70dvh,44rem)] min-h-80 overflow-hidden border-y sm:mx-0 sm:rounded-xl sm:border"
-    />
+    <div className="relative -mx-4 h-[min(70dvh,44rem)] min-h-80 overflow-hidden border-y sm:mx-0 sm:rounded-xl sm:border">
+      <div ref={host} className="size-full" />
+      {unsupported ? (
+        <p className="absolute inset-0 grid place-items-center bg-muted p-6 text-center text-sm text-muted-foreground">
+          This browser can't draw the flows. It needs WebGL2.
+        </p>
+      ) : (
+        <fieldset className="absolute right-2 bottom-2 flex gap-1">
+          <legend className="sr-only">Zoom</legend>
+          <Button
+            variant="outline"
+            size="icon-sm"
+            aria-label="Zoom out"
+            onClick={() => view.current?.zoom(0.8)}
+          >
+            <ZoomOut />
+          </Button>
+          <Button
+            variant="outline"
+            size="icon-sm"
+            aria-label="Zoom in"
+            onClick={() => view.current?.zoom(1.25)}
+          >
+            <ZoomIn />
+          </Button>
+          <Button
+            variant="outline"
+            size="icon-sm"
+            aria-label="Fit to view"
+            onClick={() => view.current?.fit()}
+          >
+            <Maximize />
+          </Button>
+        </fieldset>
+      )}
+    </div>
   );
 };

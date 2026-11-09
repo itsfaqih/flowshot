@@ -1,4 +1,20 @@
+import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
+
+/** The colour on screen at one point, read from a 1px screenshot since the canvas is WebGL. */
+const pixelAt = async (page: Page, x: number, y: number): Promise<readonly number[]> => {
+  const png = await page.screenshot({ clip: { x, y, width: 1, height: 1 } });
+
+  return page.evaluate(async (data) => {
+    const image = new Image();
+    image.src = `data:image/png;base64,${data}`;
+    await image.decode();
+    const context = document.createElement("canvas").getContext("2d");
+    context?.drawImage(image, 0, 0);
+
+    return Array.from(context?.getImageData(0, 0, 1, 1).data ?? []);
+  }, png.toString("base64"));
+};
 
 test("user browses the screens of a crawl", async ({
   page,
@@ -10,12 +26,11 @@ test("user browses the screens of a crawl", async ({
   const productCard = flows.getByRole("treeitem", { name: /^Product 101,/ });
 
   await screenshotStep("open the gallery", async () => {
+    const screenshot = page.waitForResponse((response) => response.url().includes("/shots/"));
     await page.goto(viewerUrl);
     await expect(page.getByRole("heading", { level: 1 })).toContainText(new URL(siteUrl).host);
     await expect(productCard).toHaveCount(1);
-    await expect
-      .poll(() => productCard.locator("img").evaluate((img: HTMLImageElement) => img.naturalWidth))
-      .toBeGreaterThan(0);
+    expect((await screenshot).ok()).toBe(true);
     await expect(page.getByText("1 URL failed during the crawl")).toBeVisible();
   });
 
@@ -38,6 +53,69 @@ test("user browses the screens of a crawl", async ({
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("Products");
     await page.getByRole("link", { name: "All screens" }).click();
     await expect(productCard).toBeVisible();
+  });
+});
+
+test("user zooms the flows and reads them in dark mode", async ({
+  page,
+  screenshotStep,
+  viewerUrl,
+}) => {
+  const flows = page.getByRole("tree", { name: "Flows" });
+  const home = flows.getByRole("treeitem", { name: /^Home,/ });
+  const homeWidth = async () => (await home.boundingBox())?.width ?? 0;
+  const zoomIn = page.getByRole("button", { name: "Zoom in" });
+
+  // Home is the only card in its column, so the point just above it is bare canvas.
+  const canvasColor = async () => {
+    const box = await home.boundingBox();
+
+    return box === null ? [] : pixelAt(page, box.x + box.width / 2, box.y - 6);
+  };
+
+  const lightness = async () => (await canvasColor()).slice(0, 3).reduce((a, b) => a + b, 0) / 3;
+
+  await screenshotStep("zoom in, then out", async () => {
+    await page.goto(viewerUrl);
+    const opened = await homeWidth();
+    await zoomIn.click();
+    await expect.poll(homeWidth).toBeGreaterThan(opened);
+    const zoomed = await homeWidth();
+    await page.getByRole("button", { name: "Zoom out" }).click();
+    await expect.poll(homeWidth).toBeLessThan(zoomed);
+  });
+
+  await screenshotStep("fit the whole flow after zooming in", async () => {
+    await zoomIn.click();
+    await zoomIn.click();
+    await zoomIn.click();
+    await page.getByRole("button", { name: "Fit to view" }).click();
+    const canvas = await page.getByRole("group", { name: "Zoom" }).locator("..").boundingBox();
+    const cards = flows.getByRole("treeitem");
+    await expect(cards).toHaveCount(9);
+
+    for (const card of await cards.all()) {
+      await expect
+        .poll(async () => {
+          const box = await card.boundingBox();
+
+          return (
+            canvas !== null &&
+            box !== null &&
+            box.x >= canvas.x &&
+            box.y >= canvas.y &&
+            box.x + box.width <= canvas.x + canvas.width &&
+            box.y + box.height <= canvas.y + canvas.height
+          );
+        })
+        .toBe(true);
+    }
+  });
+
+  await screenshotStep("switch to dark mode", async () => {
+    await expect.poll(lightness).toBeGreaterThan(200);
+    await page.emulateMedia({ colorScheme: "dark" });
+    await expect.poll(lightness).toBeLessThan(80);
   });
 });
 
