@@ -103,6 +103,13 @@ describe("crawl", () => {
     });
   });
 
+  test("names a link by the element its aria-labelledby points to", () => {
+    expect(pageWith("/products/:id")?.reachedFrom?.trigger).toEqual({
+      role: "link",
+      name: "Product 101",
+    });
+  });
+
   test("names a link by the heading inside it", () => {
     expect(titled("hello-world")?.reachedFrom?.trigger).toEqual({
       role: "link",

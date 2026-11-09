@@ -97,6 +97,7 @@ type QueueItem = { readonly url: URL; readonly depth: number; readonly from: Rea
 type ElementNames = {
   readonly role: string;
   readonly href: string;
+  readonly labelledBy: string;
   readonly label: string | null;
   readonly heading: string | null;
   readonly text: string | null;
@@ -111,14 +112,18 @@ const readNames = (elements: Element[]): ElementNames[] =>
     return {
       role: element.getAttribute("role") ?? element.tagName.toLowerCase(),
       href: element.getAttribute("href") ?? "",
+      labelledBy: (element.getAttribute("aria-labelledby") ?? "")
+        .split(/\s+/)
+        .map((id) => rendered(document.getElementById(id)) ?? "")
+        .join(" "),
       label: element.getAttribute("aria-label"),
       heading: rendered(element.querySelector("h1, h2, h3, h4, h5, h6, [role='heading']")),
       text: rendered(element),
     };
   });
 
-const accessibleName = ({ label, heading, text }: ElementNames): string =>
-  [label, heading, text]
+const accessibleName = ({ labelledBy, label, heading, text }: ElementNames): string =>
+  [labelledBy, label, heading, text]
     .map((name) => (name ?? "").trim().replace(/\s+/g, " ").slice(0, 80))
     .find((name) => name !== "") ?? "";
 

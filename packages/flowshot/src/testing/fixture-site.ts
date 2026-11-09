@@ -52,7 +52,7 @@ const pages = new Map<string, () => string>([
     () =>
       layout(
         "Products",
-        `<h1>Products</h1><ul>${productIds.map((id) => `<li><a href="/products/${id}"><h2>Product ${id}</h2></a></li>`).join("")}</ul>`,
+        `<h1>Products</h1><ul>${productIds.map((id) => `<li><a href="/products/${id}" aria-labelledby="product-${id}"><h2>Details</h2><span id="product-${id}">Product ${id}</span></a></li>`).join("")}</ul>`,
       ),
   ],
   [
