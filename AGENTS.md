@@ -20,6 +20,7 @@ Every check here is a command with a deterministic verdict. A check done by hand
 
 ## Project facts
 
+- Check timing: commits run format and lint on the staged files. While iterating, run the one test file or package covering your change. Once, when the work is done, run `lint` and the tests for the parts you changed.
 - Layout: `packages/flowshot` is the published package (crawler, CLI, MCP server, Playwright fixture, viewer server). `apps/viewer` is the React viewer; its build is copied into `packages/flowshot/dist/viewer` by `vp run build`.
 - Dev URLs: `vp run dev` serves the viewer through portless at `https://<branch>.viewer.localhost` (it prints the URL), backed by an API on a free port for `flowshot-output/` (override with `FLOWSHOT_DIR`).
 - Integration tests and e2e crawl `packages/flowshot/src/testing/fixture-site.ts`, a local site on port 0. Add a template there when a test needs one.

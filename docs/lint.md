@@ -2,7 +2,7 @@
 
 Each lint tool has one check script, `lint:<name>`, that runs it once over the whole repo and exits non-zero on any finding (warnings fail), plus a fix script, `lint:<name>:fix`, when the tool has an autofixer. The script count follows the tools, not the file types: a formatter that reads YAML, Markdown, JSON, and CSS is one `lint:format` (`<formatter> --check .`) and one `lint:format:fix` (`<formatter> .`). Tools that own the same language may share a script (`lint:ts` runs the type checker and the linter), and each tool still appears in exactly one check script. A check-only tool (`lint:workflow`) has no fix script. `lint` runs every check script and `lint:fix` every fix script.
 
-After each batch of edits, run `lint`, or the check script of each tool that reads the files you touched, before running tests.
+Commits run format and lint on the staged files, and the formatter's fixes join the commit. Run the whole-repo `lint` once, when the work is done, and a tool's check script while you work through its findings.
 
 ## Coverage
 

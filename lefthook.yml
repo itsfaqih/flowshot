@@ -5,4 +5,5 @@ pre-commit:
       glob: "*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"
       run: vp lint --deny-warnings --no-error-on-unmatched-pattern {staged_files}
     - name: oxfmt
-      run: vp fmt --check --no-error-on-unmatched-pattern {staged_files}
+      run: vp fmt --no-error-on-unmatched-pattern {staged_files}
+      stage_fixed: true
