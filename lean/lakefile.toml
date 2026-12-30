@@ -1,0 +1,10 @@
+name = "flowshot"
+version = "0.1.0"
+defaultTargets = ["Flowshot", "flowshot-engine"]
+
+[[lean_lib]]
+name = "Flowshot"
+
+[[lean_exe]]
+name = "flowshot-engine"
+root = "Main"

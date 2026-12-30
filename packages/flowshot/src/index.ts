@@ -1,5 +1,7 @@
 import { openBrowser, type BrowserSource } from "./browser.ts";
 import { crawl, type CrawlOptions } from "./crawl.ts";
+import { createPlaywrightWebDriver, type PlaywrightWebDriverOptions } from "./driver.ts";
+import { exploreApp, type ExploreOptions, type ExploreResult } from "./explore.ts";
 import type { Manifest } from "./manifest.ts";
 
 export {
@@ -10,6 +12,51 @@ export {
 } from "./browser.ts";
 
 export { crawl, crawlDefaults, type CrawlEvent, type CrawlOptions } from "./crawl.ts";
+
+export {
+  PlatformKind,
+  createExternalCliDriver,
+  createPlaywrightElectronDriver,
+  createPlaywrightWebDriver,
+  type AppDriver,
+  type DriverSnapshot,
+  type ExternalCliDriverOptions,
+  type PlaywrightElectronDriverOptions,
+  type PlaywrightWebDriverOptions,
+} from "./driver.ts";
+
+export {
+  QaReport,
+  describeQaReport,
+  exploreApp,
+  qaReportFileName,
+  readQaReport,
+  type ExploreEvent,
+  type ExploreOptions,
+  type ExploreResult,
+  type QaReportRead,
+} from "./explore.ts";
+
+export { SeedConfig, SeedFieldValue, extractStaticInventory, readSeedConfig } from "./inventory.ts";
+
+export {
+  ChecklistItem,
+  CoverageReport,
+  EngineAction,
+  EngineDiscoveredState,
+  EngineExploreError,
+  EnginePendingWork,
+  EngineTransition,
+  LeanEngineSession,
+  StaticTarget,
+  auditWithLeanEngine,
+  fingerprintWithLeanEngine,
+  leanEngineVersion,
+  resolveLeanEngineBinary,
+  type EngineNextCommand,
+  type EngineRecordResult,
+  type EngineSessionConfig,
+} from "./lean-engine.ts";
 
 export {
   Manifest,
@@ -33,6 +80,31 @@ export const crawlSite = async (
 
   try {
     return await crawl(browser.context, options);
+  } finally {
+    await browser.close();
+  }
+};
+
+/** Opens a browser from `source`, runs the Lean-4-verified deep state-graph exploration, and closes it. */
+export const exploreSite = async (
+  options: ExploreOptions & Omit<PlaywrightWebDriverOptions, "seed">,
+  source: BrowserSource = { kind: "launch" },
+): Promise<ExploreResult> => {
+  const browser = await openBrowser(source);
+
+  try {
+    const driver = await createPlaywrightWebDriver(browser.context, {
+      startUrl: options.startUrl,
+      fullPage: options.fullPage,
+      exclude: options.exclude,
+      seed: options.seed,
+    });
+
+    try {
+      return await exploreApp(driver, options);
+    } finally {
+      await driver.close();
+    }
   } finally {
     await browser.close();
   }

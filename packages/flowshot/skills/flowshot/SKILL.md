@@ -22,7 +22,12 @@ flowshot view flowshot-output
 
 - Standalone browser: `flowshot crawl <url>` (add `--storage-state auth.json` to start signed in).
 - Any running Chromium: `flowshot crawl <url> --cdp ws://...`.
-- MCP: `flowshot mcp` serves the tools `crawl_site`, `list_screens`, `get_screen` (returns the PNG) and `open_viewer`.
+- Lean 4 verified deep state-graph QA crawl (web, Electron, mobile, desktop):
+  - Web + source route diff: `flowshot explore http://localhost:3000 --source ./my-app -o flowshot-output`
+  - Electron desktop app: `flowshot explore ./dist/main.js --platform electron --source ./my-app`
+  - Mobile / native desktop via driver bridge: `flowshot explore com.example.app --platform mobile --driver-cmd ./my-driver`
+  - Offline coverage audit: `flowshot audit flowshot-output --source ./my-app`
+- MCP: `flowshot mcp` serves `crawl_site`, `explore_app`, `get_qa_checklist`, `list_screens`, `get_screen`, and `open_viewer`.
 
 ## Limits worth knowing
 

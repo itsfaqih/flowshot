@@ -6,9 +6,11 @@
   "scripts": {
     "setup": "vp install && vp exec playwright install chromium",
     "dev": "node tools/dev.ts",
-    "build": "vp run --filter @flowshot/viewer build && vp run --filter flowshot build",
+    "build": "vp run build:lean && vp run --filter @flowshot/viewer build && vp run --filter flowshot build",
+    "build:lean": "cd lean && lake build",
     "prepare": "lefthook install",
-    "lint": "vp run lint:types && vp run lint:oxlint && vp run lint:format && vp run lint:workflow",
+    "lint": "vp run lint:types && vp run lint:oxlint && vp run lint:format && vp run lint:lean && vp run lint:workflow",
+    "lint:lean": "node tools/lint-lean.ts",
     "lint:fix": "vp run lint:oxlint:fix && vp run lint:format:fix",
     "lint:types": "tsrs -b",
     "lint:oxlint": "vp lint --deny-warnings",

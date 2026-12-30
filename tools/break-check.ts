@@ -361,6 +361,35 @@ const breaks: readonly Break[] = [
     testFile: "e2e/playwright-fixture.spec.ts",
     testName: "a Playwright test crawls with its own browser context",
   },
+  {
+    name: "static inventory skips Next.js dynamic routes",
+    file: "packages/flowshot/src/inventory.ts",
+    find: 'if ((segment.startsWith("[") && segment.endsWith("]")) || segment.startsWith("$")) return ":id";',
+    replace:
+      'if ((segment.startsWith("[") && segment.endsWith("]")) || segment.startsWith("$")) return null;',
+    project: "unit",
+    testFile: "packages/flowshot/src/inventory.test.ts",
+    testName: "extracts Next.js App Router and Pages Router routes",
+  },
+  {
+    name: "exploreApp drops static targets from the Lean audit",
+    file: "packages/flowshot/src/explore.ts",
+    find: "const coverage = await session.audit(targets);",
+    replace: "const coverage = await session.audit([]);",
+    project: "integration",
+    testFile: "packages/flowshot/src/explore.int.test.ts",
+    testName: "discovers nested depth-2 web states deterministically",
+  },
+  {
+    name: "exploreApp skips replaying the action path before executing the next action",
+    file: "packages/flowshot/src/explore.ts",
+    find: "        for (const stepAction of work.replayPath) {\n          await driver.perform(stepAction);\n        }",
+    replace:
+      "        for (const stepAction of work.replayPath.slice(0, 0)) {\n          await driver.perform(stepAction);\n        }",
+    project: "integration",
+    testFile: "packages/flowshot/src/explore.int.test.ts",
+    testName: "drives a multi-platform external CLI driver",
+  },
 ];
 
 const root = resolve(import.meta.dirname, "..");

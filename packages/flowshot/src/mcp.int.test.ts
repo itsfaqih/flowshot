@@ -38,14 +38,34 @@ afterAll(async () => {
 });
 
 describe("MCP server", () => {
-  test("lists its four tools", async () => {
+  test("lists its six tools", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name).toSorted()).toEqual([
       "crawl_site",
+      "explore_app",
+      "get_qa_checklist",
       "get_screen",
       "list_screens",
       "open_viewer",
     ]);
+  });
+
+  test("explore_app and get_qa_checklist return the Lean 4 verified QA checklist", async () => {
+    const explored = await call("explore_app", {
+      target: site.url,
+      outDir: "explored",
+      maxDepth: 1,
+      maxStates: 10,
+      maxSteps: 15,
+    });
+
+    expect(explored.isError).not.toBe(true);
+    expect(textOf(explored)).toContain("flowshot-engine 0.1.0 (Lean 4 verified)");
+    expect(textOf(explored)).toContain("QA Checklist");
+
+    const checklist = await call("get_qa_checklist", { dir: "explored" });
+    expect(checklist.isError).not.toBe(true);
+    expect(textOf(checklist)).toContain("QA Checklist");
   });
 
   test("list_screens before any crawl tells the agent to crawl first", async () => {

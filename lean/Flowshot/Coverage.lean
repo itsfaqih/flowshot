@@ -1,0 +1,166 @@
+import Flowshot.Graph
+
+namespace Flowshot.Coverage
+
+open Flowshot.Graph
+
+/-- A screen, route, or state extracted statically from source code or a declarative seed file. -/
+structure StaticTarget where
+  id : String
+  kind : String
+  pattern : String
+  sourceFile : String
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+/-- A verified QA checklist item with the exact deterministic replay path to reach it. -/
+structure ChecklistItem where
+  stateId : StateId
+  title : String
+  location : String
+  depth : Nat
+  replayPath : List Action
+  outgoingTransitions : Nat
+  matchedTargetIds : List String
+  deriving Repr, BEq, Inhabited
+
+/-- Certified static-vs-dynamic coverage report emitted by the Lean 4 engine. -/
+structure CoverageReport where
+  complete : Bool
+  budgetExhausted : Bool
+  discoveredCount : Nat
+  transitionCount : Nat
+  coveredTargets : List StaticTarget
+  uncoveredTargets : List StaticTarget
+  checklist : List ChecklistItem
+  deriving Repr, BEq, Inhabited
+
+/-- Normalize a route/location pattern for static-vs-dynamic matching. -/
+def normalizePattern (p : String) : String :=
+  let trimmed := p.trimAscii.toString
+  if trimmed.length > 1 && trimmed.endsWith "/" then
+    (trimmed.dropEnd 1).toString.toLower
+  else
+    trimmed.toLower
+
+/-- Check whether a discovered state matches a static route/screen/state target. -/
+def stateMatchesTarget (st : DiscoveredState) (target : StaticTarget) : Bool :=
+  let tPat := normalizePattern target.pattern
+  let sLoc := normalizePattern st.location
+  let sTitle := st.title.trimAscii.toString.toLower
+  sLoc == tPat || st.id == target.id || sTitle == tPat
+
+def matchesAnyState (states : List DiscoveredState) (target : StaticTarget) : Bool :=
+  states.any (fun st => stateMatchesTarget st target)
+
+def countOutgoing (transitions : List Transition) (stateId : StateId) : Nat :=
+  (transitions.filter (fun tr => tr.fromState == stateId)).length
+
+def matchedTargetsForState (targets : List StaticTarget) (st : DiscoveredState) : List String :=
+  (targets.filter (fun t => stateMatchesTarget st t)).map (·.id)
+
+/-- Audit a crawled state graph against a static inventory from source code. -/
+def auditCoverage (targets : List StaticTarget) (states : List DiscoveredState)
+    (transitions : List Transition) (budgetExhausted : Bool) : CoverageReport :=
+  let covered := targets.filter (fun t => matchesAnyState states t)
+  let uncovered := targets.filter (fun t => !matchesAnyState states t)
+  let checklist := states.map fun st =>
+    { stateId := st.id
+    , title := st.title
+    , location := st.location
+    , depth := st.depth
+    , replayPath := st.replayPath
+    , outgoingTransitions := countOutgoing transitions st.id
+    , matchedTargetIds := matchedTargetsForState targets st
+    }
+  { complete := !budgetExhausted && uncovered.isEmpty
+  , budgetExhausted
+  , discoveredCount := states.length
+  , transitionCount := transitions.length
+  , coveredTargets := covered
+  , uncoveredTargets := uncovered
+  , checklist
+  }
+
+/-- Theorem 5: Covered targets are exactly those in `targets` matched by at least one discovered state. -/
+theorem covered_mem_iff (targets : List StaticTarget) (states : List DiscoveredState)
+    (transitions : List Transition) (budgetExhausted : Bool) (t : StaticTarget) :
+    t ∈ (auditCoverage targets states transitions budgetExhausted).coveredTargets ↔
+      t ∈ targets ∧ matchesAnyState states t = true := by
+  simp [auditCoverage]
+
+/-- Theorem 6: Uncovered targets are exactly those in `targets` matched by no discovered state. -/
+theorem uncovered_mem_iff (targets : List StaticTarget) (states : List DiscoveredState)
+    (transitions : List Transition) (budgetExhausted : Bool) (t : StaticTarget) :
+    t ∈ (auditCoverage targets states transitions budgetExhausted).uncoveredTargets ↔
+      t ∈ targets ∧ matchesAnyState states t = false := by
+  simp [auditCoverage]
+
+/-- Theorem 7: No static target can be simultaneously covered and uncovered. -/
+theorem coverage_disjoint (targets : List StaticTarget) (states : List DiscoveredState)
+    (transitions : List Transition) (budgetExhausted : Bool) (t : StaticTarget) :
+    ¬ (t ∈ (auditCoverage targets states transitions budgetExhausted).coveredTargets ∧
+       t ∈ (auditCoverage targets states transitions budgetExhausted).uncoveredTargets) := by
+  intro ⟨hc, hu⟩
+  have h1 := ((covered_mem_iff targets states transitions budgetExhausted t).mp hc).2
+  have h2 := ((uncovered_mem_iff targets states transitions budgetExhausted t).mp hu).2
+  rw [h1] at h2
+  cases h2
+
+/-- Theorem 8: Every static target is accounted for exactly once across covered + uncovered. -/
+theorem coverage_exact_count (targets : List StaticTarget) (states : List DiscoveredState)
+    (transitions : List Transition) (budgetExhausted : Bool) :
+    (auditCoverage targets states transitions budgetExhausted).coveredTargets.length +
+    (auditCoverage targets states transitions budgetExhausted).uncoveredTargets.length =
+      targets.length := by
+  unfold auditCoverage
+  simp only
+  induction targets with
+  | nil => simp
+  | cons x xs ih =>
+      cases h : matchesAnyState states x <;> simp [h] <;> omega
+
+/-- Theorem 9 (Zero Missed Static Targets): `uncoveredTargets = []` iff every target in
+    the static inventory is covered by a discovered state in the graph. -/
+theorem zero_missed_iff (targets : List StaticTarget) (states : List DiscoveredState)
+    (transitions : List Transition) (budgetExhausted : Bool) :
+    (auditCoverage targets states transitions budgetExhausted).uncoveredTargets = [] ↔
+      ∀ t ∈ targets, matchesAnyState states t = true := by
+  constructor
+  · intro hnil t ht
+    by_cases hm : matchesAnyState states t = true
+    · exact hm
+    · have hfalse : matchesAnyState states t = false := by
+        cases h : matchesAnyState states t
+        · rfl
+        · exact absurd h hm
+      have hu : t ∈ (auditCoverage targets states transitions budgetExhausted).uncoveredTargets :=
+        (uncovered_mem_iff targets states transitions budgetExhausted t).mpr ⟨ht, hfalse⟩
+      rw [hnil] at hu
+      cases hu
+  · intro hall
+    unfold auditCoverage
+    simp only
+    rw [List.filter_eq_nil_iff]
+    intro t ht
+    simp [hall t ht]
+
+/-- Theorem 10 (Checklist Completeness): Every discovered state appears in the QA checklist
+    with its exact verified replay path. -/
+theorem checklist_covers_all_states (targets : List StaticTarget) (states : List DiscoveredState)
+    (transitions : List Transition) (budgetExhausted : Bool) :
+    ∀ s ∈ states, ∃ item ∈ (auditCoverage targets states transitions budgetExhausted).checklist,
+      item.stateId = s.id ∧ item.replayPath = s.replayPath := by
+  intro s hs
+  refine ⟨{ stateId := s.id
+          , title := s.title
+          , location := s.location
+          , depth := s.depth
+          , replayPath := s.replayPath
+          , outgoingTransitions := countOutgoing transitions s.id
+          , matchedTargetIds := matchedTargetsForState targets s
+          }, ?_, rfl, rfl⟩
+  unfold auditCoverage
+  simp only [List.mem_map]
+  exact ⟨s, hs, rfl⟩
+
+end Flowshot.Coverage

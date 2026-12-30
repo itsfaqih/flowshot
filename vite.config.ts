@@ -16,7 +16,7 @@ const agentTooling = [
 
 const vendored = ["tools/oxlint/anti-slop/**"];
 
-const generated = ["**/dist/**", "**/routeTree.gen.ts"];
+const generated = ["**/dist/**", "**/routeTree.gen.ts", "lean/.lake/**"];
 
 export default defineConfig({
   lint: {
@@ -91,6 +91,12 @@ export default defineConfig({
     ],
   },
   fmt: {
-    ignorePatterns: [...agentTooling, ...vendored, ...generated, "pnpm-lock.yaml"],
+    ignorePatterns: [
+      ...agentTooling,
+      ...vendored,
+      ...generated,
+      "pnpm-lock.yaml",
+      "lean/lake-manifest.json",
+    ],
   },
 });

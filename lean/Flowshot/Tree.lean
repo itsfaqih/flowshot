@@ -1,0 +1,189 @@
+namespace Flowshot.Tree
+
+/-- Platform-agnostic accessibility tree node shared across Web ARIA, Electron,
+    iOS/Android accessibility trees, and macOS/Windows desktop accessibility APIs. -/
+inductive A11yNode where
+  | node (role : String) (level : Option Nat) (children : List A11yNode)
+  deriving Repr, BEq, Inhabited
+
+/-- Roles that carry dynamic content rather than structural layout. -/
+def dataOnlyRoles : List String := ["text", "img"]
+
+/-- Collection roles whose repeated children collapse into a canonical sorted set. -/
+def collectionRoles : List String :=
+  ["list", "listbox", "table", "rowgroup", "grid", "treegrid", "tree", "feed", "menu", "radiogroup"]
+
+/-- Collapse consecutive equal elements so varying sibling counts share a template key. -/
+def collapseRuns : List String → List String
+  | [] => []
+  | [x] => [x]
+  | x :: y :: rest =>
+      if x = y then collapseRuns (y :: rest)
+      else x :: collapseRuns (y :: rest)
+
+/-- Predicate stating that no two adjacent elements in a list are equal. -/
+inductive NoAdjDup : List String → Prop where
+  | nil : NoAdjDup []
+  | single (x : String) : NoAdjDup [x]
+  | cons {x y : String} {xs : List String} (hne : x ≠ y) (hrest : NoAdjDup (y :: xs)) :
+      NoAdjDup (x :: y :: xs)
+
+theorem collapseRuns_cons_head (y : String) (rest : List String) :
+    ∃ tail, collapseRuns (y :: rest) = y :: tail := by
+  induction rest generalizing y with
+  | nil =>
+      exact ⟨[], rfl⟩
+  | cons z zs ih =>
+      by_cases h : y = z
+      · subst h
+        simpa [collapseRuns] using ih y
+      · exact ⟨collapseRuns (z :: zs), by simp [collapseRuns, h]⟩
+
+theorem collapseRuns_noAdjDup (xs : List String) : NoAdjDup (collapseRuns xs) := by
+  induction xs with
+  | nil =>
+      exact .nil
+  | cons x rest ih =>
+      cases rest with
+      | nil =>
+          exact .single x
+      | cons y zs =>
+          by_cases h : x = y
+          · simp [collapseRuns, h]
+            exact ih
+          · simp [collapseRuns, h]
+            obtain ⟨tail, htail⟩ := collapseRuns_cons_head y zs
+            rw [htail]
+            rw [htail] at ih
+            exact .cons h ih
+
+theorem collapseRuns_of_noAdjDup {xs : List String} (h : NoAdjDup xs) :
+    collapseRuns xs = xs := by
+  induction h with
+  | nil => rfl
+  | single _ => rfl
+  | cons hne _ ih =>
+      simp [collapseRuns, hne, ih]
+
+/-- Collapsing consecutive runs is idempotent. -/
+theorem collapseRuns_idempotent (xs : List String) :
+    collapseRuns (collapseRuns xs) = collapseRuns xs :=
+  collapseRuns_of_noAdjDup (collapseRuns_noAdjDup xs)
+
+/-- Collapsing consecutive runs never increases list length. -/
+theorem collapseRuns_length_le (xs : List String) :
+    (collapseRuns xs).length ≤ xs.length := by
+  induction xs with
+  | nil => simp [collapseRuns]
+  | cons x rest ih =>
+      cases rest with
+      | nil => simp [collapseRuns]
+      | cons y zs =>
+          by_cases h : x = y
+          · simp [collapseRuns, h]
+            exact Nat.le_trans ih (Nat.le_succ _)
+          · simp [collapseRuns, h]
+            exact ih
+
+/-- Collapsing consecutive runs preserves exact element membership. -/
+theorem collapseRuns_mem_iff (a : String) (xs : List String) :
+    a ∈ collapseRuns xs ↔ a ∈ xs := by
+  induction xs with
+  | nil => simp [collapseRuns]
+  | cons x rest ih =>
+      cases rest with
+      | nil => simp [collapseRuns]
+      | cons y zs =>
+          by_cases h : x = y
+          · subst h
+            simp [collapseRuns, ih]
+          · simp [collapseRuns, h, ih]
+
+/-- Insert into a strictly-sorted unique list of strings. -/
+def insertSortedUnique (x : String) : List String → List String
+  | [] => [x]
+  | y :: ys =>
+      if x = y then y :: ys
+      else if x < y then x :: y :: ys
+      else y :: insertSortedUnique x ys
+
+/-- Canonical sorted deduplication for collection children. -/
+def dedupSorted : List String → List String
+  | [] => []
+  | x :: xs => insertSortedUnique x (dedupSorted xs)
+
+theorem insertSortedUnique_mem_iff (a x : String) (xs : List String) :
+    a ∈ insertSortedUnique x xs ↔ a = x ∨ a ∈ xs := by
+  induction xs with
+  | nil =>
+      simp [insertSortedUnique]
+  | cons y ys ih =>
+      by_cases hxy : x = y
+      · subst hxy
+        simp [insertSortedUnique]
+      · by_cases hlt : x < y
+        · simp [insertSortedUnique, hxy, hlt]
+        · simp [insertSortedUnique, hxy, hlt, ih, or_left_comm]
+
+theorem dedupSorted_mem_iff (a : String) (xs : List String) :
+    a ∈ dedupSorted xs ↔ a ∈ xs := by
+  induction xs with
+  | nil => simp [dedupSorted]
+  | cons x rest ih =>
+      simp [dedupSorted, insertSortedUnique_mem_iff, ih]
+
+theorem dedupSorted_length_le (xs : List String) :
+    (dedupSorted xs).length ≤ xs.length := by
+  have insert_le : ∀ (x : String) (ys : List String),
+      (insertSortedUnique x ys).length ≤ ys.length + 1 := by
+    intro x ys
+    induction ys with
+    | nil => simp [insertSortedUnique]
+    | cons y rest ih =>
+        by_cases hxy : x = y
+        · simp [insertSortedUnique, hxy]
+        · by_cases hlt : x < y
+          · simp [insertSortedUnique, hxy, hlt]
+          · simp [insertSortedUnique, hxy, hlt]
+            exact ih
+  induction xs with
+  | nil => simp [dedupSorted]
+  | cons x rest ih =>
+      simp [dedupSorted]
+      exact Nat.le_trans (insert_le x (dedupSorted rest)) (Nat.succ_le_succ ih)
+
+def joinComma : List String → String
+  | [] => ""
+  | [x] => x
+  | x :: xs => x ++ "," ++ joinComma xs
+
+mutual
+  def skeletonOf : A11yNode → String
+    | .node role level children =>
+        let childKeys := layoutChildren children
+        let kept :=
+          if collectionRoles.contains role then dedupSorted childKeys
+          else collapseRuns childKeys
+        let lvl := match level with | none => "" | some n => s!"@{n}"
+        if kept.isEmpty then s!"{role}{lvl}"
+        else s!"{role}{lvl}({joinComma kept})"
+
+  def layoutChildren : List A11yNode → List String
+    | [] => []
+    | (.node role level children) :: rest =>
+        if dataOnlyRoles.contains role then layoutChildren rest
+        else skeletonOf (.node role level children) :: layoutChildren rest
+end
+
+/-- Canonical structural fingerprint of a cross-platform accessibility tree. -/
+def structureOf (tree : List A11yNode) : String :=
+  joinComma (collapseRuns (layoutChildren tree))
+
+/-- Structural fingerprinting is purely deterministic. -/
+theorem structureOf_deterministic {t₁ t₂ : List A11yNode} (h : t₁ = t₂) :
+    structureOf t₁ = structureOf t₂ :=
+  congrArg structureOf h
+
+theorem structureOf_nil : structureOf [] = "" := rfl
+
+end Flowshot.Tree
