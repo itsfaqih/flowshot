@@ -57,7 +57,8 @@ type RawControl = {
   readonly value?: string | undefined;
   readonly disabled: boolean;
   readonly visible: boolean;
-  readonly clickLabel: boolean;
+  readonly clickLabel: "none" | "ancestor" | "for";
+  readonly inputId: string;
 };
 
 const interactiveSelector = [
@@ -149,18 +150,19 @@ const readInteractiveControls = (elements: Element[]): RawControl[] => {
     if (role === "tab" && el.getAttribute("aria-selected") === "true") continue;
 
     let visible = hasVisibleBox(el);
-    let clickLabel = false;
+    let clickLabel: "none" | "ancestor" | "for" = "none";
     let labelText = "";
 
     if (el instanceof HTMLInputElement && (inputType === "radio" || inputType === "checkbox")) {
-      const labelEl = el.labels?.[0] ?? el.closest("label");
+      const ancestorLabel = el.closest("label");
+      const associatedLabel = el.labels?.[0] ?? ancestorLabel;
 
-      if (labelEl !== null) {
-        labelText = rendered(labelEl);
+      if (associatedLabel !== null) {
+        labelText = rendered(associatedLabel);
 
-        if (!visible && hasVisibleBox(labelEl)) {
+        if (!visible && hasVisibleBox(associatedLabel)) {
           visible = true;
-          clickLabel = true;
+          clickLabel = ancestorLabel !== null ? "ancestor" : "for";
         }
       }
     } else if (el instanceof HTMLSelectElement) {
@@ -207,7 +209,8 @@ const readInteractiveControls = (elements: Element[]): RawControl[] => {
           value: option.value,
           disabled: false,
           visible: true,
-          clickLabel: false,
+          clickLabel: "none",
+          inputId: "",
         });
       }
 
@@ -224,6 +227,7 @@ const readInteractiveControls = (elements: Element[]): RawControl[] => {
       disabled,
       visible,
       clickLabel,
+      inputId: el.id,
     });
   }
 
@@ -422,7 +426,8 @@ const buildPageDriver = (options: {
 
         const targetCounts = new Map<string, number>();
         let matchDomIndex = -1;
-        let clickLabel = false;
+        let clickLabel: "none" | "ancestor" | "for" = "none";
+        let inputId = "";
 
         for (const ctrl of controls) {
           if (!ctrl.visible || ctrl.disabled || ctrl.kind !== "click" || ctrl.name === "") continue;
@@ -431,6 +436,7 @@ const buildPageDriver = (options: {
           if (assigned === action.target) {
             matchDomIndex = ctrl.domIndex;
             clickLabel = ctrl.clickLabel;
+            inputId = ctrl.inputId;
             break;
           }
         }
@@ -438,9 +444,12 @@ const buildPageDriver = (options: {
         if (matchDomIndex === -1)
           throw new Error(`Control not found: ${action.role} "${action.name}" (${action.target})`);
 
-        const targetLocator = clickLabel
-          ? candidates.nth(matchDomIndex).locator("xpath=ancestor::label[1]")
-          : candidates.nth(matchDomIndex);
+        const targetLocator =
+          clickLabel === "ancestor"
+            ? candidates.nth(matchDomIndex).locator("xpath=ancestor::label[1]")
+            : clickLabel === "for" && inputId !== ""
+              ? page.locator(`label[for=${JSON.stringify(inputId)}]`).first()
+              : candidates.nth(matchDomIndex);
 
         await targetLocator.click({ timeout: 5_000 });
         await waitSettled(page);
@@ -626,10 +635,18 @@ const toAriaNode = (node: MutableRuneNode): AriaNode => {
 /** Converts an Anomaly Rune `--tree` JSON dump into a nested cross-platform `AriaNode[]`. */
 export const runeTreeToA11yTree = (dump: RuneTreeDump): AriaNode[] => {
   const nodesByPath = new Map<string, MutableRuneNode>();
+  const hiddenPaths = new Set<string>();
   const roots: MutableRuneNode[] = [];
 
   for (const el of dump.elements) {
-    if (!isRuneVisible(el)) continue;
+    const slash = el.path.lastIndexOf("/");
+    const parentPath = slash === -1 ? undefined : el.path.slice(0, slash);
+
+    if ((parentPath !== undefined && hiddenPaths.has(parentPath)) || !isRuneVisible(el)) {
+      hiddenPaths.add(el.path);
+      continue;
+    }
+
     const role = el.role ?? "group";
     const states: string[] = [];
 
@@ -660,8 +677,7 @@ export const runeTreeToA11yTree = (dump: RuneTreeDump): AriaNode[] => {
     };
 
     nodesByPath.set(el.path, node);
-    const slash = el.path.lastIndexOf("/");
-    const parent = slash === -1 ? undefined : nodesByPath.get(el.path.slice(0, slash));
+    const parent = parentPath === undefined ? undefined : nodesByPath.get(parentPath);
 
     if (parent !== undefined) {
       parent.children.push(node);
@@ -709,19 +725,26 @@ export const runeTreeToActions = (dump: RuneTreeDump): EngineAction[] => {
       : { left: 0, top: 0, right: dump.viewport[0], bottom: dump.viewport[1] };
 
   const clipsByPath = new Map<string, ClipBox>();
+  const hiddenPaths = new Set<string>();
 
   for (const el of dump.elements) {
     const slash = el.path.lastIndexOf("/");
+    const parentPath = slash === -1 ? undefined : el.path.slice(0, slash);
 
     const inherited =
-      slash === -1 ? rootClip : (clipsByPath.get(el.path.slice(0, slash)) ?? rootClip);
+      parentPath === undefined ? rootClip : (clipsByPath.get(parentPath) ?? rootClip);
 
     const ownClip =
       el.clips === true && el.rect !== undefined ? intersectBox(inherited, el.rect) : inherited;
 
     clipsByPath.set(el.path, ownClip);
 
-    if (!isRuneVisible(el) || el.disabled === true) continue;
+    if ((parentPath !== undefined && hiddenPaths.has(parentPath)) || !isRuneVisible(el)) {
+      hiddenPaths.add(el.path);
+      continue;
+    }
+
+    if (el.disabled === true) continue;
 
     if (el.rect !== undefined && !centerInBox(el.rect, inherited)) continue;
 

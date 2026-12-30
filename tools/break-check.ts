@@ -383,9 +383,9 @@ const breaks: readonly Break[] = [
   {
     name: "exploreApp skips replaying the action path before executing the next action",
     file: "packages/flowshot/src/explore.ts",
-    find: "        for (const stepAction of work.replayPath) {\n          await driver.perform(stepAction);\n        }",
+    find: "          for (const stepAction of work.replayPath) {\n            await driver.perform(stepAction);\n          }",
     replace:
-      "        for (const stepAction of work.replayPath.slice(0, 0)) {\n          await driver.perform(stepAction);\n        }",
+      "          for (const stepAction of work.replayPath.slice(0, 0)) {\n            await driver.perform(stepAction);\n          }",
     project: "integration",
     testFile: "packages/flowshot/src/explore.int.test.ts",
     testName: "drives a multi-platform external CLI driver",

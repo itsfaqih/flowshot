@@ -41,27 +41,46 @@ describe("Rune desktop tree conversion", () => {
         },
         {
           path: "root/hidden-inert",
-          role: "button",
-          key: "dead-btn",
-          label: "Inert",
-          rect: [10, 10, 80, 30],
+          role: "group",
+          key: "inert-panel",
+          rect: [10, 10, 200, 100],
           opacity: 1,
           inert: true,
+        },
+        {
+          path: "root/hidden-inert/child-btn",
+          role: "button",
+          key: "dead-child-btn",
+          label: "Child of inert",
+          rect: [20, 20, 80, 30],
+          opacity: 1,
           focusable: true,
         },
         {
           path: "root/invisible",
-          role: "button",
-          key: "zero-opacity-btn",
-          label: "Hidden",
-          rect: [10, 10, 80, 30],
+          role: "group",
+          key: "zero-opacity-panel",
+          rect: [10, 10, 200, 100],
           opacity: 0,
+        },
+        {
+          path: "root/invisible/child-btn",
+          role: "button",
+          key: "hidden-child-btn",
+          label: "Child of hidden",
+          rect: [20, 20, 80, 30],
+          opacity: 1,
           focusable: true,
         },
       ],
     };
 
     const tree = runeTreeToA11yTree(dump);
+    const actions = runeTreeToActions(dump);
+
+    expect(actions).toEqual([
+      { kind: "tap", role: "button", name: "Filters", target: "btn-filters" },
+    ]);
 
     expect(tree).toEqual([
       {

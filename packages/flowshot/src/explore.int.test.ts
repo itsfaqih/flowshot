@@ -325,7 +325,8 @@ rl.on("line", (line) => {
   <main>
     <div role="radiogroup" aria-label="Mode">
       <label><input class="sr-radio" type="radio" name="mode" value="code" checked><span>Code</span></label>
-      <label><input class="sr-radio" type="radio" name="mode" value="nocode"><span>No Code</span></label>
+      <input class="sr-radio" id="mode-nocode" type="radio" name="mode" value="nocode">
+      <label for="mode-nocode">No Code</label>
     </div>
     <section id="card-a"><button type="button" id="merge-a">Merge to main</button><div id="res-a"></div></section>
     <section id="card-b"><button type="button" id="merge-b">Merge to main</button><div id="res-b"></div></section>
