@@ -1,10 +1,10 @@
 name = "flowshot"
-version = "0.1.0"
-defaultTargets = ["Flowshot", "flowshot-engine"]
+version = "0.2.0"
+defaultTargets = ["Flowshot", "flowshot"]
 
 [[lean_lib]]
 name = "Flowshot"
 
 [[lean_exe]]
-name = "flowshot-engine"
+name = "flowshot"
 root = "Main"

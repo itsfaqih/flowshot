@@ -17,10 +17,10 @@ const run = (command: string, args: readonly string[], cwd: string): string => {
   return `${result.stdout}${result.stderr}`;
 };
 
-// 1. Build the Lean 4 library and native flowshot-engine binary.
+// 1. Build the Lean 4 library and native Zero-Node `flowshot` binary.
 run("lake", ["build"], leanDir);
 
-// 2. Verify all flagship theorems compile without `sorryAx`.
+// 2. Verify all 65 Lean 4 theorems compile without `sorryAx`.
 const axioms = run("lake", ["env", "lean", "Flowshot/Verify.lean"], leanDir);
 
 if (axioms.includes("sorryAx")) {
@@ -28,5 +28,5 @@ if (axioms.includes("sorryAx")) {
   process.exit(1);
 }
 
-// 3. Run the compiled binary's built-in self-test.
-run("./.lake/build/bin/flowshot-engine", ["self-test"], leanDir);
+// 3. Run the compiled binary's built-in pure Lean 4 self-test suite.
+run("./.lake/build/bin/flowshot", ["self-test"], leanDir);

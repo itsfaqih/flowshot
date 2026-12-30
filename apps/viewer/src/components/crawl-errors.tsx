@@ -1,4 +1,4 @@
-import type { CrawlError } from "flowshot/manifest";
+import type { CrawlError } from "@/lib/manifest-schema";
 import { ChevronDown, TriangleAlert } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { pluralize } from "@/lib/format";

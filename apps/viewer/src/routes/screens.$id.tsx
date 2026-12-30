@@ -1,7 +1,7 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import type { CodeGraphBundle } from "flowshot/codeflow";
-import { buildFlows, findFlowPlace, type FlowNode } from "flowshot/flow";
-import { shotUrl, type Manifest, type Screen } from "flowshot/manifest";
+import type { CodeGraphBundle } from "@/lib/code-graph";
+import { buildFlows, findFlowPlace, type FlowNode } from "@/lib/flow";
+import { shotUrl, type Manifest, type Screen } from "@/lib/manifest-schema";
 import {
   ArrowLeft,
   ChevronLeft,

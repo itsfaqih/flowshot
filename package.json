@@ -6,7 +6,7 @@
   "scripts": {
     "setup": "vp install && vp exec playwright install chromium",
     "dev": "node tools/dev.ts",
-    "build": "vp run build:lean && vp run --filter @flowshot/viewer build && vp run --filter flowshot build",
+    "build": "vp run build:lean && vp run --filter @flowshot/viewer build",
     "build:lean": "cd lean && lake build",
     "prepare": "lefthook install",
     "lint": "vp run lint:types && vp run lint:oxlint && vp run lint:format && vp run lint:lean && vp run lint:workflow",
@@ -18,8 +18,8 @@
     "lint:format": "vp fmt --check",
     "lint:format:fix": "vp fmt",
     "lint:workflow": "docker run --rm -v \"$PWD:/repo\" -w /repo rhysd/actionlint:1.7.12 -color",
-    "test": "vp run --filter flowshot test",
-    "test:integration": "vp run --filter flowshot test:integration",
+    "test": "vp run lint:lean && node tools/test-surfaces.ts",
+    "test:surfaces": "node tools/test-surfaces.ts",
     "test:e2e": "vp run build && playwright test",
     "test:e2e:flow": "vp run build && playwright test --grep",
     "break-check": "node tools/break-check.ts"
@@ -31,7 +31,8 @@
     "lefthook": "2.2.2",
     "portless": "0.16.0",
     "tsrs": "0.23.0-ts7.1.0-beta",
-    "vite-plus": "catalog:"
+    "vite-plus": "catalog:",
+    "zod": "catalog:"
   },
   "devEngines": {
     "packageManager": {

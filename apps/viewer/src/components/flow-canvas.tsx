@@ -7,8 +7,8 @@ import {
   type ViewProps,
 } from "@diagram/view";
 import { useNavigate } from "@tanstack/react-router";
-import { flowOrder, type FlowNode } from "flowshot/flow";
-import { shotUrl, type Manifest, type Screen } from "flowshot/manifest";
+import { flowOrder, type FlowNode } from "@/lib/flow";
+import { shotUrl, type Manifest, type Screen } from "@/lib/manifest-schema";
 import { Maximize, ZoomIn, ZoomOut } from "lucide-react";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";

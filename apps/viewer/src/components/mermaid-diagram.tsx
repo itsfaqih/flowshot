@@ -1,4 +1,4 @@
-import type { ZoomViewNode } from "flowshot/codeflow";
+import type { ZoomViewNode } from "@/lib/code-graph";
 import { Check, Copy, Minus, Plus, RotateCcw } from "lucide-react";
 import mermaid from "mermaid";
 import { useEffect, useId, useRef, useState } from "react";

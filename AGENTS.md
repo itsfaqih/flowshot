@@ -17,13 +17,13 @@ Every check here is a command with a deterministic verdict. A check done by hand
 - **Pull request**: you open or update a PR → `docs/pull-requests.md`
 - **Lessons**: you make the same mistake twice (the user corrects it twice, or a fix undoes earlier work) → `docs/lessons.md`
 - **Flows**: you change how screens connect into flows or how the viewer draws them → `docs/flows.md`
-- **Lean 4 verified engine**: you change the deterministic BFS state-graph crawler, Lean proofs, static coverage audit, or cross-platform driver contract → `docs/lean-engine.md`
+- **Lean 4 verified engine**: you change the Zero-Node Lean 4 binary, deterministic BFS state-graph crawler, 16-language Codeflow analyzers, Lean proofs, HTTP viewer server, MCP server, or cross-platform drivers → `docs/lean-engine.md`
 - **Template dedup design**: you change how pages are grouped into screens → `docs/research/2026-11-07-template-aware-site-screenshots.md`
 
 ## Project facts
 
-- Check timing: commits run format and lint on the staged files. While iterating, run the one test file or package covering your change. Once, when the work is done, run `lint` and the tests for the parts you changed.
-- Layout: `packages/flowshot` is the published package (crawler, CLI, MCP server, Playwright fixture, viewer server). `apps/viewer` is the React viewer; its build is copied into `packages/flowshot/dist/viewer` by `vp run build`.
-- Dev URLs: `vp run dev` serves the viewer through portless at `https://<branch>.viewer.localhost` (it prints the URL), backed by an API on a free port for `flowshot-output/` (override with `FLOWSHOT_DIR`).
-- Integration tests and e2e crawl `packages/flowshot/src/testing/fixture-site.ts`, a local site on port 0. Add a template there when a test needs one.
-- Tool guides: agent-browser (`agent-browser skills get core`); flowshot's own skill for agent-browser users is `packages/flowshot/skills/flowshot/SKILL.md`.
+- Check timing: commits run format and lint on the staged files. While iterating, run the relevant Lean build/self-test (`cd lean && lake build && ./.lake/build/bin/flowshot self-test`) or viewer check. Once, when the work is done, run `lint` and `test:e2e`.
+- Layout: `lean/` is the Zero-Node native Lean 4 binary (`lean/.lake/build/bin/flowshot` — CLI, crawler, verified BFS explorer, 16-language Codeflow analyzers, static inventory, HTTP viewer server, MCP server, and drivers with zero external Lean dependencies and zero Node runtime dependency). `apps/viewer` is the static React browser UI served by `flowshot view`.
+- Dev URLs: `vp run dev` serves the viewer through portless at `https://<branch>.viewer.localhost` (it prints the URL), backed by the Lean 4 `flowshot view --port 0` API for `flowshot-output/` (override with `FLOWSHOT_DIR`).
+- E2E tests crawl `e2e/fixture-site.ts`, a local site on port 0, using the compiled Lean 4 `flowshot` binary.
+- Tool guides: agent-browser (`agent-browser skills get core`); flowshot's own skill is `skills/flowshot/SKILL.md`.

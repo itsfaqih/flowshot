@@ -1,19 +1,20 @@
 import { Link } from "@tanstack/react-router";
-import {
-  emitMermaid,
-  getAvailableModes,
-  type BrowserScreenCodeLink,
-  type CodeGraphBundle,
-  type DiagramMode,
-  type ZoomLevel,
-  type ZoomViewNode,
-} from "flowshot/codeflow";
 import { Code2, ExternalLink } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { MermaidDiagram } from "@/components/mermaid-diagram";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import {
+  fetchCodeZoom,
+  getAvailableModes,
+  type BrowserScreenCodeLink,
+  type CodeGraphBundle,
+  type DiagramMode,
+  type EmittedMermaid,
+  type ZoomLevel,
+  type ZoomViewNode,
+} from "@/lib/code-graph";
 
 const levelOptions: readonly { readonly value: "0" | "1" | "2"; readonly label: string }[] = [
   { value: "0", label: "L0" },
@@ -67,13 +68,28 @@ export const ScreenCodePanel = ({
       ? (link.entryComponents[0] ?? null)
       : (link.entryModules[0] ?? link.handlerSymbols[0] ?? null));
 
-  const emitted = useMemo(
-    () => emitMermaid(bundle.ir, level, effectiveFocus, { mode }),
-    [bundle.ir, level, effectiveFocus, mode],
-  );
+  const [emitted, setEmitted] = useState<EmittedMermaid>({
+    code: 'flowchart LR\n  loading["Loading Lean 4 code zoom…"]',
+    view: { level: 0, focusId: null, title: "", subtitle: "", digest: "" },
+    nodeByMermaidId: {},
+  });
+
+  useEffect(() => {
+    let active = true;
+
+    void fetchCodeZoom(mode, level, effectiveFocus)
+      .then((res) => {
+        if (active) setEmitted(res);
+      })
+      .catch(() => undefined);
+
+    return () => {
+      active = false;
+    };
+  }, [mode, level, effectiveFocus]);
 
   const handleSelectNode = (node: ZoomViewNode) => {
-    if (node.drillTarget === null) return;
+    if (node.drillTarget === null || node.drillTarget === undefined) return;
     setLevel(node.drillTarget.level);
     setFocusId(node.drillTarget.focusId);
   };

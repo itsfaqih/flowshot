@@ -1,9 +1,4 @@
 {
   "files": [],
-  "references": [
-    { "path": "./tsconfig.tools.json" },
-    { "path": "packages/flowshot" },
-    { "path": "apps/viewer" },
-    { "path": "e2e" }
-  ]
+  "references": [{ "path": "./tsconfig.tools.json" }, { "path": "apps/viewer" }, { "path": "e2e" }]
 }

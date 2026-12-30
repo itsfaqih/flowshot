@@ -1,7 +1,6 @@
 import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
-import { test as base, expect, mergeTests } from "@playwright/test";
-import { test as flowshotTest } from "../packages/flowshot/src/playwright.ts";
+import { test as base, expect } from "@playwright/test";
 
 const artifactsRoot =
   process.env["E2E_ARTIFACTS_DIR"] ?? resolve(import.meta.dirname, "../e2e-artifacts");
@@ -27,7 +26,7 @@ type Fixtures = {
   readonly screenshotStep: (title: string, body: () => Promise<void>) => Promise<void>;
 };
 
-const e2eTest = base.extend<Fixtures>({
+export const test = base.extend<Fixtures>({
   viewerUrl: async ({}, use) => use(env("FLOWSHOT_E2E_URL")),
   emptyViewerUrl: async ({}, use) => use(env("FLOWSHOT_E2E_EMPTY_URL")),
   siteUrl: async ({}, use) => use(env("FLOWSHOT_E2E_SITE_URL")),
@@ -64,7 +63,5 @@ const e2eTest = base.extend<Fixtures>({
     await testInfo.attach("video", { path: target, contentType: "video/webm" });
   },
 });
-
-export const test = mergeTests(e2eTest, flowshotTest);
 
 export { expect };

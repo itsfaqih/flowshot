@@ -2,12 +2,14 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { startFixtureSite } from "../packages/flowshot/src/testing/fixture-site.ts";
+import { startFixtureSite } from "./fixture-site.ts";
 
-const cli = resolve(import.meta.dirname, "../packages/flowshot/dist/cli.mjs");
+const root = resolve(import.meta.dirname, "..");
+const bin = resolve(root, "lean/.lake/build/bin/flowshot");
+const viewerDist = resolve(root, "apps/viewer/dist");
 
-const runCli = (args: readonly string[]): ChildProcess =>
-  spawn(process.execPath, [cli, ...args], { stdio: ["ignore", "pipe", "inherit"] });
+const runBin = (args: readonly string[]): ChildProcess =>
+  spawn(bin, [...args], { cwd: root, stdio: ["ignore", "pipe", "inherit"] });
 
 const finished = (child: ChildProcess): Promise<void> =>
   new Promise((done, fail) =>
@@ -17,7 +19,7 @@ const finished = (child: ChildProcess): Promise<void> =>
   );
 
 const view = (dir: string): Promise<{ url: string; child: ChildProcess }> => {
-  const child = runCli(["view", dir]);
+  const child = runBin(["view", dir, "--port", "0", "--viewer-dir", viewerDist]);
 
   return new Promise((done, fail) => {
     const timer = setTimeout(
@@ -44,7 +46,7 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   const site = await startFixtureSite();
   const work = await mkdtemp(join(tmpdir(), "flowshot-e2e-"));
   const crawlDir = join(work, "crawl");
-  const crawl = runCli(["crawl", site.url, "-o", crawlDir]);
+  const crawl = runBin(["crawl", site.url, "-o", crawlDir]);
   crawl.stdout?.resume();
   const [empty] = await Promise.all([view(join(work, "empty")), finished(crawl)]);
   const full = await view(crawlDir);

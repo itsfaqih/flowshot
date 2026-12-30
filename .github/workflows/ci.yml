@@ -24,11 +24,10 @@ jobs:
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$(cat lean/lean-toolchain)"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - run: vp run setup
-      - run: vp run build:lean
+      - run: vp run build
       - run: vp exec playwright install-deps chromium
       - run: vp run lint
       - run: vp run test
-      - run: vp run test:integration
       - run: vp run test:e2e
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7.0.2

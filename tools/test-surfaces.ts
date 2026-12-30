@@ -1,0 +1,253 @@
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { z } from "zod";
+
+const root = resolve(import.meta.dirname, "..");
+const bin = resolve(root, "lean/.lake/build/bin/flowshot");
+
+const QaReport = z.object({
+  discovered: z.array(z.object({ id: z.string(), location: z.string() })),
+  transitions: z.array(z.object({ fromState: z.string(), toState: z.string() })),
+  errors: z.array(z.string()),
+});
+
+const PathResponse = z.object({
+  found: z.boolean(),
+  fromState: z.string(),
+  toState: z.string(),
+  length: z.number(),
+});
+
+const TopologyResponse = z.object({
+  totalStates: z.number(),
+  totalTransitions: z.number(),
+  reachableStates: z.array(z.string()),
+});
+
+const McpToolsList = z.object({
+  result: z.object({
+    tools: z.array(z.object({ name: z.string() })),
+  }),
+});
+
+const McpToolCall = z.object({
+  result: z.object({
+    content: z.array(z.object({ text: z.string() })),
+    isError: z.boolean(),
+  }),
+});
+
+const runBin = (args: readonly string[], input?: string): string => {
+  const res =
+    input === undefined
+      ? spawnSync(bin, [...args], { cwd: root, encoding: "utf8" })
+      : spawnSync(bin, [...args], { cwd: root, encoding: "utf8", input });
+
+  if (res.error !== undefined) throw res.error;
+
+  if (res.status !== 0) {
+    throw new Error(
+      `flowshot ${args.join(" ")} failed (exit ${res.status ?? "signal"}):\n${res.stdout}\n${res.stderr}`,
+    );
+  }
+
+  return res.stdout;
+};
+
+const readQa = (dir: string) =>
+  QaReport.parse(JSON.parse(readFileSync(join(dir, "qa-report.json"), "utf8")));
+
+const assert = (cond: boolean, msg: string): void => {
+  if (!cond) throw new Error(`Surface verification failed: ${msg}`);
+};
+
+const tmp = mkdtempSync(join(tmpdir(), "flowshot-surfaces-"));
+
+try {
+  // 1. CLI Path-Finding
+  const cliOut = join(tmp, "cli-out");
+  runBin([
+    "explore",
+    bin,
+    "--platform",
+    "cli",
+    "-o",
+    cliOut,
+    "--max-depth",
+    "1",
+    "--max-steps",
+    "12",
+  ]);
+  const qaCli = readQa(cliOut);
+  assert(qaCli.discovered.length >= 2 && qaCli.errors.length === 0, "CLI exploration");
+  const goalId = qaCli.discovered[1]?.id ?? "";
+
+  const cliPath = PathResponse.parse(
+    JSON.parse(runBin(["path", cliOut, "--to", goalId, "--json"])),
+  );
+
+  assert(cliPath.found && cliPath.length >= 1, "CLI shortest path");
+  const cliTopo = TopologyResponse.parse(JSON.parse(runBin(["topology", cliOut, "--json"])));
+  assert(cliTopo.totalStates === qaCli.discovered.length, "CLI topology count");
+
+  // 2. TUI Path-Finding (dogfooding `flowshot tui` inside a POSIX PTY)
+  const tuiOut = join(tmp, "tui-out");
+  runBin([
+    "explore",
+    `${bin} tui ${cliOut}`,
+    "--platform",
+    "tui",
+    "-o",
+    tuiOut,
+    "--max-depth",
+    "1",
+    "--max-steps",
+    "8",
+  ]);
+  const qaTui = readQa(tuiOut);
+  assert(qaTui.discovered.length >= 3 && qaTui.errors.length === 0, "TUI exploration");
+
+  // 3 & 4. HTTP + RFC 6455 WebSocket Path-Finding against live Lean `flowshot view` server
+  const srv = spawn(bin, ["view", cliOut, "--port", "0"], {
+    cwd: root,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  try {
+    const { baseUrl, wsUrl } = await new Promise<{ baseUrl: string; wsUrl: string }>(
+      (done, fail) => {
+        const timer = setTimeout(() => fail(new Error("flowshot view timed out")), 15_000);
+        let buf = "";
+
+        srv.stdout.on("data", (chunk: Buffer) => {
+          buf += chunk.toString();
+          const m1 = /Viewer: (\S+)/.exec(buf);
+          const m2 = /WebSocket: (\S+)/.exec(buf);
+
+          if (m1?.[1] !== undefined && m2?.[1] !== undefined) {
+            clearTimeout(timer);
+            done({ baseUrl: m1[1], wsUrl: m2[1] });
+          }
+        });
+
+        srv.once("exit", (code) =>
+          fail(new Error(`flowshot view exited early (${code ?? "signal"})`)),
+        );
+      },
+    );
+
+    const httpPathResp = await fetch(`${baseUrl}/api/path?to=${encodeURIComponent(goalId)}`);
+    const httpPath = PathResponse.parse(await httpPathResp.json());
+    assert(httpPath.found && httpPath.length >= 1, "HTTP /api/path");
+
+    const httpTopoResp = await fetch(`${baseUrl}/api/topology`);
+    const httpTopo = TopologyResponse.parse(await httpTopoResp.json());
+    assert(httpTopo.totalStates >= 2, "HTTP /api/topology");
+
+    const httpOut = join(tmp, "http-out");
+    runBin([
+      "explore",
+      `${baseUrl}/api/states`,
+      "--platform",
+      "http",
+      "--source",
+      ".",
+      "-o",
+      httpOut,
+      "--max-depth",
+      "1",
+      "--max-steps",
+      "8",
+    ]);
+    const qaHttp = readQa(httpOut);
+    assert(qaHttp.discovered.length >= 2, "HTTP surface exploration");
+
+    const wsOut = join(tmp, "ws-out");
+    runBin([
+      "explore",
+      wsUrl,
+      "--platform",
+      "ws",
+      "--ws-msg",
+      '{"op":"ping"}',
+      "--ws-msg",
+      '{"op":"topology"}',
+      "--ws-msg",
+      JSON.stringify({ op: "path", to: goalId }),
+      "-o",
+      wsOut,
+      "--max-depth",
+      "1",
+      "--max-steps",
+      "6",
+    ]);
+    const qaWs = readQa(wsOut);
+    assert(
+      qaWs.discovered.length >= 3 && qaWs.errors.length === 0,
+      "WebSocket surface exploration",
+    );
+  } finally {
+    srv.kill("SIGTERM");
+  }
+
+  // 5. MCP Path-Finding + MCP path/topology tool calls
+  const mcpOut = join(tmp, "mcp-out");
+  runBin([
+    "explore",
+    `${bin} mcp`,
+    "--platform",
+    "mcp",
+    "-o",
+    mcpOut,
+    "--max-depth",
+    "1",
+    "--max-steps",
+    "6",
+  ]);
+  const qaMcp = readQa(mcpOut);
+  assert(qaMcp.discovered.length >= 2, "MCP surface exploration");
+
+  const mcpInput =
+    [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "find_path", arguments: { outputDir: cliOut, to: goalId } },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "analyze_topology", arguments: { outputDir: cliOut } },
+      }),
+    ].join("\n") + "\n";
+
+  const mcpLines = runBin(["mcp"], mcpInput).trim().split("\n");
+  const toolsList = McpToolsList.parse(JSON.parse(mcpLines[1] ?? "{}"));
+  const toolNames = new Set(toolsList.result.tools.map((t) => t.name));
+
+  for (const required of [
+    "find_path",
+    "find_all_paths",
+    "find_constrained_path",
+    "analyze_topology",
+  ]) {
+    assert(toolNames.has(required), `MCP missing tool ${required}`);
+  }
+
+  const mcpPathCall = McpToolCall.parse(JSON.parse(mcpLines[2] ?? "{}"));
+  assert(!mcpPathCall.result.isError, "MCP find_path isError");
+  const mcpPath = PathResponse.parse(JSON.parse(mcpPathCall.result.content[0]?.text ?? "{}"));
+  assert(mcpPath.found && mcpPath.length >= 1, "MCP find_path result");
+
+  process.stdout.write(
+    `5-surface live E2E PASS: CLI (${qaCli.discovered.length} states), TUI (${qaTui.discovered.length} states), HTTP, WebSocket, MCP (${toolsList.result.tools.length} tools).\n`,
+  );
+} finally {
+  rmSync(tmp, { recursive: true, force: true });
+}

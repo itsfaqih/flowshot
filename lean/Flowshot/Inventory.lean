@@ -1,0 +1,498 @@
+import Lean.Data.Json
+import Flowshot.Tree
+import Flowshot.Coverage
+
+namespace Flowshot.Inventory
+
+open Lean (Json ToJson toJson FromJson fromJson?)
+open Flowshot.Tree
+open Flowshot.Coverage
+
+structure SeedFieldValue where
+  matchPattern : String
+  value : String
+  deriving Repr, BEq, Inhabited
+
+structure SeedConfig where
+  formValues : List SeedFieldValue := []
+  extraUrls : List String := []
+  targets : List StaticTarget := []
+  destructiveKeywords : Option (List String) := none
+  deriving Repr, BEq, Inhabited
+
+private def ignoredDirs : List String :=
+  [ "node_modules", ".git", ".jj", ".next", ".svelte-kit", ".astro", ".turbo"
+  , ".cache", "dist", "build", "target", "coverage", ".lake", "e2e-artifacts"
+  ]
+
+private def hasSubstr (s needle : String) : Bool :=
+  !needle.isEmpty && (s.splitOn needle).length > 1
+
+private def normalizeDynamicSegment (seg : String) : Option String :=
+  if seg.isEmpty || seg.startsWith "(" || seg.startsWith "@" then none
+  else if (seg.startsWith "[..." && seg.endsWith "]") ||
+          (seg.startsWith "[[..." && seg.endsWith "]]") then some ":param"
+  else if (seg.startsWith "[" && seg.endsWith "]") || seg.startsWith "$" then some ":id"
+  else some seg
+
+def formatRouteFromSegments (segments : List String) : String :=
+  let mapped := segments.filterMap normalizeDynamicSegment
+  if mapped.isEmpty then "/" else "/" ++ String.intercalate "/" mapped
+
+private def stripExt (s : String) (exts : List String) : Option String :=
+  match exts.find? (fun ext => s.endsWith ext) with
+  | none => none
+  | some ext => some (s.dropEnd ext.length).toString
+
+private def afterMarker (rel marker : String) : Option String :=
+  if rel.startsWith marker then some (rel.drop marker.length).toString
+  else
+    let slashMarker := "/" ++ marker
+    match rel.splitOn slashMarker with
+    | [] | [_] => none
+    | _ :: tail => some (String.intercalate slashMarker tail)
+
+private def isJsTsPageFile (name : String) : Bool :=
+  name == "page.tsx" || name == "page.ts" || name == "page.jsx" || name == "page.js"
+
+/-- Next.js App Router (`app/**/page.{tsx,ts,jsx,js}` or `src/app/**/page.*`). -/
+def routeFromNextApp (rel : String) : Option String :=
+  let rest? := afterMarker rel "src/app/" |>.orElse fun _ => afterMarker rel "app/"
+  match rest? with
+  | none => none
+  | some rest =>
+      let parts := rest.splitOn "/"
+      match parts.reverse with
+      | [] => none
+      | leaf :: dirRev =>
+          if isJsTsPageFile leaf then some (formatRouteFromSegments dirRev.reverse)
+          else none
+
+private def isNonHtmlPagesFile (raw : String) : Bool :=
+  let lower := raw.toLower
+  raw.startsWith "api/" || raw.startsWith "_" ||
+  lower.endsWith ".txt" || lower.endsWith ".xml" || lower.endsWith ".json" ||
+  lower.endsWith ".rss" || lower.endsWith ".atom" || lower.endsWith ".ico" ||
+  lower.endsWith ".png" || lower.endsWith ".svg" || lower.endsWith ".css" || lower.endsWith ".js"
+
+/-- Next.js Pages Router (`pages/**/*.{tsx,ts,jsx,js}`). -/
+def routeFromNextPages (rel : String) : Option String :=
+  let rest? := afterMarker rel "src/pages/" |>.orElse fun _ => afterMarker rel "pages/"
+  match rest? with
+  | none => none
+  | some rest =>
+      match stripExt rest [".tsx", ".ts", ".jsx", ".js"] with
+      | none => none
+      | some raw =>
+          if isNonHtmlPagesFile raw then none
+          else
+            let segs := raw.splitOn "/"
+            let trimmed :=
+              match segs.reverse with
+              | "index" :: initRev => initRev.reverse
+              | _ => segs
+            some (formatRouteFromSegments trimmed)
+
+/-- SvelteKit (`src/routes/**/+page.svelte`). -/
+def routeFromSvelteKit (rel : String) : Option String :=
+  match afterMarker rel "src/routes/" with
+  | none => none
+  | some rest =>
+      let parts := rest.splitOn "/"
+      match parts.reverse with
+      | "+page.svelte" :: dirRev => some (formatRouteFromSegments dirRev.reverse)
+      | _ => none
+
+/-- Astro (`src/pages/**/*.astro`). -/
+def routeFromAstro (rel : String) : Option String :=
+  match afterMarker rel "src/pages/" with
+  | none => none
+  | some rest =>
+      match stripExt rest [".astro"] with
+      | none => none
+      | some raw =>
+          let segs := raw.splitOn "/"
+          let leaf := segs.reverse.headD ""
+          if leaf == "404" || leaf == "500" || segs.any (fun p => p.startsWith "_") then none
+          else
+            let trimmed :=
+              match segs.reverse with
+              | "index" :: initRev => initRev.reverse
+              | _ => segs
+            some (formatRouteFromSegments trimmed)
+
+/-- TanStack Router (nested and flat dot-delimited `src/routes/**/*.{tsx,ts}`),
+    skipping SvelteKit `+*.ts` companion files and pure layout files (`__root`, `_app`). -/
+def routeFromTanStack (rel : String) : Option String :=
+  match afterMarker rel "src/routes/" with
+  | none => none
+  | some rest =>
+      match stripExt rest [".tsx", ".ts"] with
+      | none => none
+      | some raw =>
+          if hasSubstr raw ".test." || hasSubstr raw ".spec." then none
+          else
+            let parts := raw.splitOn "/"
+            match parts.reverse with
+            | [] => none
+            | filePart :: dirRev =>
+                if filePart.startsWith "+" then none
+                else
+                  let dotParts := filePart.splitOn "."
+                  if dotParts.all (fun p => p.startsWith "_") then none
+                  else
+                    let combined := (dirRev.reverse ++ dotParts).filter fun p =>
+                      !p.isEmpty && p != "index" && !p.startsWith "_"
+                    some (formatRouteFromSegments combined)
+
+/-- Extract `createRoute({ ..., path: "/..." })` code-defined TanStack routes. -/
+def extractCodeTanStackRoutes (source relFile : String) : List StaticTarget :=
+  if !hasSubstr source "createRoute" then []
+  else
+    let chunks := (source.splitOn "createRoute").drop 1
+    chunks.filterMap fun chunk =>
+      let window := (chunk.take 400).toString
+      match window.splitOn "path" with
+      | [] | [_] => none
+      | _ :: afterPath :: _ =>
+          let trimmed := afterPath.trimAsciiStart.toString
+          if !trimmed.startsWith ":" then none
+          else
+            let afterColon := (trimmed.drop 1).toString.trimAsciiStart.toString
+            let quote? :=
+              if afterColon.startsWith "\"" then some '"'
+              else if afterColon.startsWith "'" then some '\''
+              else none
+            match quote? with
+            | none => none
+            | some q =>
+                let body := (afterColon.drop 1).toString
+                match body.splitOn (String.singleton q) with
+                | rawPath :: _ =>
+                    if rawPath.isEmpty then none
+                    else
+                      let segs := (rawPath.splitOn "/").filter (fun p => !p.isEmpty)
+                      let normalized := formatRouteFromSegments segs
+                      some { id := "route:" ++ normalized, kind := "route", pattern := normalized, sourceFile := relFile }
+                | _ => none
+
+/-- Extract Rust/Anomaly Rune `const DEMO_SCENES: ... = [ ("name", ...), ... ];`. -/
+def extractRuneDemoScenes (rustSource relFile : String) : List StaticTarget :=
+  match rustSource.splitOn "const DEMO_SCENES:" with
+  | [] | [_] => []
+  | _ :: afterMarker :: _ =>
+      let body :=
+        match afterMarker.splitOn "\n];" with
+        | b :: _ => b
+        | [] => ""
+      let lines := body.splitOn "\n"
+      lines.filterMap fun line =>
+        let isItem := line.startsWith "    (\"" || line.startsWith "        \""
+        if !isItem then none
+        else
+          match line.splitOn "\"" with
+          | _ :: name :: _ =>
+              if name.isEmpty then none
+              else some { id := "scene:" ++ name, kind := "scene", pattern := name, sourceFile := relFile }
+          | _ => none
+
+private def fileBaseStem (rel ext : String) : String :=
+  let fileName := (rel.splitOn "/").reverse.headD rel
+  if fileName.endsWith ext then (fileName.dropEnd ext.length).toString else fileName
+
+def screenFromSwift (rel : String) : Option String :=
+  if !rel.endsWith "Screen.swift" then none
+  else
+    let stem := fileBaseStem rel ".swift"
+    if stem == "Screen" then none else some stem
+
+def screenFromKotlin (rel : String) : Option String :=
+  if !rel.endsWith "Screen.kt" then none
+  else
+    let stem := fileBaseStem rel ".kt"
+    if stem == "Screen" then none else some stem
+
+def screenFromReactNative (rel content : String) : Option String :=
+  let ext? :=
+    if rel.endsWith "Screen.tsx" then some ".tsx"
+    else if rel.endsWith "Screen.jsx" then some ".jsx"
+    else none
+  match ext? with
+  | none => none
+  | some ext =>
+      let hasRnImport :=
+        hasSubstr content "\"react-native\"" || hasSubstr content "'react-native'" ||
+        hasSubstr content "\"expo-router\"" || hasSubstr content "'expo-router'" ||
+        hasSubstr content "@react-navigation/"
+      if !hasRnImport then none
+      else
+        let stem := fileBaseStem rel ext
+        if stem == "Screen" then none else some stem
+
+/-- Resolve `<script type="module" src="/src/main.ts">` inside an SPA `index.html`. -/
+def resolveHtmlScriptEntry (htmlRel htmlContent : String) (knownRelPaths : List String) : String :=
+  let htmlDir :=
+    match (htmlRel.splitOn "/").reverse with
+    | [] | [_] => ""
+    | _ :: dirRev => String.intercalate "/" dirRev.reverse
+  let scriptChunks := (htmlContent.splitOn "<script").drop 1
+  let candidates := scriptChunks.filterMap fun chunk =>
+    let tag := (chunk.splitOn ">").headD ""
+    match tag.splitOn "src=" with
+    | [] | [_] => none
+    | _ :: afterSrc :: _ =>
+        let t := afterSrc.trimAsciiStart.toString
+        let q? :=
+          if t.startsWith "\"" then some '"'
+          else if t.startsWith "'" then some '\''
+          else none
+        match q? with
+        | none => none
+        | some q =>
+            let rawSrc := ((t.drop 1).toString.splitOn (String.singleton q)).headD "" |>.trimAscii.toString
+            if rawSrc.isEmpty || rawSrc.startsWith "http://" || rawSrc.startsWith "https://" then none
+            else
+              let noDot := if rawSrc.startsWith "./" then (rawSrc.drop 2).toString else rawSrc
+              let cleaned := String.ofList (noDot.toList.dropWhile (· == '/'))
+              let joined := if htmlDir.isEmpty then cleaned else htmlDir ++ "/" ++ cleaned
+              if knownRelPaths.contains joined then some joined
+              else if knownRelPaths.contains cleaned then some cleaned
+              else none
+  candidates.headD htmlRel
+
+private def webTargetKinds : List String := ["route", "page", "modal", "state"]
+private def nativeTargetKinds : List String := ["scene", "screen", "modal", "state"]
+private def cliTargetKinds : List String := ["command", "subcommand", "state"]
+private def tuiTargetKinds : List String := ["tui_view", "screen", "state"]
+private def httpTargetKinds : List String := ["endpoint", "route"]
+private def wsTargetKinds : List String := ["ws_event", "endpoint"]
+private def mcpTargetKinds : List String := ["mcp_tool", "mcp_resource", "mcp_prompt"]
+
+/-- Extract quoted string argument immediately after a known marker like `.get("` or `mkTool "`. -/
+private def extractQuotedAfterMarker (content marker : String) : List String :=
+  (content.splitOn marker).drop 1 |>.filterMap fun chunk =>
+    let val := (chunk.splitOn "\"").headD "" |>.trimAscii.toString
+    if val.isEmpty || val.length > 80 || val.contains '\n' then none else some val
+
+private def extractProtocolTargets (rel content : String) : List StaticTarget :=
+  let httpMarkers := [".get(\"", ".post(\"", ".put(\"", "HandleFunc(\"", "@GetMapping(\"", "#[get(\"", "pathname == \"/api/"]
+  let httpRoutes := httpMarkers.flatMap fun m =>
+    (extractQuotedAfterMarker content m).filterMap fun r =>
+      let full := if m.endsWith "/api/" then "/api/" ++ r else r
+      if full.startsWith "/" then
+        some { id := "endpoint:GET " ++ full, kind := "endpoint", pattern := "GET " ++ full, sourceFile := rel }
+      else none
+  let wsMarkers := ["ws.on(\"", "socket.on(\"", "| \"ping\" =>", "| \"topology\" =>"]
+  let wsEvents := wsMarkers.take 2 |>.flatMap fun m =>
+    (extractQuotedAfterMarker content m).map fun ev =>
+      { id := "ws_event:" ++ ev, kind := "ws_event", pattern := "ws:/" ++ ev, sourceFile := rel }
+  let mcpMarkers := ["mkTool \"", "server.tool(\"", "registerTool(\""]
+  let mcpTools := mcpMarkers.flatMap fun m =>
+    (extractQuotedAfterMarker content m).map fun t =>
+      { id := "mcp_tool:" ++ t, kind := "mcp_tool", pattern := "mcp:/tool/" ++ t, sourceFile := rel }
+  httpRoutes ++ wsEvents ++ mcpTools
+
+/-- Filter auto-extracted static targets to those relevant for the active platform. -/
+def filterInventoryForPlatform (targets : List StaticTarget) (platform : String) : List StaticTarget :=
+  let allowed :=
+    if platform == "web" || platform == "electron" then webTargetKinds
+    else if platform == "cli" then cliTargetKinds
+    else if platform == "tui" then tuiTargetKinds
+    else if platform == "http" then httpTargetKinds
+    else if platform == "ws" then wsTargetKinds
+    else if platform == "mcp" then mcpTargetKinds
+    else nativeTargetKinds
+  targets.filter (fun t => allowed.contains t.kind)
+
+/-- Pure inventory extraction over `(relPath, content)` pairs (ideal for tests and Lean proofs). -/
+def extractStaticInventoryFromFiles (files : List (String × String)) : List StaticTarget :=
+  let sortedFiles := (files.toArray.qsort (fun a b => a.1 < b.1)).toList
+  let knownRelPaths := sortedFiles.map (·.1)
+  let initial :=
+    sortedFiles.foldl (fun (acc : List StaticTarget × Bool × List (String × String)) (rel, content) =>
+      let (targs, hasWeb, htmls) := acc
+      let addIfNew (ts : List StaticTarget) (t : StaticTarget) : List StaticTarget :=
+        if ts.any (fun x => x.id == t.id) then ts else t :: ts
+      let webRoute? :=
+        routeFromNextApp rel
+        |>.orElse (fun _ => routeFromNextPages rel)
+        |>.orElse (fun _ => routeFromSvelteKit rel)
+        |>.orElse (fun _ => routeFromAstro rel)
+        |>.orElse (fun _ => routeFromTanStack rel)
+      let (targs1, hasWeb1) :=
+        match webRoute? with
+        | some r => (addIfNew targs { id := "route:" ++ r, kind := "route", pattern := r, sourceFile := rel }, true)
+        | none => (targs, hasWeb)
+      let (targs2, hasWeb2) :=
+        if rel.endsWith "/router.tsx" || rel.endsWith "/router.ts" || rel == "router.tsx" || rel == "router.ts" then
+          let cr := extractCodeTanStackRoutes content rel
+          (cr.foldl addIfNew targs1, hasWeb1 || !cr.isEmpty)
+        else (targs1, hasWeb1)
+      let targs3 :=
+        if rel.endsWith "/scenes.rs" || rel == "scenes.rs" then
+          (extractRuneDemoScenes content rel).foldl addIfNew targs2
+        else targs2
+      let targs4 :=
+        match screenFromSwift rel with
+        | some s => addIfNew targs3 { id := "screen:" ++ s, kind := "screen", pattern := s, sourceFile := rel }
+        | none => targs3
+      let targs5 :=
+        match screenFromKotlin rel with
+        | some s => addIfNew targs4 { id := "screen:" ++ s, kind := "screen", pattern := s, sourceFile := rel }
+        | none => targs4
+      let targs6 :=
+        match screenFromReactNative rel content with
+        | some s => addIfNew targs5 { id := "screen:" ++ s, kind := "screen", pattern := s, sourceFile := rel }
+        | none => targs5
+      let targs7 :=
+        if !content.isEmpty then
+          (extractProtocolTargets rel content).foldl addIfNew targs6
+        else targs6
+      let htmls1 :=
+        if rel == "index.html" || rel == "landing/index.html" then (rel, content) :: htmls else htmls
+      (targs7, hasWeb2, htmls1)) ([], false, [])
+  let (targs, hasWeb, htmls) := initial
+  let finalTargs :=
+    if hasWeb then targs
+    else
+      htmls.reverse.foldl (fun ts (rel, content) =>
+        if ts.any (fun x => x.id == "page:/") then ts
+        else
+          let resolved := resolveHtmlScriptEntry rel content knownRelPaths
+          { id := "page:/", kind := "page", pattern := "/", sourceFile := resolved } :: ts) targs
+  (finalTargs.toArray.qsort (fun a b => a.id < b.id)).toList
+
+private partial def walkRelFiles (root dir : System.FilePath) (relPrefix : String) : IO (List String) := do
+  let entries ←
+    try dir.readDir
+    catch _ => pure #[]
+  let sorted := entries.qsort (fun a b => a.fileName < b.fileName)
+  let mut acc : List String := []
+  for entry in sorted do
+    let name := entry.fileName
+    let full := entry.path
+    let rel := if relPrefix.isEmpty then name else relPrefix ++ "/" ++ name
+    let isDir ←
+      try full.isDir
+      catch _ => pure false
+    if isDir then
+      if !ignoredDirs.contains name then
+        let nested ← walkRelFiles root full rel
+        acc := acc ++ nested
+    else
+      acc := acc ++ [rel]
+  pure acc
+
+private def parseDeclarativeInventoryJson (raw : String) : Except String (List StaticTarget) := do
+  let j ← Json.parse raw
+  let arr ← (j.getObjVal? "targets").bind Json.getArr?
+  arr.toList.mapM fun item => do
+    let id ← (item.getObjVal? "id").bind Json.getStr?
+    let kind ← (item.getObjVal? "kind").bind Json.getStr?
+    let pattern ← (item.getObjVal? "pattern").bind Json.getStr?
+    let sourceFile ← (item.getObjVal? "sourceFile").bind Json.getStr?
+    pure { id, kind, pattern, sourceFile }
+
+private def parseFeaturesMapJson (raw : String) : Except String (List StaticTarget) := do
+  let j ← Json.parse raw
+  let arr ← (j.getObjVal? "features").bind Json.getArr?
+  let mut out : List StaticTarget := []
+  for feat in arr do
+    match (feat.getObjVal? "desktopScenes").bind Json.getArr? with
+    | .ok scenes =>
+        for s in scenes do
+          match s.getStr? with
+          | .ok name =>
+              if !name.isEmpty then
+                out := out ++ [{ id := "scene:" ++ name, kind := "scene", pattern := name, sourceFile := "docs/features.map.json" }]
+          | .error _ => pure ()
+    | .error _ => pure ()
+  pure out
+
+/-- Extract static inventory targets from a local source directory in pure Lean 4. -/
+def extractStaticInventory (sourceDir : System.FilePath) : IO (List StaticTarget) := do
+  let relPaths ← walkRelFiles sourceDir sourceDir ""
+  let mut extraTargets : List StaticTarget := []
+  let declPath := sourceDir / "flowshot.inventory.json"
+  if ← declPath.pathExists then
+    let raw ← IO.FS.readFile declPath
+    match parseDeclarativeInventoryJson raw with
+    | .ok ts => extraTargets := extraTargets ++ ts
+    | .error err => throw (IO.userError s!"Invalid flowshot.inventory.json: {err}")
+  let fmapPath := sourceDir / "docs" / "features.map.json"
+  if ← fmapPath.pathExists then
+    let raw ← IO.FS.readFile fmapPath
+    match parseFeaturesMapJson raw with
+    | .ok ts => extraTargets := extraTargets ++ ts
+    | .error _ => pure ()
+  let mut filesWithContent : List (String × String) := []
+  for rel in relPaths do
+    let needsRead :=
+      rel.endsWith "/router.tsx" || rel.endsWith "/router.ts" || rel == "router.tsx" || rel == "router.ts" ||
+      rel.endsWith "/scenes.rs" || rel == "scenes.rs" ||
+      rel.endsWith "Screen.tsx" || rel.endsWith "Screen.jsx" ||
+      rel.endsWith "/Mcp.lean" || rel.endsWith "/Server.lean" || rel.endsWith "/mcp.ts" || rel.endsWith "/server.ts" ||
+      rel == "index.html" || rel == "landing/index.html"
+    let content ←
+      if needsRead then
+        try IO.FS.readFile (sourceDir / rel)
+        catch _ => pure ""
+      else pure ""
+    filesWithContent := (rel, content) :: filesWithContent
+  let extracted := extractStaticInventoryFromFiles filesWithContent.reverse
+  let merged := extraTargets.foldl (fun acc t =>
+    if acc.any (fun x => x.id == t.id) then acc else t :: acc) extracted
+  pure ((merged.toArray.qsort (fun a b => a.id < b.id)).toList)
+
+/-- Read an optional declarative seed config JSON file (`--seed <file>`). -/
+def readSeedConfig (seedPath : System.FilePath) : IO SeedConfig := do
+  let raw ← IO.FS.readFile seedPath
+  let j ← match Json.parse raw with
+    | .ok v => pure v
+    | .error e => throw (IO.userError s!"Invalid seed JSON: {e}")
+  let formValues : List SeedFieldValue :=
+    match (j.getObjVal? "formValues").bind Json.getArr? with
+    | .ok arr => arr.toList.filterMap fun item =>
+        match (item.getObjVal? "match").bind Json.getStr?, (item.getObjVal? "value").bind Json.getStr? with
+        | .ok m, .ok v => some { matchPattern := m, value := v }
+        | _, _ => none
+    | .error _ => []
+  let extraUrls : List String :=
+    match (j.getObjVal? "extraUrls").bind Json.getArr? with
+    | .ok arr => arr.toList.filterMap (fun v => v.getStr?.toOption)
+    | .error _ => []
+  let targets : List StaticTarget :=
+    match parseDeclarativeInventoryJson raw with
+    | .ok ts => ts
+    | .error _ => []
+  let destructiveKeywords : Option (List String) :=
+    match (j.getObjVal? "destructiveKeywords").bind Json.getArr? with
+    | .ok arr => some (arr.toList.filterMap (fun v => v.getStr?.toOption))
+    | .error _ => none
+  pure { formValues, extraUrls, targets, destructiveKeywords }
+
+-- ============================================================================
+-- Machine-Checked Theorems
+-- ============================================================================
+
+/-- `formatRouteFromSegments` always produces a route prefixed with `/`. -/
+theorem formatRouteFromSegments_starts_slash (segs : List String) :
+    ∃ tail, formatRouteFromSegments segs = "/" ++ tail := by
+  unfold formatRouteFromSegments
+  dsimp only
+  split
+  · exact ⟨"", rfl⟩
+  · exact ⟨_, rfl⟩
+
+/-- Platform filtering never introduces targets outside the input list. -/
+theorem filterInventoryForPlatform_mem {targets : List StaticTarget} {platform : String} {t : StaticTarget}
+    (h : t ∈ filterInventoryForPlatform targets platform) : t ∈ targets := by
+  unfold filterInventoryForPlatform at h
+  exact (List.mem_filter.mp h).1
+
+/-- Pure static inventory extraction is deterministic. -/
+theorem extractStaticInventoryFromFiles_deterministic {a b : List (String × String)} (h : a = b) :
+    extractStaticInventoryFromFiles a = extractStaticInventoryFromFiles b :=
+  congrArg extractStaticInventoryFromFiles h
+
+end Flowshot.Inventory

@@ -1,4 +1,4 @@
-import type { Screen, Trigger } from "flowshot/manifest";
+import type { Screen, Trigger } from "@/lib/manifest-schema";
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 

@@ -1,4 +1,4 @@
-import type { Manifest } from "flowshot/manifest";
+import type { Manifest } from "@/lib/manifest-schema";
 import { ExternalLink } from "lucide-react";
 import { formatDate, formatDuration } from "@/lib/format";
 

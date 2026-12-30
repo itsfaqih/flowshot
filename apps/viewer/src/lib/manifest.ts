@@ -1,5 +1,5 @@
-import { filterFlows, type FlowNode } from "flowshot/flow";
-import { Manifest, ScreenKind, type Screen } from "flowshot/manifest";
+import { filterFlows, type FlowNode } from "@/lib/flow";
+import { Manifest, ScreenKind, type Screen } from "@/lib/manifest-schema";
 import { z } from "zod";
 
 export type ManifestLoad =

@@ -1,6 +1,6 @@
 import Flowshot
 
--- Axiom audit: none of the core exploration, fingerprinting, or coverage theorems may depend on `sorryAx`.
+-- Axiom audit: none of the core exploration, path-finding, fingerprinting, or coverage theorems may depend on `sorryAx`.
 #print axioms Flowshot.Tree.collapseRuns_noAdjDup
 #print axioms Flowshot.Tree.collapseRuns_idempotent
 #print axioms Flowshot.Tree.collapseRuns_length_le
@@ -17,6 +17,14 @@ import Flowshot
 #print axioms Flowshot.Graph.bfs_complete_states
 #print axioms Flowshot.Graph.bfs_complete_transitions
 #print axioms Flowshot.Graph.bfs_deterministic
+#print axioms Flowshot.Pathfind.findShortestPath_sound
+#print axioms Flowshot.Pathfind.findShortestPath_complete
+#print axioms Flowshot.Pathfind.findShortestPath_minimal
+#print axioms Flowshot.Pathfind.findShortestPath_deterministic
+#print axioms Flowshot.Pathfind.findAllPaths_sound
+#print axioms Flowshot.Pathfind.findAllPaths_deterministic
+#print axioms Flowshot.Pathfind.findConstrainedPath_sound
+#print axioms Flowshot.Pathfind.topology_reachability_disjoint
 #print axioms Flowshot.Coverage.covered_mem_iff
 #print axioms Flowshot.Coverage.uncovered_mem_iff
 #print axioms Flowshot.Coverage.coverage_disjoint
@@ -42,3 +50,19 @@ import Flowshot
 #print axioms Flowshot.Codeflow.isLayoutWrappingRoute_irrefl
 #print axioms Flowshot.Codeflow.layoutModuleEdges_deterministic
 #print axioms Flowshot.Codeflow.effectiveModuleEdges_preserves_explicit
+#print axioms Flowshot.UrlPattern.matchesPattern_self
+#print axioms Flowshot.UrlPattern.locationPatternOf_deterministic
+#print axioms Flowshot.UrlPattern.formatPattern_starts_slash
+#print axioms Flowshot.Flow.buildFlows_exact_count
+#print axioms Flowshot.Flow.buildFlows_deterministic
+#print axioms Flowshot.Inventory.formatRouteFromSegments_starts_slash
+#print axioms Flowshot.Inventory.filterInventoryForPlatform_mem
+#print axioms Flowshot.Inventory.extractStaticInventoryFromFiles_deterministic
+#print axioms Flowshot.Codeflow.Types.normalizePath_deterministic
+#print axioms Flowshot.Codeflow.Types.irToCodeGraph_preserves_module_count
+#print axioms Flowshot.Codeflow.Types.irToCodeGraph_preserves_component_count
+#print axioms Flowshot.Codeflow.Lexer.lexBraceLanguage_deterministic
+#print axioms Flowshot.Codeflow.Analyze.analyzeFiles_deterministic
+#print axioms Flowshot.Codeflow.Zoom.emitMermaid_deterministic
+#print axioms Flowshot.Runtime.Net.wsAcceptKey_deterministic
+#print axioms Flowshot.Runtime.Ansi.parseAnsiScreen_deterministic

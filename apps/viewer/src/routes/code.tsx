@@ -1,14 +1,4 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import {
-  detectDefaultMode,
-  emitMermaid,
-  getAvailableModes,
-  getZoomLevelsForMode,
-  type CodeGraphBundle,
-  type DiagramMode,
-  type ZoomLevel,
-  type ZoomViewNode,
-} from "flowshot/codeflow";
 import { ArrowLeft, ChevronRight, Code2, Search } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { DetailSkeleton, PageShell } from "@/components/load-states";
@@ -25,7 +15,18 @@ import {
 } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { loadCodeGraph } from "@/lib/code-graph";
+import {
+  detectDefaultMode,
+  fetchCodeZoom,
+  getAvailableModes,
+  getZoomLevelsForMode,
+  loadCodeGraph,
+  type CodeGraphBundle,
+  type DiagramMode,
+  type EmittedMermaid,
+  type ZoomLevel,
+  type ZoomViewNode,
+} from "@/lib/code-graph";
 
 type FocusOption = {
   readonly id: string;
@@ -235,10 +236,25 @@ const CodeExplorer = ({ bundle }: { readonly bundle: CodeGraphBundle }) => {
     ];
   }, [bundle.ir, mode]);
 
-  const emitted = useMemo(
-    () => emitMermaid(bundle.ir, level, focusId, { mode }),
-    [bundle.ir, level, focusId, mode],
-  );
+  const [emitted, setEmitted] = useState<EmittedMermaid>({
+    code: 'flowchart LR\n  loading["Loading Lean 4 code zoom…"]',
+    view: { level: 0, focusId: null, title: "", subtitle: "", digest: "" },
+    nodeByMermaidId: {},
+  });
+
+  useEffect(() => {
+    let active = true;
+
+    void fetchCodeZoom(mode, level, focusId)
+      .then((res) => {
+        if (active) setEmitted(res);
+      })
+      .catch(() => undefined);
+
+    return () => {
+      active = false;
+    };
+  }, [mode, level, focusId]);
 
   const matchingLinks = useMemo(() => {
     if (focusId === null) return bundle.linkReport.links;
@@ -255,7 +271,7 @@ const CodeExplorer = ({ bundle }: { readonly bundle: CodeGraphBundle }) => {
   }, [bundle.linkReport.links, focusId]);
 
   const handleSelectNode = (node: ZoomViewNode) => {
-    if (node.drillTarget === null) return;
+    if (node.drillTarget === null || node.drillTarget === undefined) return;
     setLevel(node.drillTarget.level);
     setFocusId(node.drillTarget.focusId);
   };

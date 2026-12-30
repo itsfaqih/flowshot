@@ -1,25 +1,51 @@
 import { spawn } from "node:child_process";
 import { resolve } from "node:path";
-import { defaultOutDir } from "../packages/flowshot/src/manifest.ts";
-import { startViewer } from "../packages/flowshot/src/server.ts";
 
 const root = resolve(import.meta.dirname, "..");
-const dir = resolve(root, process.env["FLOWSHOT_DIR"] ?? defaultOutDir);
-const api = await startViewer({ dir });
+const bin = resolve(root, "lean/.lake/build/bin/flowshot");
+const dir = resolve(root, process.env["FLOWSHOT_DIR"] ?? "flowshot-output");
+
+const api = spawn(bin, ["view", dir, "--port", "0"], {
+  cwd: root,
+  stdio: ["ignore", "pipe", "inherit"],
+});
+
+const apiUrl = await new Promise<string>((done, fail) => {
+  const timer = setTimeout(
+    () => fail(new Error("flowshot view printed no URL within 30s")),
+    30_000,
+  );
+
+  let buf = "";
+
+  api.stdout.on("data", (chunk: Buffer) => {
+    buf += chunk.toString();
+    const match = /Viewer: (\S+)/.exec(buf);
+
+    if (match?.[1] === undefined) return;
+    clearTimeout(timer);
+    done(match[1]);
+  });
+
+  api.once("exit", (code) =>
+    fail(new Error(`flowshot view exited with ${code ?? "a signal"} before serving`)),
+  );
+});
 
 process.stdout.write(
-  `flowshot API for ${dir} at ${api.url}\nCrawl into it with: vp node packages/flowshot/src/cli.ts crawl <url> -o ${dir}\n`,
+  `flowshot (Lean 4) API for ${dir} at ${apiUrl}\nCrawl into it with: ./lean/.lake/build/bin/flowshot crawl <url> -o ${dir}\n`,
 );
 
 const viewer = spawn("vp", ["exec", "portless", "run", "vp", "dev"], {
   cwd: resolve(root, "apps/viewer"),
-  env: { ...process.env, FLOWSHOT_API: api.url.replace(/\/$/, "") },
+  env: { ...process.env, FLOWSHOT_API: apiUrl.replace(/\/$/, "") },
   stdio: "inherit",
   detached: true,
 });
 
-// The viewer runs in its own process group so stopping this script also stops portless and vp dev beneath it.
 const stop = (): void => {
+  api.kill("SIGTERM");
+
   if (viewer.pid !== undefined) process.kill(-viewer.pid, "SIGTERM");
 };
 
@@ -28,5 +54,6 @@ process.once("SIGINT", stop);
 process.once("SIGTERM", stop);
 
 viewer.once("exit", (code) => {
-  void api.close().then(() => process.exit(code ?? 0));
+  api.kill("SIGTERM");
+  process.exit(code ?? 0);
 });

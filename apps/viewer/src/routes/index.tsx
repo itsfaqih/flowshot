@@ -1,6 +1,6 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useMemo } from "react";
-import type { Manifest } from "flowshot/manifest";
+import type { Manifest } from "@/lib/manifest-schema";
 import { ImageOff, Search, SearchX } from "lucide-react";
 import { CrawlErrors } from "@/components/crawl-errors";
 import { CrawlSummary } from "@/components/crawl-summary";
@@ -18,8 +18,8 @@ import {
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { pluralize } from "@/lib/format";
-import { ScreenKind } from "flowshot/manifest";
-import { buildFlows, flowOrder } from "flowshot/flow";
+import { buildFlows, flowOrder } from "@/lib/flow";
+import { ScreenKind } from "@/lib/manifest-schema";
 import { loadManifest, searchFlows, type ViewerSearch } from "@/lib/manifest";
 
 const kindFilters = [
