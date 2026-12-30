@@ -18,8 +18,8 @@ Every software surface — **Web, Electron, Mobile, Desktop (Rune/AX), CLI, TUI,
 - **Native Zero-Node Protocol & Surface Drivers (`lean/Flowshot/Runtime/`):**
   - `Net.lean` — pure Lean 4 SHA-1, Base64, RFC 6455 WebSocket client/server framing & handshake, and local HTTP/1.1 client over Lean 4.37 `Std.Internal.UV.TCP`.
   - `Ansi.lean` — pure Lean 4 VT100/ANSI escape parser (2D terminal grid, reverse-video/cursor detection, box-drawing & bracketed keybinding extraction).
-  - `Driver.lean` — Web & Electron (`agent-browser` / CDP), Anomaly Rune desktop (`--rune-bin`), and external JSON stdio (`--driver-cmd`).
-  - `SurfaceDrivers.lean` — native path-finding drivers for **CLI** (`--platform cli`), **TUI** (`--platform tui`, POSIX PTY + ANSI parser), **HTTP/REST** (`--platform http`, OpenAPI + HATEOAS + JSON schema tree), **WebSocket** (`--platform ws`, native RFC 6455), and **MCP** (`--platform mcp`, JSON-RPC 2.0 `initialize` + `tools/list` + safe schema-synthesized probes).
+  - `Driver.lean` — Web & Electron (via external `agent-browser` CLI / CDP), Anomaly Rune desktop (`--rune-bin`), and external JSON stdio (`--driver-cmd`).
+  - `SurfaceDrivers.lean` — native path-finding drivers for **CLI** (`--platform cli`), **TUI** (`--platform tui`, POSIX PTY via `python3` stdlib `pty` + pure Lean ANSI parser), **HTTP/REST** (`--platform http`, OpenAPI + HATEOAS + JSON schema tree), **WebSocket** (`--platform ws`, native RFC 6455), and **MCP** (`--platform mcp`, JSON-RPC 2.0 `initialize` + `tools/list` + safe schema-synthesized probes).
   - `Explore.lean` — in-process Lean 4 verified BFS explorer (`flowshot explore`) and template-deduplicated web crawler (`flowshot crawl`).
 - **Path-Finding Served Across All 5 Interfaces:**
   - **CLI**: `flowshot path`, `flowshot topology`, `flowshot explore --platform cli|tui|http|ws|mcp|web|electron|desktop|mobile`.

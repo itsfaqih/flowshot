@@ -68,8 +68,30 @@ private def parseRequestTarget (reqText : String) : String × String × String :
   | p :: q :: _ => (method, p, q)
   | _ => (method, rawTarget, "")
 
-private def isSafeRelPath (p : String) : Bool :=
-  !p.contains '\\' && (p.splitOn "..").length == 1
+/-- Strict relative-path guard: rejects empty paths, leading slashes, absolute paths,
+    NUL bytes, backslashes, and any `.` or `..` path segment. -/
+def isSafeRelPath (p : String) : Bool :=
+  if p.isEmpty || p.startsWith "/" || p.contains '\\' || p.contains '\x00' then false
+  else if (System.FilePath.mk p).isAbsolute then false
+  else
+    let segs := p.splitOn "/"
+    segs.all fun seg => !seg.isEmpty && seg != "." && seg != ".."
+
+/-- Resolve `base / rel` safely, verifying the target exists, is not a directory, and its
+    canonical `realPath` stays strictly inside `realPath base`. -/
+private def resolveContainedFile (base : System.FilePath) (rel : String) : IO (Option System.FilePath) := do
+  if !isSafeRelPath rel then return none
+  let cand := base / rel
+  if !(← cand.pathExists) then return none
+  let isD ← try cand.isDir catch _ => pure true
+  if isD then return none
+  try
+    let realBase := (← IO.FS.realPath base).toString
+    let realCand := (← IO.FS.realPath cand).toString
+    let prefixBase := if realBase.endsWith "/" then realBase else realBase ++ "/"
+    if realCand.startsWith prefixBase then pure (some cand) else pure none
+  catch _ =>
+    pure none
 
 private def splitCsv (raw : String) : List String :=
   (raw.splitOn ",").filterMap fun item =>
@@ -81,16 +103,17 @@ private def resolveOrKeep (states : List DiscoveredState) (q : String) : StateId
 
 private def handlePathQueryJson (outDir : System.FilePath) (fromQ toQ : String)
     (allMode : Bool) (mustQs avoidQs avoidActions : List String)
-    (maxDepth maxPaths : Nat) : IO (Nat × Json) := do
+    (maxDepth? : Option Nat) (maxPaths : Nat) : IO (Nat × Json) := do
   let bundle ← loadGraphBundle outDir
   let startId :=
     if fromQ.isEmpty then (bundle.states.head?.map (·.id)).getD ""
     else resolveOrKeep bundle.states fromQ
   let goalId := resolveOrKeep bundle.states toQ
+  let maxDepth := maxDepth?.getD (max bundle.transitions.length 32)
   if startId.isEmpty || goalId.isEmpty then
     pure (400, Json.mkObj [("error", toJson "Missing `from` or `to` state parameter")])
   else if allMode then
-    let paths := findAllPaths bundle.transitions startId goalId maxDepth maxPaths
+    let paths := findAllPaths bundle.transitions startId goalId (min maxDepth 12) maxPaths
     pure (200, allPathsToJson startId goalId paths)
   else if !mustQs.isEmpty || !avoidQs.isEmpty || !avoidActions.isEmpty then
     let mustIds := mustQs.map (resolveOrKeep bundle.states)
@@ -145,31 +168,38 @@ private def handleWsCommand (outDir : System.FilePath) (rawText : String) : IO J
               match (j.getObjVal? "avoidActions").bind Json.getArr? with
               | .ok arr => arr.toList.filterMap (fun v => v.getStr?.toOption)
               | .error _ => []
-            let maxDepth := (j.getObjVal? "maxDepth").bind Json.getNat? |>.toOption |>.getD 16
+            let maxDepth? := (j.getObjVal? "maxDepth").bind Json.getNat? |>.toOption
             let maxPaths := (j.getObjVal? "maxPaths").bind Json.getNat? |>.toOption |>.getD 16
             let (status, payload) ← handlePathQueryJson outDir fromQ toQ (op == "all_paths")
-              mustQs avoidQs avoidActions maxDepth maxPaths
+              mustQs avoidQs avoidActions maxDepth? maxPaths
             pure (Json.mkObj [("ok", toJson (status == 200)), ("op", toJson op), ("result", payload)])
         | other =>
             pure (Json.mkObj [("ok", toJson false), ("error", toJson s!"Unknown WebSocket op: {other}")])
       catch err =>
         pure (Json.mkObj [("ok", toJson false), ("op", toJson op), ("error", toJson (toString err))])
 
-/-- Native RFC 6455 WebSocket server session loop on `/ws`. -/
+/-- Native RFC 6455 WebSocket server session loop on `/ws` (supports fragmented
+    continuation frames and validates UTF-8 safely without panicking). -/
 private partial def runWsServerLoop (outDir : System.FilePath) (client : Socket)
     (initialBuf : ByteArray) : IO Unit := do
   let mut buf := initialBuf
+  let mut fragBuf := ByteArray.empty
   let mut openConn := true
   while openConn do
     match decodeWsFrame buf with
     | some fr =>
         buf := buf.extract fr.consumed buf.size
-        if fr.opcode == 0x1 then
-          let txt := String.fromUTF8! fr.payload
-          let resp ← handleWsCommand outDir txt
-          let outFrame := encodeWsFrame 0x1 resp.compress.toUTF8 false
-          let sp ← client.send #[outFrame]
-          let _ ← awaitUv sp
+        if fr.opcode == 0x1 || fr.opcode == 0x0 then
+          fragBuf := fragBuf ++ fr.payload
+          if fr.fin then
+            let payloadBytes := fragBuf
+            fragBuf := ByteArray.empty
+            let resp ← match String.fromUTF8? payloadBytes with
+              | some txt => handleWsCommand outDir txt
+              | none => pure (Json.mkObj [("ok", toJson false), ("error", toJson "Invalid UTF-8 in WebSocket text frame")])
+            let outFrame := encodeWsFrame 0x1 resp.compress.toUTF8 false
+            let sp ← client.send #[outFrame]
+            let _ ← awaitUv sp
         else if fr.opcode == 0x9 then
           let pong := encodeWsFrame 0xA fr.payload false
           let sp ← client.send #[pong]
@@ -219,9 +249,9 @@ private def handleHttpRequest (outDir viewerDir : System.FilePath) (cachedIrRef 
       let mustQs := (params.lookup "must").map (fun v => splitCsv (urlDecodeBasic v)) |>.getD []
       let avoidQs := (params.lookup "avoid").map (fun v => splitCsv (urlDecodeBasic v)) |>.getD []
       let avoidActions := (params.lookup "avoidActions").map (fun v => splitCsv (urlDecodeBasic v)) |>.getD []
-      let maxDepth := ((params.lookup "maxDepth").bind String.toNat?).getD 32
+      let maxDepth? := (params.lookup "maxDepth").bind String.toNat?
       let maxPaths := ((params.lookup "maxPaths").bind String.toNat?).getD 16
-      let (status, body) ← handlePathQueryJson outDir fromQ toQ allMode mustQs avoidQs avoidActions maxDepth maxPaths
+      let (status, body) ← handlePathQueryJson outDir fromQ toQ allMode mustQs avoidQs avoidActions maxDepth? maxPaths
       pure (jsonResponse status (if status == 200 then "OK" else "Bad Request") body)
     catch err =>
       pure (jsonResponse 404 "Not Found" (Json.mkObj [("error", toJson (toString err))]))
@@ -277,26 +307,23 @@ private def handleHttpRequest (outDir viewerDir : System.FilePath) (cachedIrRef 
     if !isSafeRelPath rel then
       pure (jsonResponse 400 "Bad Request" (Json.mkObj [("error", toJson "Invalid path")]))
     else
-      let imgPath := outDir / "screens" / rel
-      if ← imgPath.pathExists then
-        pure (httpResponse 200 "OK" (contentTypeFor rel) (← IO.FS.readBinFile imgPath))
-      else
-        pure (jsonResponse 404 "Not Found" (Json.mkObj [("error", toJson "Screenshot not found")]))
+      match ← resolveContainedFile (outDir / "screens") rel with
+      | some imgPath =>
+          pure (httpResponse 200 "OK" (contentTypeFor rel) (← IO.FS.readBinFile imgPath))
+      | none =>
+          pure (jsonResponse 404 "Not Found" (Json.mkObj [("error", toJson "Screenshot not found")]))
   else
     let rel := if pathname == "/" then "index.html" else (pathname.drop 1).toString
-    let candidate :=
-      if isSafeRelPath rel then viewerDir / rel else viewerDir / "index.html"
-    let existsCand ← do
-      if ← candidate.pathExists then
-        let isD ← try candidate.isDir catch _ => pure false
-        pure (!isD)
-      else pure false
-    let finalPath := if existsCand then candidate else viewerDir / "index.html"
-    if ← finalPath.pathExists then
-      pure (httpResponse 200 "OK" (contentTypeFor finalPath.toString) (← IO.FS.readBinFile finalPath))
+    if pathname != "/" && !isSafeRelPath rel && (rel.startsWith "/" || rel.contains '\\' || (rel.splitOn "..").length > 1) then
+      pure (jsonResponse 400 "Bad Request" (Json.mkObj [("error", toJson "Invalid path")]))
     else
-      let fallbackHtml := "<!doctype html><html><body><h1>flowshot (Lean 4)</h1><p>Viewer assets not built yet. Run <code>vp run --filter @flowshot/viewer build</code>.</p></body></html>"
-      pure (httpResponse 200 "OK" "text/html; charset=utf-8" fallbackHtml.toUTF8)
+      let resolved? ← resolveContainedFile viewerDir rel
+      let finalPath := resolved?.getD (viewerDir / "index.html")
+      if ← finalPath.pathExists then
+        pure (httpResponse 200 "OK" (contentTypeFor finalPath.toString) (← IO.FS.readBinFile finalPath))
+      else
+        let fallbackHtml := "<!doctype html><html><body><h1>flowshot (Lean 4)</h1><p>Viewer assets not built yet. Run <code>vp run --filter @flowshot/viewer build</code>.</p></body></html>"
+        pure (httpResponse 200 "OK" "text/html; charset=utf-8" fallbackHtml.toUTF8)
 
 /-- Start the native Lean 4 HTTP/1.1 + RFC 6455 WebSocket viewer & path-finding server
     (Zero-Node, built on Lean 4.37 `Std.Internal.UV.TCP`). -/
@@ -313,6 +340,7 @@ def serveViewer (outDir viewerDir : System.FilePath) (port : UInt16 := 4319) : I
   IO.println s!"  viewer dir : {viewerDir}"
   (← IO.getStdout).flush
   let cachedIrRef ← IO.mkRef (none : Option CodeflowIR)
+  let sep := "\r\n\r\n".toUTF8
   repeat do
     let acceptProm ← sock.accept
     let client ← awaitUv acceptProm
@@ -322,26 +350,31 @@ def serveViewer (outDir viewerDir : System.FilePath) (port : UInt16 := 4319) : I
         match ← awaitUv recvProm with
         | none => pure ()
         | some bytes =>
-            let reqText := String.fromUTF8! bytes
-            let hdrPart := (reqText.splitOn "\r\n\r\n").headD reqText
+            -- Split HTTP headers on raw ByteArray BEFORE UTF-8 decoding so pipelined masked
+            -- WebSocket frames (arbitrary binary bytes) never trigger UTF-8 decode failures.
+            let (hdrBytes, trailing) :=
+              match findSubBytes bytes sep 0 with
+              | some idx => (bytes.extract 0 idx, bytes.extract (idx + 4) bytes.size)
+              | none => (bytes, ByteArray.empty)
+            let hdrPart := bytesToUtf8Safe hdrBytes
+            let (_, pathname, _) := parseRequestTarget hdrPart
             let hdrs := parseHttpHeaders hdrPart
             let isWsUpgrade :=
-              (hdrs.lookup "upgrade").map (fun v => v.toLower == "websocket") |>.getD false
+              pathname == "/ws" &&
+              ((hdrs.lookup "upgrade").map (fun v => v.toLower == "websocket") |>.getD false)
             if isWsUpgrade then
               match hdrs.lookup "sec-websocket-key" with
               | some wsKey =>
                   let upg := wsUpgradeResponse wsKey
                   let sp ← client.send #[upg]
                   let _ ← awaitUv sp
-                  let hdrEnd := hdrPart.toUTF8.size + 4
-                  let trailing := if bytes.size > hdrEnd then bytes.extract hdrEnd bytes.size else ByteArray.empty
                   runWsServerLoop outDir client trailing
               | none =>
                   let bad := jsonResponse 400 "Bad Request" (Json.mkObj [("error", toJson "Missing Sec-WebSocket-Key")])
                   let sp ← client.send #[bad]
                   let _ ← awaitUv sp
             else
-              let respBytes ← handleHttpRequest outDir viewerDir cachedIrRef reqText
+              let respBytes ← handleHttpRequest outDir viewerDir cachedIrRef hdrPart
               let sendProm ← client.send #[respBytes]
               let _ ← awaitUv sendProm
             let shutProm ← client.shutdown

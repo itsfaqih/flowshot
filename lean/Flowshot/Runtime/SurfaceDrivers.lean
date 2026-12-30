@@ -196,40 +196,57 @@ private def ptyRunnerScript : String :=
   "  os.environ['COLUMNS'] = str(cols)\n" ++
   "  os.environ['LINES'] = str(rows)\n" ++
   "  os.execvp(argv[0], argv)\n" ++
-  "fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))\n" ++
-  "def drain(timeout=0.18):\n" ++
-  "  buf = bytearray()\n" ++
-  "  end = time.monotonic() + timeout\n" ++
-  "  while True:\n" ++
-  "    rem = end - time.monotonic()\n" ++
-  "    if rem <= 0: break\n" ++
-  "    r, _, _ = select.select([fd], [], [], min(rem, 0.05))\n" ++
-  "    if not r:\n" ++
-  "      if buf: break\n" ++
-  "      continue\n" ++
+  "try:\n" ++
+  "  fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))\n" ++
+  "  def drain(timeout=0.18, max_wall=1.2, max_bytes=65536):\n" ++
+  "    buf = bytearray()\n" ++
+  "    now = time.monotonic()\n" ++
+  "    end = now + timeout\n" ++
+  "    hard_end = now + max_wall\n" ++
+  "    while len(buf) < max_bytes:\n" ++
+  "      cur = time.monotonic()\n" ++
+  "      rem = min(end, hard_end) - cur\n" ++
+  "      if rem <= 0: break\n" ++
+  "      r, _, _ = select.select([fd], [], [], min(rem, 0.05))\n" ++
+  "      if not r:\n" ++
+  "        if buf: break\n" ++
+  "        continue\n" ++
+  "      try:\n" ++
+  "        chunk = os.read(fd, 4096)\n" ++
+  "        if not chunk: break\n" ++
+  "        buf.extend(chunk)\n" ++
+  "        end = min(hard_end, time.monotonic() + 0.06)\n" ++
+  "      except OSError:\n" ++
+  "        break\n" ++
+  "    return bytes(buf)\n" ++
+  "  out = bytearray(drain(0.35, 1.5))\n" ++
+  "  for k in keys:\n" ++
   "    try:\n" ++
-  "      chunk = os.read(fd, 4096)\n" ++
-  "      if not chunk: break\n" ++
-  "      buf.extend(chunk)\n" ++
-  "      end = time.monotonic() + 0.06\n" ++
+  "      os.write(fd, k.encode('utf-8'))\n" ++
   "    except OSError:\n" ++
   "      break\n" ++
-  "  return bytes(buf)\n" ++
-  "out = bytearray(drain(0.35))\n" ++
-  "for k in keys:\n" ++
-  "  try:\n" ++
-  "    os.write(fd, k.encode('utf-8'))\n" ++
-  "  except OSError:\n" ++
-  "    break\n" ++
-  "  out.extend(drain(0.25))\n" ++
-  "try:\n" ++
-  "  os.kill(pid, signal.SIGTERM)\n" ++
-  "except OSError:\n" ++
-  "  pass\n" ++
-  "try:\n" ++
-  "  os.waitpid(pid, os.WNOHANG)\n" ++
-  "except OSError:\n" ++
-  "  pass\n" ++
+  "    out.extend(drain(0.25, 1.0))\n" ++
+  "finally:\n" ++
+  "  try: os.close(fd)\n" ++
+  "  except OSError: pass\n" ++
+  "  try: os.kill(pid, signal.SIGTERM)\n" ++
+  "  except OSError: pass\n" ++
+  "  reaped = False\n" ++
+  "  for _ in range(10):\n" ++
+  "    try:\n" ++
+  "      wpid, _ = os.waitpid(pid, os.WNOHANG)\n" ++
+  "      if wpid == pid:\n" ++
+  "        reaped = True\n" ++
+  "        break\n" ++
+  "    except ChildProcessError:\n" ++
+  "      reaped = True\n" ++
+  "      break\n" ++
+  "    time.sleep(0.02)\n" ++
+  "  if not reaped:\n" ++
+  "    try: os.kill(pid, signal.SIGKILL)\n" ++
+  "    except OSError: pass\n" ++
+  "    try: os.waitpid(pid, 0)\n" ++
+  "    except OSError: pass\n" ++
   "sys.stdout.write(out.decode('utf-8', errors='replace'))\n"
 
 /-- Create a native Lean 4 TUI path-finding driver (`--platform tui`).
@@ -575,78 +592,119 @@ def createMcpDriver (targetCmd : String) (extraArgs : Array String := #[]) : IO 
     let child ← IO.Process.spawn {
       cmd, args := allArgs, stdin := .piped, stdout := .piped, stderr := .piped
     }
-    let sendRpc := fun (id : Nat) (method : String) (params : Json) => do
-      let req := Json.mkObj [
-        ("jsonrpc", toJson "2.0"), ("id", toJson id),
-        ("method", toJson method), ("params", params)
-      ]
-      child.stdin.putStrLn req.compress
-      child.stdin.flush
-      let line ← child.stdout.getLine
-      pure (Json.parse line.trimAscii.toString)
+    try
+      let readLineTimeout := fun (timeoutMs : UInt32) => do
+        let p ← IO.Promise.new
+        let _ ← IO.asTask do
+          try
+            let ln ← child.stdout.getLine
+            p.resolve (some ln)
+          catch _ =>
+            p.resolve none
+        let _ ← IO.asTask do
+          IO.sleep timeoutMs
+          p.resolve none
+        pure p.result!.get
 
-    let mut nextId : Nat := 1
-    let initRes ← sendRpc nextId "initialize" (Json.mkObj [
-      ("protocolVersion", toJson "2024-11-05"),
-      ("clientInfo", Json.mkObj [("name", toJson "flowshot-pathfinder"), ("version", toJson "0.2.0")]),
-      ("capabilities", Json.mkObj [])
-    ])
-    nextId := nextId + 1
-    let listRes ← sendRpc nextId "tools/list" (Json.mkObj [])
-    nextId := nextId + 1
+      let sendRpc := fun (id : Nat) (method : String) (params : Json) => do
+        let req := Json.mkObj [
+          ("jsonrpc", toJson "2.0"), ("id", toJson id),
+          ("method", toJson method), ("params", params)
+        ]
+        child.stdin.putStrLn req.compress
+        child.stdin.flush
+        -- Skip any JSON-RPC server notifications until a response matching `id` arrives (bounded)
+        let mut attempts : Nat := 0
+        let mut matched : Except String Json := .error s!"MCP server timed out waiting for response to {method}"
+        while attempts < 32 do
+          attempts := attempts + 1
+          match ← readLineTimeout 5000 with
+          | none =>
+              matched := .error s!"MCP server timed out on {method}"
+              break
+          | some line =>
+              if line.isEmpty then
+                matched := .error s!"MCP server closed stdout on {method}"
+                break
+              match Json.parse line.trimAscii.toString with
+              | .error e =>
+                  matched := .error e
+                  break
+              | .ok j =>
+                  match (j.getObjVal? "id").bind Json.getNat? with
+                  | .ok rid =>
+                      if rid == id then
+                        matched := .ok j
+                        break
+                  | .error _ =>
+                      -- Notification without matching numeric id; continue reading
+                      pure ()
+        pure matched
 
-    let mut toolActions : Array Action := #[]
-    let mut toolNodes : Array A11yNode := #[]
-    if let .ok j := listRes then
-      if let .ok tools := (j.getObjVal? "result").bind (·.getObjVal? "tools") |>.bind Json.getArr? then
-        for t in tools do
-          let tname := (t.getObjVal? "name").bind Json.getStr? |>.toOption |>.getD ""
-          if !tname.isEmpty then
-            toolNodes := toolNodes.push (.node ("mcp_tool:" ++ tname) none [] [])
-            let schema := (t.getObjVal? "inputSchema").toOption.getD (Json.mkObj [])
-            if let some sampleArgs := synthesizeSampleArgs schema then
-              let callPayload := Json.mkObj [("name", toJson tname), ("arguments", sampleArgs)]
-              toolActions := toolActions.push {
-                kind := "mcp_call", role := "tool", name := tname, target := callPayload.compress
-              }
+      let mut nextId : Nat := 1
+      let initRes ← sendRpc nextId "initialize" (Json.mkObj [
+        ("protocolVersion", toJson "2024-11-05"),
+        ("clientInfo", Json.mkObj [("name", toJson "flowshot-pathfinder"), ("version", toJson "0.2.0")]),
+        ("capabilities", Json.mkObj [])
+      ])
+      nextId := nextId + 1
+      let listRes ← sendRpc nextId "tools/list" (Json.mkObj [])
+      nextId := nextId + 1
 
-    let mut lastLoc := "mcp:/tools"
-    let mut lastTitle := "MCP Server"
-    let mut lastTree : List A11yNode := [.node "mcp:catalog" none [] toolNodes.toList]
-    let mut errs : Array String := #[]
-    let mut capture := s!"MCP {targetCmd}\nTools: {toolNodes.size}\n"
+      let mut toolActions : Array Action := #[]
+      let mut toolNodes : Array A11yNode := #[]
+      if let .ok j := listRes then
+        if let .ok tools := (j.getObjVal? "result").bind (·.getObjVal? "tools") |>.bind Json.getArr? then
+          for t in tools do
+            let tname := (t.getObjVal? "name").bind Json.getStr? |>.toOption |>.getD ""
+            if !tname.isEmpty then
+              toolNodes := toolNodes.push (.node ("mcp_tool:" ++ tname) none [] [])
+              let schema := (t.getObjVal? "inputSchema").toOption.getD (Json.mkObj [])
+              if let some sampleArgs := synthesizeSampleArgs schema then
+                let callPayload := Json.mkObj [("name", toJson tname), ("arguments", sampleArgs)]
+                toolActions := toolActions.push {
+                  kind := "mcp_call", role := "tool", name := tname, target := callPayload.compress
+                }
 
-    for act in seq do
-      match Json.parse act.target with
-      | .ok callParams =>
-          let callRes ← sendRpc nextId "tools/call" callParams
-          nextId := nextId + 1
-          lastLoc := "mcp:/tool/" ++ act.name
-          lastTitle := "MCP · " ++ act.name
-          match callRes with
-          | .ok rj =>
-              let isErr := ((rj.getObjVal? "result").bind (·.getObjVal? "isError") |>.bind Json.getBool?).toOption.getD false
-              if isErr then errs := errs.push s!"MCP tool {act.name} returned isError=true"
-              lastTree := [.node ("mcp_result:" ++ act.name) none (if isErr then ["error"] else [])
-                [jsonToShapeNode "result" 0 rj]]
-              capture := capture ++ s!"\n--> {act.name}\n{rj.pretty.take 2000}\n"
-          | .error e =>
-              errs := errs.push s!"MCP JSON parse error on {act.name}: {e}"
-      | .error e =>
-          errs := errs.push s!"Invalid MCP action payload: {e}"
+      let mut lastLoc := "mcp:/tools"
+      let mut lastTitle := "MCP Server"
+      let mut lastTree : List A11yNode := [.node "mcp:catalog" none [] toolNodes.toList]
+      let mut errs : Array String := #[]
+      let mut capture := s!"MCP {targetCmd}\nTools: {toolNodes.size}\n"
 
-    let (_, child) ← child.takeStdin
-    let _ ← try child.wait catch _ => pure 0
-    if let .error e := initRes then errs := errs.push s!"MCP initialize failed: {e}"
-    lastCaptureRef.set capture
-    pure {
-      location := lastLoc
-      url := "mcp://" ++ cmd
-      title := lastTitle
-      tree := lastTree
-      actions := toolActions.toList
-      errors := errs.toList
-    }
+      for act in seq do
+        match Json.parse act.target with
+        | .ok callParams =>
+            let callRes ← sendRpc nextId "tools/call" callParams
+            nextId := nextId + 1
+            lastLoc := "mcp:/tool/" ++ act.name
+            lastTitle := "MCP · " ++ act.name
+            match callRes with
+            | .ok rj =>
+                let isErr := ((rj.getObjVal? "result").bind (·.getObjVal? "isError") |>.bind Json.getBool?).toOption.getD false
+                if isErr then errs := errs.push s!"MCP tool {act.name} returned isError=true"
+                lastTree := [.node ("mcp_result:" ++ act.name) none (if isErr then ["error"] else [])
+                  [jsonToShapeNode "result" 0 rj]]
+                capture := capture ++ s!"\n--> {act.name}\n{rj.pretty.take 2000}\n"
+            | .error e =>
+                errs := errs.push s!"MCP error on {act.name}: {e}"
+        | .error e =>
+            errs := errs.push s!"Invalid MCP action payload: {e}"
+
+      if let .error e := initRes then errs := errs.push s!"MCP initialize failed: {e}"
+      lastCaptureRef.set capture
+      pure {
+        location := lastLoc
+        url := "mcp://" ++ cmd
+        title := lastTitle
+        tree := lastTree
+        actions := toolActions.toList
+        errors := errs.toList
+      }
+    finally
+      try child.kill catch _ => pure ()
+      let _ ← try child.wait catch _ => pure 0
+      pure ()
 
   pure {
     platform := "mcp"

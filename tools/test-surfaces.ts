@@ -146,6 +146,22 @@ try {
     const httpTopo = TopologyResponse.parse(await httpTopoResp.json());
     assert(httpTopo.totalStates >= 2, "HTTP /api/topology");
 
+    // Security regression: leading-slash & dotdot traversal MUST be blocked
+    for (const badPath of [
+      "/shots//etc/passwd",
+      "/screens//etc/passwd",
+      "/screens/",
+      "//etc/passwd",
+    ]) {
+      const badResp = await fetch(`${baseUrl}${badPath}`);
+      const badText = await badResp.text();
+      assert(
+        badResp.status === 400 || badResp.status === 404,
+        `Expected 400/404 for ${badPath}, got ${badResp.status}`,
+      );
+      assert(!badText.includes("root:"), `Leaked /etc/passwd on ${badPath}`);
+    }
+
     const httpOut = join(tmp, "http-out");
     runBin([
       "explore",

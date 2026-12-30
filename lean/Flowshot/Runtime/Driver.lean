@@ -163,6 +163,7 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
   let lastControlsRef ← IO.mkRef (Std.HashMap.emptyWithCapacity : Std.HashMap String Nat)
 
   let reset : IO Unit := do
+    lastControlsRef.set {}
     let (code, _, err) ← runAgentBrowser session cdpUrl? #["open", startTarget]
     if code != 0 then
       throw (IO.userError s!"agent-browser open failed ({code}): {err.trimAscii}")
@@ -224,6 +225,7 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
 
   let perform (action : Action) : IO Unit := do
     if action.kind == "navigate" then
+      lastControlsRef.set {}
       let (code, _, err) ← runAgentBrowser session cdpUrl? #["open", action.target]
       if code != 0 then throw (IO.userError s!"navigate failed: {err.trimAscii}")
       pure ()

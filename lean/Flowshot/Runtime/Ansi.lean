@@ -29,6 +29,8 @@ private def parseNatOr (s : String) (d : Nat) : Nat :=
     and OSC window titles. -/
 def parseAnsiScreen (raw : String) (rows : Nat := 24) (cols : Nat := 80) : ParsedAnsiScreen :=
   Id.run do
+    let rows := max rows 1
+    let cols := max cols 1
     let blankRow : Array AnsiCell := Array.replicate cols {}
     let mut grid : Array (Array AnsiCell) := Array.replicate rows blankRow
     let mut r : Nat := 0

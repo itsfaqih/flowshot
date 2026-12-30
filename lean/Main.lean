@@ -168,7 +168,7 @@ private def runSelfTest : IO UInt32 := do
   if resolveStateQuery pfStates "/goal" != some "D" || resolveStateQuery pfStates "Leaf" != some "F" then
     IO.eprintln "self-test failed: state query resolution"; return 1
 
-  -- 4. Pure Lean 4 RFC 6455 WebSocket Handshake (SHA-1 + Base64) & Framing Roundtrip
+  -- 4. Pure Lean 4 RFC 6455 WebSocket Handshake, Chunked Decoding, URL Parser & Path Guard
   let rfcAccept := wsAcceptKey "dGhlIHNhbXBsZSBub25jZQ=="
   if rfcAccept != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" then
     IO.eprintln s!"self-test failed: RFC 6455 WebSocket accept mismatch: {rfcAccept}"; return 1
@@ -176,9 +176,24 @@ private def runSelfTest : IO UInt32 := do
   let maskedFrame := encodeWsFrame 0x1 wsPayload true
   match decodeWsFrame maskedFrame with
   | some fr =>
-      if fr.opcode != 0x1 || String.fromUTF8! fr.payload != "{\"op\":\"path\",\"from\":\"A\",\"to\":\"D\"}" then
+      if fr.opcode != 0x1 || bytesToUtf8Safe fr.payload != "{\"op\":\"path\",\"from\":\"A\",\"to\":\"D\"}" then
         IO.eprintln "self-test failed: RFC 6455 frame roundtrip mismatch"; return 1
   | none => IO.eprintln "self-test failed: RFC 6455 decodeWsFrame returned none"; return 1
+  let chunkedCrlf := "7;ext=1\r\nhi\r\nbye\r\n0\r\n\r\n".toUTF8
+  if bytesToUtf8Safe (decodeChunkedBytes chunkedCrlf) != "hi\r\nbye" then
+    IO.eprintln "self-test failed: RFC 9112 chunked decoder with embedded CRLF"; return 1
+  if !(decodeChunkedBytes "0\r\n\r\n".toUTF8).isEmpty then
+    IO.eprintln "self-test failed: empty chunked body not empty"; return 1
+  match parseEndpointUrl "http://127.0.0.1:8080?x=1" with
+  | some ep =>
+      if ep.port != 8080 || ep.pathAndQuery != "/?x=1" then
+        IO.eprintln "self-test failed: parseEndpointUrl query without slash"; return 1
+  | none => IO.eprintln "self-test failed: parseEndpointUrl returned none"; return 1
+  if isSafeRelPath "/etc/passwd" || isSafeRelPath "../secret" || isSafeRelPath "" ||
+     isSafeRelPath "a//b" || !isSafeRelPath "screens/a.png" then
+    IO.eprintln "self-test failed: Server.isSafeRelPath path traversal check"; return 1
+  if (parseAnsiScreen "hi" 0 0).rows != 1 then
+    IO.eprintln "self-test failed: parseAnsiScreen zero-dimension clamp"; return 1
 
   -- 5. Pure Lean 4 VT100/ANSI Screen Parser, TUI Widget/Keybinding Extraction & CLI Help Parser
   let sampleAnsi := "\x1b[2J\x1b[H\x1b[1mApp Dashboard\x1b[0m\n\x1b[7m> Overview\x1b[0m\n  Settings\n[s] Settings  [t] Topology  [d] Delete all  [q] Quit\n"

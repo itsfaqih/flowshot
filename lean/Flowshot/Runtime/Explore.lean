@@ -335,7 +335,8 @@ private def runTemplateCrawl (driver : AppDriver) (opts : ExploreOptions) : IO E
         let all ← extractStaticInventory sd
         pure (filterInventoryForPlatform all driver.platform)
     | none => pure []
-  let coverage := auditCoverage targets discList transList false
+  let budgetExhausted := !queue.isEmpty
+  let coverage := auditCoverage targets discList transList budgetExhausted
   let manifestJson := buildManifestJson driver.startTarget driver.viewportWidth driver.viewportHeight
     pagesVisited urlsMatched statesExplored discList transList
     examplesByState kindByState patternByState structByState errors.toList
@@ -362,7 +363,7 @@ private def runTemplateCrawl (driver : AppDriver) (opts : ExploreOptions) : IO E
     stepsExecuted
     errorCount := errors.size
     complete := coverage.complete
-    budgetExhausted := false
+    budgetExhausted
     mappedScreens
     orphanComponents
     codeDigest

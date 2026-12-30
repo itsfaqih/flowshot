@@ -800,16 +800,20 @@ private theorem chainWaypoints_sound (edges : List Transition) (maxDepth : Nat)
               exact h2
 
 /-- **Theorem 7 (Constrained Path Soundness):** Every path returned by `findConstrainedPath`
-    is a valid transition chain in `edges` from `start` to `goal` using only allowed edges. -/
+    is a valid transition chain in `edges` from `start` to `goal` using exclusively
+    edges allowed by `edgeAllowed avoidStates avoidActions` (never touching avoided
+    states or actions). -/
 theorem findConstrainedPath_sound (edges : List Transition) (start goal : StateId)
     (mustVisit avoidStates : List StateId) (avoidActions : List String)
     (maxDepth : Nat) (p : List Transition)
     (h : findConstrainedPath edges start goal mustVisit avoidStates avoidActions maxDepth = some p) :
+    replayTransitions (edges.filter (edgeAllowed avoidStates avoidActions)) start p = some goal ∧
     replayTransitions edges start p = some goal := by
   unfold findConstrainedPath at h
   split at h
   · cases h
   · have hall := chainWaypoints_sound (edges.filter (edgeAllowed avoidStates avoidActions)) maxDepth start mustVisit goal p h
+    refine ⟨hall, ?_⟩
     exact replayTransitions_mono (edges.filter (edgeAllowed avoidStates avoidActions)) edges
       (fun tr ht => by
         have hm := (List.mem_filter.mp (List.contains_iff_mem.mp ht)).1
@@ -846,7 +850,7 @@ def analyzeTopology (states : List DiscoveredState) (edges : List Transition)
     !(canon.any (fun tr => tr.fromState == sid && tr.toState != sid))
   let maxDist := visited.foldl (fun acc (_, p) => max acc p.length) 0
   let cycles := stateIds.filterMap fun sid =>
-    -- Find shortest non-empty cycle starting at `sid`: step 1 out + shortest path back to `sid`
+    -- Find a valid non-empty cycle witness starting at `sid`: step 1 out + shortest path back to `sid`
     let outs := canon.filter (fun tr => tr.fromState == sid)
     outs.findSome? fun tr =>
       if tr.toState == sid then some [tr]

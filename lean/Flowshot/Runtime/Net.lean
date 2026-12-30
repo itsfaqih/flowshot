@@ -99,6 +99,25 @@ def base64Encode (bytes : ByteArray) : String :=
       i := i + 3
     String.ofList out.toList
 
+/-- Safely decode UTF-8 bytes without panicking on invalid/binary data. -/
+def bytesToUtf8Safe (b : ByteArray) : String :=
+  match String.fromUTF8? b with
+  | some s => s
+  | none => ""
+
+/-- Find the first occurrence of `needle` inside `haystack` starting at `offset`. -/
+def findSubBytes (haystack needle : ByteArray) (offset : Nat := 0) : Option Nat :=
+  Id.run do
+    if needle.isEmpty || offset + needle.size > haystack.size then return none
+    for i in [offset : haystack.size - needle.size + 1] do
+      let mut ok := true
+      for j in [0 : needle.size] do
+        if haystack.get! (i + j) != needle.get! j then
+          ok := false
+          break
+      if ok then return some i
+    none
+
 -- ============================================================================
 -- 2. Pure Lean 4 RFC 6455 WebSocket Framing & Handshake
 -- ============================================================================
@@ -157,7 +176,8 @@ structure WsFrame where
   consumed : Nat
   deriving Inhabited
 
-/-- Decode the first RFC 6455 WebSocket frame from `buf`, unmasking if needed. -/
+/-- Decode the first RFC 6455 WebSocket frame from `buf`, unmasking if needed.
+    Rejects 64-bit lengths exceeding 32-bit bounds or having MSB set (RFC 6455 §5.2). -/
 def decodeWsFrame (buf : ByteArray) : Option WsFrame :=
   if buf.size < 2 then none
   else
@@ -174,6 +194,8 @@ def decodeWsFrame (buf : ByteArray) : Option WsFrame :=
         else some (((buf.get! 2).toNat <<< 8) ||| (buf.get! 3).toNat, 4)
       else
         if buf.size < 10 then none
+        else if buf.get! 2 != 0 || buf.get! 3 != 0 || buf.get! 4 != 0 || buf.get! 5 != 0 then
+          none
         else
           let v :=
             ((buf.get! 6).toNat <<< 24) ||| ((buf.get! 7).toNat <<< 16) |||
@@ -227,11 +249,16 @@ def parseEndpointUrl (raw : String) : Option EndpointUrl :=
   match scheme? with
   | none => none
   | some (sch, afterScheme, defPort) =>
-      let (authority, pathQ) :=
-        match afterScheme.splitOn "/" with
-        | [] => ("", "/")
-        | [auth] => (auth, "/")
-        | auth :: segs => (auth, "/" ++ String.intercalate "/" segs)
+      -- Split authority at the first `/` or `?` so `http://host:8080?x=1` parses cleanly
+      let chars := afterScheme.toList
+      let authChars := chars.takeWhile (fun c => c != '/' && c != '?')
+      let tailChars := chars.drop authChars.length
+      let authority := String.ofList authChars
+      let pathQ :=
+        match tailChars with
+        | [] => "/"
+        | '?' :: _ => "/" ++ String.ofList tailChars
+        | _ => String.ofList tailChars
       let (host, port) :=
         match authority.splitOn ":" with
         | [h] => (h, defPort)
@@ -263,7 +290,7 @@ def awaitUv {α : Type} (p : IO.Promise (Except IO.Error α)) : IO α := do
   | .error e => throw e
 
 -- ============================================================================
--- 4. Pure Lean 4 HTTP/1.1 Client (Local TCP via Std.Internal.UV.TCP)
+-- 4. Pure Lean 4 HTTP/1.1 Client (Byte-Exact RFC 9112 Chunked, Local TCP)
 -- ============================================================================
 
 structure HttpResponse where
@@ -279,34 +306,61 @@ def parseHttpHeaders (hdrBlock : String) : List (String × String) :=
         some (k.trimAscii.toString.toLower, (String.intercalate ":" (v :: rest)).trimAscii.toString)
     | _ => none
 
-private def decodeChunkedBody (raw : String) : String :=
-  Id.run do
-    let lines := raw.splitOn "\r\n"
-    let mut out := ""
-    let mut idx : Nat := 0
-    while idx + 1 < lines.length do
-      let sizeStr := (lines[idx]!).trimAscii.toString
-      if sizeStr == "0" || sizeStr.isEmpty then break
-      out := out ++ (lines[idx + 1]!)
-      idx := idx + 2
-    if out.isEmpty then raw else out
+private def parseHexNat? (s : String) : Option Nat :=
+  let t := s.trimAscii.toString
+  if t.isEmpty then none
+  else
+    t.toList.foldlM (fun acc c =>
+      if '0' ≤ c && c ≤ '9' then some (acc * 16 + (c.toNat - '0'.toNat))
+      else if 'a' ≤ c && c ≤ 'f' then some (acc * 16 + (10 + c.toNat - 'a'.toNat))
+      else if 'A' ≤ c && c ≤ 'F' then some (acc * 16 + (10 + c.toNat - 'A'.toNat))
+      else none) 0
 
-private partial def readAllSocket (sock : Socket) (acc : ByteArray) (limit : Nat := 64) : IO ByteArray := do
-  if limit == 0 then pure acc
+/-- Byte-exact RFC 9112 chunked transfer-encoding decoder (handles chunk extensions,
+    embedded CRLFs inside chunk payloads, and empty `0\r\n\r\n` bodies). -/
+def decodeChunkedBytes (raw : ByteArray) : ByteArray :=
+  Id.run do
+    let crlf := "\r\n".toUTF8
+    let mut out := ByteArray.empty
+    let mut pos : Nat := 0
+    let mut valid := false
+    while pos < raw.size do
+      match findSubBytes raw crlf pos with
+      | none => break
+      | some lineEnd =>
+          let sizeLine := bytesToUtf8Safe (raw.extract pos lineEnd)
+          let hexPart := (sizeLine.splitOn ";").headD sizeLine |>.trimAscii.toString
+          match parseHexNat? hexPart with
+          | none => break
+          | some chunkSize =>
+              valid := true
+              let dataStart := lineEnd + 2
+              if chunkSize == 0 then
+                break
+              let dataEnd := min (dataStart + chunkSize) raw.size
+              out := out ++ raw.extract dataStart dataEnd
+              pos := if dataEnd + 2 <= raw.size then dataEnd + 2 else raw.size
+    if valid then out else raw
+
+private partial def readAllSocket (sock : Socket) (acc : ByteArray) (maxBytes : Nat := 16777216) : IO ByteArray := do
+  if acc.size >= maxBytes then pure acc
   else
     let p ← sock.recv? 65536
     match ← awaitUv p with
     | none => pure acc
     | some chunk =>
         if chunk.isEmpty then pure acc
-        else readAllSocket sock (acc ++ chunk) (limit - 1)
+        else readAllSocket sock (acc ++ chunk) maxBytes
 
-/-- Execute a local HTTP/1.1 request in pure Lean 4 (zero Node, zero curl). -/
+/-- Execute a local HTTP/1.1 request in pure Lean 4 (zero Node, zero curl).
+    Explicitly rejects `https://` since this pure TCP client is plaintext localhost only. -/
 def httpRequest (method url : String) (headers : List (String × String) := [])
     (body : String := "") : IO HttpResponse := do
   let ep ← match parseEndpointUrl url with
     | some e => pure e
     | none => throw (IO.userError s!"Invalid HTTP URL: {url}")
+  if ep.scheme != "http" then
+    throw (IO.userError s!"Unsupported scheme `{ep.scheme}` in local TCP HTTP client (use http://)")
   let ip ← match parseIpv4Host ep.host with
     | some addr => pure addr
     | none => throw (IO.userError s!"Unsupported non-local IPv4 host in pure TCP client: {ep.host}")
@@ -330,19 +384,21 @@ def httpRequest (method url : String) (headers : List (String × String) := [])
   let _ ← awaitUv sendP
   let rawBytes ← readAllSocket client ByteArray.empty
   let _ ← try let sp ← client.shutdown; awaitUv sp catch _ => pure ()
-  let rawStr := String.fromUTF8! rawBytes
-  match rawStr.splitOn "\r\n\r\n" with
-  | hdrs :: rest =>
+  let sep := "\r\n\r\n".toUTF8
+  match findSubBytes rawBytes sep 0 with
+  | some splitIdx =>
+      let hdrs := bytesToUtf8Safe (rawBytes.extract 0 splitIdx)
       let firstLine := (hdrs.splitOn "\r\n").headD ""
       let status := ((firstLine.splitOn " ").getD 1 "0").toNat?.getD 0
       let parsedHdrs := parseHttpHeaders hdrs
-      let rawBody := String.intercalate "\r\n\r\n" rest
+      let rawBodyBytes := rawBytes.extract (splitIdx + 4) rawBytes.size
       let isChunked : Bool :=
         match parsedHdrs.lookup "transfer-encoding" with
         | some v => (v.toLower.splitOn "chunked").length > 1
         | none => false
-      pure { status, headers := parsedHdrs, body := if isChunked then decodeChunkedBody rawBody else rawBody }
-  | [] => pure { status := 0, headers := [], body := "" }
+      let decodedBytes := if isChunked then decodeChunkedBytes rawBodyBytes else rawBodyBytes
+      pure { status, headers := parsedHdrs, body := bytesToUtf8Safe decodedBytes }
+  | none => pure { status := 0, headers := [], body := "" }
 
 -- ============================================================================
 -- 5. Pure Lean 4 RFC 6455 WebSocket Client (Local TCP via Std.Internal.UV.TCP)
@@ -353,23 +409,28 @@ structure WsClient where
   bufRef : IO.Ref ByteArray
   url : String
 
-private def findSubBytes (haystack needle : ByteArray) : Option Nat :=
-  Id.run do
-    if needle.isEmpty || needle.size > haystack.size then return none
-    for i in [0 : haystack.size - needle.size + 1] do
-      let mut ok := true
-      for j in [0 : needle.size] do
-        if haystack.get! (i + j) != needle.get! j then
-          ok := false
-          break
-      if ok then return some i
-    none
+private partial def readUntilHeaderEnd (sock : Socket) (acc : ByteArray) : IO (ByteArray × Nat) := do
+  let sep := "\r\n\r\n".toUTF8
+  match findSubBytes acc sep 0 with
+  | some idx => pure (acc, idx)
+  | none =>
+      if acc.size >= 65536 then
+        throw (IO.userError "WebSocket handshake response headers exceeded 64KB")
+      let rp ← sock.recv? 65536
+      match ← awaitUv rp with
+      | none => throw (IO.userError "WebSocket server closed before completing handshake response")
+      | some chunk =>
+          if chunk.isEmpty then throw (IO.userError "WebSocket server closed before completing handshake response")
+          else readUntilHeaderEnd sock (acc ++ chunk)
 
-/-- Open a native RFC 6455 WebSocket client connection to `ws://127.0.0.1:<port>/...`. -/
+/-- Open a native RFC 6455 WebSocket client connection to `ws://127.0.0.1:<port>/...`.
+    Explicitly rejects `wss://` since this pure TCP client is plaintext localhost only. -/
 def wsConnect (wsUrl : String) : IO WsClient := do
   let ep ← match parseEndpointUrl wsUrl with
     | some e => pure e
     | none => throw (IO.userError s!"Invalid WebSocket URL: {wsUrl}")
+  if ep.scheme != "ws" then
+    throw (IO.userError s!"Unsupported scheme `{ep.scheme}` in local TCP WebSocket client (use ws://)")
   let ip ← match parseIpv4Host ep.host with
     | some addr => pure addr
     | none => throw (IO.userError s!"Unsupported non-local IPv4 host: {ep.host}")
@@ -387,22 +448,15 @@ def wsConnect (wsUrl : String) : IO WsClient := do
     "Sec-WebSocket-Version: 13\r\n\r\n"
   let sendP ← sock.send #[req.toUTF8]
   let _ ← awaitUv sendP
-  let recvP ← sock.recv? 65536
-  let firstChunk ← match ← awaitUv recvP with
-    | some b => pure b
-    | none => throw (IO.userError "WebSocket server closed before handshake response")
-  let sep := "\r\n\r\n".toUTF8
-  let splitIdx ← match findSubBytes firstChunk sep with
-    | some idx => pure idx
-    | none => throw (IO.userError "Incomplete WebSocket handshake response")
-  let hdrStr := String.fromUTF8! (firstChunk.extract 0 splitIdx)
+  let (allBuf, splitIdx) ← readUntilHeaderEnd sock ByteArray.empty
+  let hdrStr := bytesToUtf8Safe (allBuf.extract 0 splitIdx)
   let firstLine := (hdrStr.splitOn "\r\n").headD ""
   if (firstLine.splitOn "101").length <= 1 then
     throw (IO.userError s!"WebSocket upgrade rejected: {firstLine}")
   let hdrs := parseHttpHeaders hdrStr
   if hdrs.lookup "sec-websocket-accept" != some expectedAccept then
     throw (IO.userError "WebSocket Sec-WebSocket-Accept mismatch")
-  let trailing := firstChunk.extract (splitIdx + 4) firstChunk.size
+  let trailing := allBuf.extract (splitIdx + 4) allBuf.size
   let bufRef ← IO.mkRef trailing
   pure { sock, bufRef, url := wsUrl }
 
@@ -413,32 +467,51 @@ def wsSendText (c : WsClient) (text : String) : IO Unit := do
   let _ ← awaitUv sendP
   pure ()
 
-/-- Receive the next RFC 6455 text frame (auto-answering PING with PONG). -/
-partial def wsRecvText? (c : WsClient) : IO (Option String) := do
+private def recvChunkWithTimeout (sock : Socket) (timeoutMs : UInt32) : IO (Option ByteArray) := do
+  let winner ← IO.Promise.new
+  let _ ← IO.asTask do
+    try
+      let rp ← sock.recv? 65536
+      let res ← awaitUv rp
+      winner.resolve res
+    catch _ =>
+      winner.resolve none
+  let _ ← IO.asTask do
+    IO.sleep timeoutMs
+    winner.resolve none
+  pure winner.result!.get
+
+/-- Receive the next RFC 6455 text/binary frame with a bounded timeout (auto-answering
+    PING with PONG and reassembling fragmented frames without panicking on binary bytes). -/
+partial def wsRecvText? (c : WsClient) (timeoutMs : UInt32 := 2000)
+    (fragAcc : ByteArray := ByteArray.empty) : IO (Option String) := do
   let buf ← c.bufRef.get
   match decodeWsFrame buf with
   | some fr =>
       c.bufRef.set (buf.extract fr.consumed buf.size)
-      if fr.opcode == 0x1 || fr.opcode == 0x2 then
-        pure (some (String.fromUTF8! fr.payload))
-      else if fr.opcode == 0x9 then
+      if fr.opcode == 0x9 then
         let pong := encodeWsFrame 0xA fr.payload true
         let sp ← c.sock.send #[pong]
         let _ ← awaitUv sp
-        wsRecvText? c
+        wsRecvText? c timeoutMs fragAcc
       else if fr.opcode == 0x8 then
         pure none
+      else if fr.opcode == 0x1 || fr.opcode == 0x2 || fr.opcode == 0x0 then
+        let nextAcc := fragAcc ++ fr.payload
+        if fr.fin then
+          pure (some (bytesToUtf8Safe nextAcc))
+        else
+          wsRecvText? c timeoutMs nextAcc
       else
-        wsRecvText? c
+        wsRecvText? c timeoutMs fragAcc
   | none =>
-      let rp ← c.sock.recv? 65536
-      match ← awaitUv rp with
+      match ← recvChunkWithTimeout c.sock timeoutMs with
       | none => pure none
       | some chunk =>
           if chunk.isEmpty then pure none
           else
             c.bufRef.set (buf ++ chunk)
-            wsRecvText? c
+            wsRecvText? c timeoutMs fragAcc
 
 def wsClose (c : WsClient) : IO Unit := do
   try

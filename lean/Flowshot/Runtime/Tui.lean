@@ -111,7 +111,7 @@ private def nextMode : String → String
 /-- Step TUI state purely on one keystroke token (also used directly in self-tests). -/
 def stepTuiKey (stateCount : Nat) (st : TuiState) (key : String) : Bool × TuiState :=
   let maxIdx := if stateCount == 0 then 0 else stateCount - 1
-  if key == "q" || key == "Q" then (false, st)
+  if key == "q" || key == "Q" || key == "\x03" then (false, st)
   else if key == "j" || key == "\x1b[B" then
     let nextCur := min maxIdx (st.cursor + 1)
     (true, { st with cursor := nextCur, statusMsg := s!"Selected state #{nextCur}" })
@@ -134,22 +134,6 @@ def stepTuiKey (stateCount : Nat) (st : TuiState) (key : String) : Bool × TuiSt
   else
     (true, st)
 
-private def parseKeyChunk (chunk : ByteArray) : List String :=
-  Id.run do
-    let n := chunk.size
-    let mut keys : Array String := #[]
-    let mut i : Nat := 0
-    while i < n do
-      let b := chunk.get! i
-      if b == 0x1b && i + 2 < n && chunk.get! (i + 1) == 0x5b then
-        let c := Char.ofNat (chunk.get! (i + 2)).toNat
-        keys := keys.push s!"\x1b[{c}"
-        i := i + 3
-      else
-        keys := keys.push (String.singleton (Char.ofNat b.toNat))
-        i := i + 1
-    keys.toList
-
 /-- Run the interactive Lean 4 ANSI TUI path-finding explorer (`flowshot tui [dir]`). -/
 def runTui (outDir : System.FilePath) : IO UInt32 := do
   let bundle ← loadGraphBundle outDir
@@ -161,7 +145,10 @@ def runTui (outDir : System.FilePath) : IO UInt32 := do
       let code ← p.wait
       pure (code == 0)
     catch _ => pure false
-  let rawEnabled ← setTty #["-icanon", "-echo", "min", "1"]
+  -- Use `-icanon -echo -isig min 0 time 1` so Ctrl-C arrives cleanly as byte 0x03
+  -- (allowing `finally` to always restore `stty sane`) and ESC vs CSI arrow keys
+  -- (`\x1b[A` / `\x1b[B`) are disambiguated cleanly without blocking.
+  let rawEnabled ← setTty #["-icanon", "-echo", "-isig", "min", "1", "time", "0"]
   try
     let mut st : TuiState := {}
     stdout.putStr (renderScreen bundle st)
@@ -172,9 +159,22 @@ def runTui (outDir : System.FilePath) : IO UInt32 := do
       let bytes ← stdin.read 1
       if bytes.isEmpty then break
       let b0 := bytes.get! 0
-      let key :=
-        if b0 == 0x1b then "\x1b"
-        else String.singleton (Char.ofNat b0.toNat)
+      let key ←
+        if b0 == 0x1b then
+          if rawEnabled then
+            let _ ← setTty #["min", "0", "time", "1"]
+            let b1 ← stdin.read 1
+            let res ←
+              if b1.size == 1 && b1.get! 0 == 0x5b then
+                let b2 ← stdin.read 1
+                if b2.size == 1 then
+                  pure s!"\x1b[{Char.ofNat (b2.get! 0).toNat}"
+                else pure "\x1b"
+              else pure "\x1b"
+            let _ ← setTty #["min", "1", "time", "0"]
+            pure res
+          else pure "\x1b"
+        else pure (String.singleton (Char.ofNat b0.toNat))
       let (keep, nextSt) := stepTuiKey bundle.states.length st key
       st := nextSt
       if !keep then
