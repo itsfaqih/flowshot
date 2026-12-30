@@ -6,6 +6,16 @@ import { z } from "zod";
 import pkg from "../package.json" with { type: "json" };
 import type { BrowserSource } from "./browser.ts";
 import {
+  analyzePaths,
+  computeImpactForOutputDir,
+  describeCodeLinkReport,
+  detectDefaultMode,
+  emitMermaid,
+  linkOutputDirToSource,
+  readCodeGraphBundle,
+  type ZoomLevel,
+} from "./code-link.ts";
+import {
   PlatformKind,
   createExternalCliDriver,
   createPlaywrightElectronDriver,
@@ -98,6 +108,44 @@ const ExploreInput = z.object({
 
 const DirInput = z.object({
   dir: z.string().optional().describe(`Crawl output directory (default ${defaultOutDir})`),
+});
+
+const AnalyzeCodeInput = z.object({
+  sourceDir: z.string().min(1).describe("Local repository or source directory to analyze"),
+  mode: z
+    .enum(["code", "components", "data"])
+    .optional()
+    .describe("Diagram mode: code | components | data (auto-detected if omitted)"),
+  level: z
+    .number()
+    .int()
+    .refine((n): n is ZoomLevel => n === 0 || n === 1 || n === 2, {
+      message: "level must be 0, 1, or 2",
+    })
+    .optional()
+    .describe("Semantic zoom level: 0 (Architecture/Tree), 1 (Call Graph/Subtree), 2 (CFG/Render)"),
+  focus: z.string().optional().describe("Optional module path, symbol, or component ID to focus"),
+});
+
+const ScreenCodeInput = z.object({
+  id: z.string().min(1).describe("Screen or state id from list_screens or get_qa_checklist"),
+  dir: z.string().optional().describe(`Crawl output directory (default ${defaultOutDir})`),
+  sourceDir: z
+    .string()
+    .optional()
+    .describe("Optional source directory to link on the fly if code-graph.json does not exist"),
+});
+
+const CodeImpactInput = z.object({
+  changedPaths: z
+    .array(z.string().min(1))
+    .min(1)
+    .describe("Changed source file paths (relative to repo root or absolute)"),
+  dir: z.string().optional().describe(`Crawl output directory (default ${defaultOutDir})`),
+  sourceDir: z
+    .string()
+    .optional()
+    .describe("Optional source directory to link if code-graph.json does not exist"),
 });
 
 const ScreenInput = DirInput.extend({
@@ -398,6 +446,136 @@ export const createMcpServer = (cwd = process.cwd()): FlowshotMcp => {
           { type: "image", data: image.toString("base64"), mimeType: "image/png" },
         ],
       };
+    },
+  );
+
+  server.registerTool(
+    "analyze_code",
+    {
+      title: "Analyze codebase (deterministic codeflow)",
+      description:
+        "Deterministically analyze a local codebase (TypeScript, JavaScript, React, Solid, Vue, Svelte, Python, PHP, Rust, YAML, JSON) and return a Mermaid diagram + IR summary at semantic zoom level 0, 1, or 2.",
+      inputSchema: AnalyzeCodeInput,
+      annotations: { readOnlyHint: true },
+    },
+    (input) => {
+      const resolved = resolve(cwd, input.sourceDir);
+      const { ir } = analyzePaths([resolved]);
+      const mode = input.mode ?? detectDefaultMode(ir);
+      const level: ZoomLevel = input.level ?? 0;
+      const emitted = emitMermaid(ir, level, input.focus ?? null, { mode });
+
+      const summaryLines = [
+        `${ir.projectName} · mode=${mode} · level=${level} · digest=${ir.digest}`,
+        `Languages: ${ir.languages.join(", ") || "none"}`,
+        `Stats: ${ir.stats.moduleCount} modules, ${ir.stats.symbolCount} symbols, ${ir.stats.componentCount} components, ${ir.stats.dataDocumentCount} data docs`,
+        "",
+        "```mermaid",
+        emitted.code.trimEnd(),
+        "```",
+      ];
+
+      return text(summaryLines.join("\n"));
+    },
+  );
+
+  server.registerTool(
+    "get_screen_code",
+    {
+      title: "Get code linked to a screen or state (Lean 4 verified)",
+      description:
+        "Return the Lean 4 verified source modules, React/Vue/Svelte component subtree, handler symbols, and scoped Mermaid diagram linked to a discovered UI screen or state.",
+      inputSchema: ScreenCodeInput,
+      annotations: { readOnlyHint: true },
+    },
+    async (input) => {
+      const dir = dirOf(input.dir);
+      const existing = await readCodeGraphBundle(dir);
+
+      const bundle =
+        existing.kind === "ok"
+          ? existing.bundle
+          : input.sourceDir !== undefined
+            ? await linkOutputDirToSource({
+                outDir: dir,
+                sourceDir: resolve(cwd, input.sourceDir),
+              })
+            : null;
+
+      if (bundle === null) {
+        return failure(
+          existing.kind === "invalid"
+            ? existing.message
+            : `No code-graph.json in ${dir}. Pass sourceDir or run explore_app with sourceDir first.`,
+        );
+      }
+
+      const link = bundle.linkReport.links.find((item) => item.stateId === input.id);
+
+      if (link === undefined) {
+        return failure(
+          `No linked screen ${input.id}. Mapped screens: ${bundle.linkReport.mappedStateIds.join(", ") || "none"}.`,
+        );
+      }
+
+      const mode = link.entryComponents.length > 0 ? "components" : "code";
+      const focusId = link.entryComponents[0] ?? link.entryModules[0] ?? null;
+      const emitted = emitMermaid(bundle.ir, focusId === null ? 0 : 1, focusId, { mode });
+
+      const lines = [
+        `Screen ${link.stateId} (${link.location}) — ${link.title}`,
+        describeCodeLinkReport(bundle.linkReport),
+        `Entry modules: ${link.entryModules.join(", ") || "none"}`,
+        `Reachable modules (${link.reachableModules.length}): ${link.reachableModules.join(", ") || "none"}`,
+        `Entry components: ${link.entryComponents.join(", ") || "none"}`,
+        `Reachable components (${link.reachableComponents.length}): ${link.reachableComponents.join(", ") || "none"}`,
+        `Handler symbols: ${link.handlerSymbols.join(", ") || "none"}`,
+        "",
+        "```mermaid",
+        emitted.code.trimEnd(),
+        "```",
+      ];
+
+      return text(lines.join("\n"));
+    },
+  );
+
+  server.registerTool(
+    "get_code_impact",
+    {
+      title: "Compute UI screens impacted by code changes (Lean 4 verified)",
+      description:
+        "Given changed source file paths, compute the Lean 4 verified reverse-reachable impacted modules and the exact UI screens/states + deterministic replay paths that must be re-tested.",
+      inputSchema: CodeImpactInput,
+      annotations: { readOnlyHint: true },
+    },
+    async (input) => {
+      const dir = dirOf(input.dir);
+
+      const { impact } = await computeImpactForOutputDir({
+        outDir: dir,
+        sourceDir: input.sourceDir === undefined ? undefined : resolve(cwd, input.sourceDir),
+        changedPaths: input.changedPaths,
+      });
+
+      const lines = [
+        `Changed modules: ${impact.changedModules.join(", ") || "none"}`,
+        `Transitively impacted modules (${impact.impactedModules.length}): ${impact.impactedModules.join(", ") || "none"}`,
+        `Impacted UI states: ${impact.impactedStates.length} (${impact.unaffectedStateCount} unaffected) · digest=${impact.digest}`,
+      ];
+
+      for (const state of impact.impactedStates) {
+        const path =
+          state.replayPath.length === 0
+            ? "(start)"
+            : state.replayPath.map((a) => `${a.role} "${a.name}"`).join(" -> ");
+
+        lines.push(
+          `- [${state.stateId}] ${state.location} (${state.title}) | replay: ${path} | reasons: ${state.reasons.join(", ")}`,
+        );
+      }
+
+      return text(lines.join("\n"));
     },
   );
 

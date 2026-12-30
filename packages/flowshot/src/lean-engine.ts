@@ -87,6 +87,127 @@ export const CoverageReport = z.object({
 
 export type CoverageReport = z.infer<typeof CoverageReport>;
 
+export const LeanCodeModule = z.object({
+  id: z.string(),
+  path: z.string(),
+  language: z.string(),
+  symbolIds: z.array(z.string()),
+});
+
+export type LeanCodeModule = z.infer<typeof LeanCodeModule>;
+
+export const LeanCodeEdge = z.object({
+  fromId: z.string(),
+  toId: z.string(),
+  kind: z.string(),
+});
+
+export type LeanCodeEdge = z.infer<typeof LeanCodeEdge>;
+
+export const LeanCodeSymbol = z.object({
+  id: z.string(),
+  moduleId: z.string(),
+  name: z.string(),
+  qualifiedName: z.string(),
+  kind: z.string(),
+  exported: z.boolean(),
+  startLine: z.number().int().nonnegative(),
+  endLine: z.number().int().nonnegative(),
+});
+
+export type LeanCodeSymbol = z.infer<typeof LeanCodeSymbol>;
+
+export const LeanCodeComponent = z.object({
+  id: z.string(),
+  moduleId: z.string(),
+  name: z.string(),
+  framework: z.string(),
+  symbolId: z.string().nullable().optional(),
+  startLine: z.number().int().nonnegative(),
+  endLine: z.number().int().nonnegative(),
+});
+
+export type LeanCodeComponent = z.infer<typeof LeanCodeComponent>;
+
+export const LeanCodeGraph = z.object({
+  modules: z.array(LeanCodeModule),
+  moduleEdges: z.array(LeanCodeEdge),
+  symbols: z.array(LeanCodeSymbol),
+  callEdges: z.array(LeanCodeEdge),
+  components: z.array(LeanCodeComponent),
+  componentEdges: z.array(LeanCodeEdge),
+});
+
+export type LeanCodeGraph = z.infer<typeof LeanCodeGraph>;
+
+export const ScreenCodeLink = z.object({
+  stateId: z.string(),
+  title: z.string(),
+  location: z.string(),
+  depth: z.number().int().nonnegative(),
+  replayPath: z.array(EngineAction),
+  matchedTargetIds: z.array(z.string()),
+  entryModules: z.array(z.string()),
+  reachableModules: z.array(z.string()),
+  entryComponents: z.array(z.string()),
+  reachableComponents: z.array(z.string()),
+  handlerSymbols: z.array(z.string()),
+  reachableSymbols: z.array(z.string()),
+});
+
+export type ScreenCodeLink = z.infer<typeof ScreenCodeLink>;
+
+export const CodeLinkReport = z.object({
+  links: z.array(ScreenCodeLink),
+  mappedStateIds: z.array(z.string()),
+  unmappedStateIds: z.array(z.string()),
+  orphanComponentIds: z.array(z.string()),
+  orphanModuleIds: z.array(z.string()),
+  digest: z.string(),
+});
+
+export type CodeLinkReport = z.infer<typeof CodeLinkReport>;
+
+export const ImpactedState = z.object({
+  stateId: z.string(),
+  title: z.string(),
+  location: z.string(),
+  depth: z.number().int().nonnegative(),
+  replayPath: z.array(EngineAction),
+  reasons: z.array(z.string()),
+});
+
+export type ImpactedState = z.infer<typeof ImpactedState>;
+
+export const ImpactReport = z.object({
+  changedModules: z.array(z.string()),
+  impactedModules: z.array(z.string()),
+  impactedStates: z.array(ImpactedState),
+  unaffectedStateCount: z.number().int().nonnegative(),
+  digest: z.string(),
+});
+
+export type ImpactReport = z.infer<typeof ImpactReport>;
+
+export const ZoomProjectionNode = z.object({
+  id: z.string(),
+  label: z.string(),
+  kind: z.string(),
+  moduleId: z.string(),
+});
+
+export type ZoomProjectionNode = z.infer<typeof ZoomProjectionNode>;
+
+export const ZoomProjection = z.object({
+  level: z.number().int().nonnegative(),
+  focusId: z.string().nullable(),
+  nodes: z.array(ZoomProjectionNode),
+  edges: z.array(LeanCodeEdge),
+  digest: z.string(),
+});
+
+export type ZoomProjection = z.infer<typeof ZoomProjection>;
+
 export type EngineSessionConfig = {
   readonly maxStates?: number | undefined;
   readonly maxDepth?: number | undefined;
@@ -191,14 +312,13 @@ const parseJsonObject = (raw: string, context: string): z.infer<typeof z.json> =
   }
 };
 
-/** Computes the verified canonical structure skeleton via the Lean 4 binary. */
-export const fingerprintWithLeanEngine = async (
-  tree: readonly AriaNode[],
+const runLeanJsonCommand = async (
+  subcommand: string,
+  payload: z.infer<typeof z.json>,
   binary?: string,
-): Promise<string> => {
+): Promise<z.infer<typeof z.json>> => {
   const bin = resolveLeanEngineBinary(binary);
-
-  const child = spawn(bin, ["fingerprint"], { stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(bin, [subcommand], { stdio: ["pipe", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
   child.stdout.setEncoding("utf8");
@@ -213,15 +333,24 @@ export const fingerprintWithLeanEngine = async (
   const code = await new Promise<number>((done, fail) => {
     child.once("error", fail);
     child.once("close", (exitCode) => done(exitCode ?? 1));
-    child.stdin.end(`${JSON.stringify(tree)}\n`);
+    child.stdin.end(`${JSON.stringify(payload)}\n`);
   });
 
   if (code !== 0)
     throw new Error(
-      `flowshot-engine fingerprint exited ${code}: ${stderr.trim() || stdout.trim()}`,
+      `flowshot-engine ${subcommand} exited ${code}: ${stderr.trim() || stdout.trim()}`,
     );
 
-  const parsed = StandaloneFingerprintResponse.parse(parseJsonObject(stdout.trim(), "fingerprint"));
+  return parseJsonObject(stdout.trim(), subcommand);
+};
+
+/** Computes the verified canonical structure skeleton via the Lean 4 binary. */
+export const fingerprintWithLeanEngine = async (
+  tree: readonly AriaNode[],
+  binary?: string,
+): Promise<string> => {
+  const raw = await runLeanJsonCommand("fingerprint", z.json().parse(tree), binary);
+  const parsed = StandaloneFingerprintResponse.parse(raw);
 
   return parsed.structure;
 };
@@ -236,29 +365,59 @@ export const auditWithLeanEngine = async (
   },
   binary?: string,
 ): Promise<CoverageReport> => {
-  const bin = resolveLeanEngineBinary(binary);
-  const child = spawn(bin, ["audit"], { stdio: ["pipe", "pipe", "pipe"] });
-  let stdout = "";
-  let stderr = "";
-  child.stdout.setEncoding("utf8");
-  child.stderr.setEncoding("utf8");
-  child.stdout.on("data", (chunk: string) => {
-    stdout += chunk;
-  });
-  child.stderr.on("data", (chunk: string) => {
-    stderr += chunk;
-  });
+  const raw = await runLeanJsonCommand("audit", z.json().parse(input), binary);
 
-  const code = await new Promise<number>((done, fail) => {
-    child.once("error", fail);
-    child.once("close", (exitCode) => done(exitCode ?? 1));
-    child.stdin.end(`${JSON.stringify(input)}\n`);
-  });
+  return CoverageReport.parse(raw);
+};
 
-  if (code !== 0)
-    throw new Error(`flowshot-engine audit exited ${code}: ${stderr.trim() || stdout.trim()}`);
+/** Links discovered UI states/screens to CodeGraph via the Lean 4 verified linker. */
+export const linkCodeWithLeanEngine = async (
+  input: {
+    readonly targets: readonly StaticTarget[];
+    readonly discovered: readonly EngineDiscoveredState[];
+    readonly codeGraph: LeanCodeGraph;
+  },
+  binary?: string,
+): Promise<CodeLinkReport> => {
+  const raw = await runLeanJsonCommand("link", z.json().parse(input), binary);
 
-  return CoverageReport.parse(parseJsonObject(stdout.trim(), "audit"));
+  return CodeLinkReport.parse(raw);
+};
+
+/** Computes Lean 4 verified change-impact from changed file paths to UI states & replay paths. */
+export const computeImpactWithLeanEngine = async (
+  input: {
+    readonly changedPaths: readonly string[];
+    readonly codeGraph: LeanCodeGraph;
+    readonly links: readonly ScreenCodeLink[];
+  },
+  binary?: string,
+): Promise<ImpactReport> => {
+  const raw = await runLeanJsonCommand("impact", z.json().parse(input), binary);
+
+  return ImpactReport.parse(raw);
+};
+
+/** Computes Lean 4 verified semantic zoom projection (`L0` / `L1` / `L2`) over CodeGraph. */
+export const zoomCodeWithLeanEngine = async (
+  input: {
+    readonly level: 0 | 1 | 2;
+    readonly focusId?: string | null | undefined;
+    readonly codeGraph: LeanCodeGraph;
+  },
+  binary?: string,
+): Promise<ZoomProjection> => {
+  const raw = await runLeanJsonCommand(
+    "code-zoom",
+    z.json().parse({
+      level: input.level,
+      focusId: input.focusId ?? null,
+      codeGraph: input.codeGraph,
+    }),
+    binary,
+  );
+
+  return ZoomProjection.parse(raw);
 };
 
 /** Prints the Lean 4 engine version string. */

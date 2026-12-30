@@ -5,6 +5,7 @@ open Lean (Json toJson)
 open Flowshot.Tree
 open Flowshot.Graph
 open Flowshot.Coverage
+open Flowshot.Codeflow
 open Flowshot.Protocol
 
 private partial def readAllStdinLoop (stdin : IO.FS.Stream) (acc : String) : IO String := do
@@ -120,6 +121,37 @@ private def runSelfTest : IO UInt32 := do
     IO.eprintln "self-test failed: coverage audit mismatch"
     return 1
 
+  -- 4. Codeflow screen↔code linking & change-impact verification
+  let codeGraph : CodeGraph :=
+    { modules :=
+        [ { id := "mod:app/page.tsx", path := "app/page.tsx", language := "typescript", symbolIds := ["sym:app/page.tsx#Home"] }
+        , { id := "mod:app/components/Button.tsx", path := "app/components/Button.tsx", language := "typescript", symbolIds := ["sym:app/components/Button.tsx#Button"] }
+        , { id := "mod:app/components/Orphan.tsx", path := "app/components/Orphan.tsx", language := "typescript", symbolIds := [] }
+        ]
+    , moduleEdges :=
+        [ { fromId := "mod:app/page.tsx", toId := "mod:app/components/Button.tsx", kind := "import" } ]
+    , symbols :=
+        [ { id := "sym:app/page.tsx#Home", moduleId := "mod:app/page.tsx", name := "Home", qualifiedName := "Home", kind := "component", exported := true, startLine := 1, endLine := 10 }
+        , { id := "sym:app/components/Button.tsx#Button", moduleId := "mod:app/components/Button.tsx", name := "Button", qualifiedName := "Button", kind := "component", exported := true, startLine := 1, endLine := 8 }
+        ]
+    , callEdges := []
+    , components :=
+        [ { id := "cmp:app/page.tsx#Home", moduleId := "mod:app/page.tsx", name := "Home", framework := "react", symbolId := some "sym:app/page.tsx#Home", startLine := 1, endLine := 10 }
+        , { id := "cmp:app/components/Button.tsx#Button", moduleId := "mod:app/components/Button.tsx", name := "Button", framework := "react", symbolId := some "sym:app/components/Button.tsx#Button", startLine := 1, endLine := 8 }
+        , { id := "cmp:app/components/Orphan.tsx#Orphan", moduleId := "mod:app/components/Orphan.tsx", name := "Orphan", framework := "react", symbolId := none, startLine := 1, endLine := 5 }
+        ]
+    , componentEdges :=
+        [ { fromId := "cmp:app/page.tsx#Home", toId := "cmp:app/components/Button.tsx#Button", kind := "direct" } ]
+    }
+  let linkRep := linkScreensToCode targets codeGraph discovered
+  if linkRep.mappedStateIds != ["home"] || linkRep.orphanComponentIds != ["cmp:app/components/Orphan.tsx#Orphan"] then
+    IO.eprintln "self-test failed: code link mismatch"
+    return 1
+  let impactRep := computeCodeImpact ["app/components/Button.tsx"] codeGraph linkRep.links
+  if impactRep.impactedStates.map (·.stateId) != ["home"] || impactRep.unaffectedStateCount != 0 then
+    IO.eprintln "self-test failed: code impact mismatch"
+    return 1
+
   IO.println "flowshot-engine self-test: PASS"
   return 0
 
@@ -158,8 +190,50 @@ def main (args : List String) : IO UInt32 := do
           | .ok out =>
               IO.println out.compress
               pure 0
+  | ["link"] =>
+      let input ← readAllStdin
+      match Json.parse input.trimAscii.toString with
+      | .error err =>
+          IO.eprintln s!"JSON parse error: {err}"
+          pure 2
+      | .ok j =>
+          match handleStandaloneLink j with
+          | .error err =>
+              IO.eprintln err
+              pure 2
+          | .ok out =>
+              IO.println out.compress
+              pure 0
+  | ["impact"] =>
+      let input ← readAllStdin
+      match Json.parse input.trimAscii.toString with
+      | .error err =>
+          IO.eprintln s!"JSON parse error: {err}"
+          pure 2
+      | .ok j =>
+          match handleStandaloneImpact j with
+          | .error err =>
+              IO.eprintln err
+              pure 2
+          | .ok out =>
+              IO.println out.compress
+              pure 0
+  | ["code-zoom"] =>
+      let input ← readAllStdin
+      match Json.parse input.trimAscii.toString with
+      | .error err =>
+          IO.eprintln s!"JSON parse error: {err}"
+          pure 2
+      | .ok j =>
+          match handleStandaloneCodeZoom j with
+          | .error err =>
+              IO.eprintln err
+              pure 2
+          | .ok out =>
+              IO.println out.compress
+              pure 0
   | ["self-test"] =>
       runSelfTest
   | _ =>
-      IO.eprintln "Usage: flowshot-engine <version|fingerprint|session|audit|self-test>"
+      IO.eprintln "Usage: flowshot-engine <version|fingerprint|session|audit|link|impact|code-zoom|self-test>"
       pure 2

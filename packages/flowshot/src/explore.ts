@@ -1,6 +1,7 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { codeGraphFileName, linkDiscoveryToSource, type CodeGraphBundle } from "./code-link.ts";
 import type { AppDriver } from "./driver.ts";
 import { PlatformKind } from "./driver.ts";
 import { shortHash } from "./fingerprint.ts";
@@ -89,6 +90,7 @@ export type ExploreOptions = {
 export type ExploreResult = {
   readonly manifest: Manifest;
   readonly report: QaReport;
+  readonly codeGraph?: CodeGraphBundle | undefined;
 };
 
 type CapturedMeta = {
@@ -141,6 +143,7 @@ export const exploreApp = async (
   await rm(shotsDir, { recursive: true, force: true });
   await rm(join(options.outDir, manifestFileName), { force: true });
   await rm(join(options.outDir, qaReportFileName), { force: true });
+  await rm(join(options.outDir, codeGraphFileName), { force: true });
   await mkdir(shotsDir, { recursive: true });
 
   const fromSource =
@@ -405,7 +408,23 @@ export const exploreApp = async (
     );
     await writeFile(join(options.outDir, qaReportFileName), `${JSON.stringify(report, null, 2)}\n`);
 
-    return { manifest, report };
+    let codeGraph: CodeGraphBundle | undefined;
+
+    if (options.sourceDir !== undefined) {
+      codeGraph = await linkDiscoveryToSource({
+        sourceDir: options.sourceDir,
+        targets,
+        discovered: report.discovered,
+        engineBinary: options.engineBinary,
+      });
+
+      await writeFile(
+        join(options.outDir, codeGraphFileName),
+        `${JSON.stringify(codeGraph, null, 2)}\n`,
+      );
+    }
+
+    return { manifest, report, codeGraph };
   } finally {
     await session.close();
   }

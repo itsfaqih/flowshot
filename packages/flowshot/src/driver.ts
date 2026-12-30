@@ -295,20 +295,30 @@ const isLoadingPlaceholder = (tree: readonly AriaNode[]): boolean => {
 
 const waitSettled = async (page: Page): Promise<readonly AriaNode[]> => {
   await page.waitForLoadState("networkidle", { timeout: 2_000 }).catch(() => undefined);
-  await page.evaluate(() => document.fonts.ready.then(() => undefined));
-  let tree = AriaTree.parse(await page.ariaSnapshotJSON());
-  let prev = structureOf(tree);
-  let prevUrl = page.url();
+  await page.evaluate(() => document.fonts.ready.then(() => undefined)).catch(() => undefined);
 
-  for (let attempt = 0; attempt < 25; attempt += 1) {
-    await nextFrame(page);
-    tree = AriaTree.parse(await page.ariaSnapshotJSON());
-    const next = structureOf(tree);
-    const nextUrl = page.url();
+  let prev = "";
+  let prevUrl = "";
+  let tree: readonly AriaNode[] = [];
 
-    if (next === prev && nextUrl === prevUrl && !isLoadingPlaceholder(tree)) return tree;
-    prev = next;
-    prevUrl = nextUrl;
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    try {
+      await nextFrame(page);
+      tree = AriaTree.parse(await page.ariaSnapshotJSON());
+      const next = structureOf(tree);
+      const nextUrl = page.url();
+
+      if (attempt > 0 && next === prev && nextUrl === prevUrl && !isLoadingPlaceholder(tree))
+        return tree;
+      prev = next;
+      prevUrl = nextUrl;
+    } catch {
+      // Mid-frame client-side navigation destroys the old execution context; wait for the new document.
+      await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => undefined);
+      await page.waitForLoadState("networkidle", { timeout: 2_000 }).catch(() => undefined);
+      prev = "";
+      prevUrl = "";
+    }
   }
 
   return tree;

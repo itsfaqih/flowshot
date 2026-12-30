@@ -38,13 +38,16 @@ afterAll(async () => {
 });
 
 describe("MCP server", () => {
-  test("lists its six tools", async () => {
+  test("lists its nine tools", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name).toSorted()).toEqual([
+      "analyze_code",
       "crawl_site",
       "explore_app",
+      "get_code_impact",
       "get_qa_checklist",
       "get_screen",
+      "get_screen_code",
       "list_screens",
       "open_viewer",
     ]);

@@ -411,8 +411,8 @@ const breaks: readonly Break[] = [
   {
     name: "waitSettled settles prematurely on a Loading status placeholder",
     file: "packages/flowshot/src/driver.ts",
-    find: "if (next === prev && nextUrl === prevUrl && !isLoadingPlaceholder(tree)) return tree;",
-    replace: "if (next === prev && nextUrl === prevUrl) return tree;",
+    find: "if (attempt > 0 && next === prev && nextUrl === prevUrl && !isLoadingPlaceholder(tree))",
+    replace: "if (attempt > 0 && next === prev && nextUrl === prevUrl)",
     project: "integration",
     testFile: "packages/flowshot/src/explore.int.test.ts",
     testName: "waits past async loading spinner redirects",
@@ -443,6 +443,24 @@ const breaks: readonly Break[] = [
     project: "unit",
     testFile: "packages/flowshot/src/inventory.test.ts",
     testName: "extracts monorepo TanStack flat dot routes",
+  },
+  {
+    name: "codeflowIrToLeanGraph drops module import edges breaking transitive impact",
+    file: "packages/flowshot/src/code-link.ts",
+    find: "  moduleEdges: ir.moduleEdges.map((e) => ({",
+    replace: "  moduleEdges: ir.moduleEdges.slice(0, 0).map((e) => ({",
+    project: "integration",
+    testFile: "packages/flowshot/src/code-link.int.test.ts",
+    testName: "links discovered screens/states to code modules/components",
+  },
+  {
+    name: "viewer server omits /api/code-graph endpoint",
+    file: "packages/flowshot/src/server.ts",
+    find: 'if (path === "/api/code-graph") {',
+    replace: 'if (path === "/api/code-graph-disabled") {',
+    project: "integration",
+    testFile: "packages/flowshot/src/code-link.int.test.ts",
+    testName: "exploreSite writes code-graph.json, viewer serves /api/code-graph",
   },
 ];
 

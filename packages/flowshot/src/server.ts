@@ -3,6 +3,8 @@ import { stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readCodeGraphBundle } from "./code-link.ts";
+import { type CodeGraphBundle } from "./codeflow-browser.ts";
 import { closeServer, listen } from "./listen.ts";
 import { readManifest } from "./manifest-file.ts";
 import { screensDirName, shotsRoute, type Manifest } from "./manifest.ts";
@@ -34,7 +36,7 @@ const contentTypes = new Map([
 const sendJson = (
   res: ServerResponse,
   status: number,
-  body: Manifest | { readonly error: string },
+  body: Manifest | CodeGraphBundle | { readonly error: string },
 ): void => {
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
@@ -95,6 +97,19 @@ export const startViewer = async (options: ViewerOptions): Promise<Viewer> => {
           return sendJson(res, 404, {
             error: `${read.message} Run \`flowshot crawl <url>\` first.`,
           });
+        case "invalid":
+          return sendJson(res, 500, { error: read.message });
+      }
+    }
+
+    if (path === "/api/code-graph") {
+      const read = await readCodeGraphBundle(options.dir);
+
+      switch (read.kind) {
+        case "ok":
+          return sendJson(res, 200, read.bundle);
+        case "missing":
+          return sendJson(res, 404, { error: read.message });
         case "invalid":
           return sendJson(res, 500, { error: read.message });
       }

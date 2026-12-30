@@ -1,9 +1,19 @@
 #!/usr/bin/env node
+import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { z } from "zod";
 import pkg from "../package.json" with { type: "json" };
 import type { BrowserSource } from "./browser.ts";
+import {
+  analyzePaths,
+  computeImpactForOutputDir,
+  describeCodeLinkReport,
+  detectDefaultMode,
+  emitMermaid,
+  linkOutputDirToSource,
+  type ZoomLevel,
+} from "./code-link.ts";
 import { crawlDefaults, type CrawlEvent } from "./crawl.ts";
 import {
   PlatformKind,
@@ -25,6 +35,9 @@ Usage:
   flowshot crawl <url> [options]       Crawl a site once per template and write manifest.json
   flowshot explore <target> [options]  Run Lean 4 verified deterministic state-graph exploration (web/electron/mobile/desktop)
   flowshot audit [dir] [options]       Audit a crawl's qa-report.json against a local repo's static routes/screens
+  flowshot code <dir> [options]        Analyze codebase (TS/JS/React/Vue/Svelte/Python/PHP/Rust/YAML/JSON) and emit Mermaid or IR
+  flowshot link [dir] [options]        Link a crawl's discovered screens/states to source code via the Lean 4 engine
+  flowshot impact [dir] [options]      Compute Lean 4 verified UI screens/states & replay paths impacted by changed files
   flowshot view [dir] [options]        Serve the viewer for a crawl output directory
   flowshot mcp                         Run the MCP server on stdio
 
@@ -63,6 +76,14 @@ Explore options (Lean 4 verified state-graph engine):
 Audit options:
       --source <dir>          Local app source directory to extract static routes/screens (required)
       --engine-bin <path>     Override path to Lean 4 flowshot-engine binary
+
+Code / Link / Impact options:
+      --mode <kind>           code | components | data (auto-detected if omitted)
+      --level <0|1|2>         Semantic zoom level: 0 (Architecture/Tree), 1 (Call Graph/Subtree), 2 (CFG/Render)
+      --focus <id>            Module path, symbol name, or component name to focus at level 1/2
+      --format <kind>         mermaid | ir (default: mermaid)
+      --changed <path>        Changed source file path for \`impact\` (repeatable)
+  -o, --out <file>            Write output to a file instead of stdout
 
 View options:
   -p, --port <n>              Port (default: a free port)
@@ -122,6 +143,34 @@ const ExploreArgs = z.object({
 const AuditArgs = z.object({
   dir: z.string().default(defaultOutDir),
   source: z.string().min(1),
+  "engine-bin": z.string().optional(),
+});
+
+const CodeArgs = z.object({
+  dir: z.string().min(1),
+  mode: z.enum(["code", "components", "data"]).optional(),
+  level: z.coerce
+    .number()
+    .int()
+    .refine((n): n is ZoomLevel => n === 0 || n === 1 || n === 2, {
+      message: "level must be 0, 1, or 2",
+    })
+    .default(0),
+  focus: z.string().optional(),
+  format: z.enum(["mermaid", "ir"]).default("mermaid"),
+  out: z.string().optional(),
+});
+
+const LinkArgs = z.object({
+  dir: z.string().default(defaultOutDir),
+  source: z.string().min(1),
+  "engine-bin": z.string().optional(),
+});
+
+const ImpactArgs = z.object({
+  dir: z.string().default(defaultOutDir),
+  source: z.string().optional(),
+  changed: z.array(z.string().min(1)).min(1),
   "engine-bin": z.string().optional(),
 });
 
@@ -305,6 +354,10 @@ const runExplore = async (args: z.infer<typeof ExploreArgs>): Promise<void> => {
 
   process.stdout.write(`\n${describeQaReport(result.report)}\nWrote ${outDir}\n`);
 
+  if (result.codeGraph !== undefined) {
+    process.stdout.write(`${describeCodeLinkReport(result.codeGraph.linkReport)}\n`);
+  }
+
   if (result.report.coverage.uncoveredTargets.length > 0) {
     process.stdout.write("Uncovered static targets:\n");
 
@@ -349,6 +402,11 @@ const main = async (argv: readonly string[]): Promise<void> => {
       size: { type: "string" },
       realtime: { type: "boolean" },
       "engine-bin": { type: "string" },
+      mode: { type: "string" },
+      level: { type: "string" },
+      focus: { type: "string" },
+      format: { type: "string" },
+      changed: { type: "string", multiple: true },
       port: { type: "string", short: "p" },
       host: { type: "string" },
       help: { type: "boolean", short: "h" },
@@ -428,6 +486,70 @@ const main = async (argv: readonly string[]): Promise<void> => {
       );
 
       process.stdout.write(`${JSON.stringify(coverage, null, 2)}\n`);
+
+      return;
+    }
+
+    case "code": {
+      const parsed = CodeArgs.safeParse({ ...values, dir: target });
+
+      if (!parsed.success) return fail(z.prettifyError(parsed.error));
+      const args = parsed.data;
+      const { ir } = analyzePaths([resolve(args.dir)]);
+      const mode = args.mode ?? detectDefaultMode(ir);
+
+      const output =
+        args.format === "ir"
+          ? `${JSON.stringify(ir, null, 2)}\n`
+          : emitMermaid(ir, args.level, args.focus ?? null, { mode }).code;
+
+      if (args.out !== undefined) {
+        await writeFile(resolve(args.out), output);
+        process.stdout.write(`Wrote ${resolve(args.out)}\n`);
+      } else {
+        process.stdout.write(output);
+      }
+
+      return;
+    }
+
+    case "link": {
+      const parsed = LinkArgs.safeParse({ ...values, dir: target });
+
+      if (!parsed.success) return fail(z.prettifyError(parsed.error));
+
+      const bundle = await linkOutputDirToSource({
+        outDir: parsed.data.dir,
+        sourceDir: parsed.data.source,
+        engineBinary: parsed.data["engine-bin"],
+      });
+
+      process.stdout.write(`${describeCodeLinkReport(bundle.linkReport)}\n`);
+
+      if (bundle.linkReport.orphanComponentIds.length > 0) {
+        process.stdout.write("Orphan components (not linked to any crawled screen):\n");
+
+        for (const cid of bundle.linkReport.orphanComponentIds) {
+          process.stdout.write(`- ${cid}\n`);
+        }
+      }
+
+      return;
+    }
+
+    case "impact": {
+      const parsed = ImpactArgs.safeParse({ ...values, dir: target });
+
+      if (!parsed.success) return fail(z.prettifyError(parsed.error));
+
+      const { impact } = await computeImpactForOutputDir({
+        outDir: parsed.data.dir,
+        sourceDir: parsed.data.source,
+        changedPaths: parsed.data.changed,
+        engineBinary: parsed.data["engine-bin"],
+      });
+
+      process.stdout.write(`${JSON.stringify(impact, null, 2)}\n`);
 
       return;
     }

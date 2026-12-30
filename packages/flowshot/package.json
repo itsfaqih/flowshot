@@ -23,6 +23,10 @@
       "source": "./src/flow.ts",
       "default": "./dist/flow.mjs"
     },
+    "./codeflow": {
+      "source": "./src/codeflow-browser.ts",
+      "default": "./dist/codeflow-browser.mjs"
+    },
     "./package.json": "./package.json"
   },
   "scripts": {
@@ -32,6 +36,8 @@
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",
+    "ts-ast": "npm:typescript@6.0.3",
+    "yaml": "^2.9.1",
     "zod": "catalog:"
   },
   "devDependencies": {

@@ -28,7 +28,10 @@ flowshot view flowshot-output
   - Anomaly Rune native desktop app: `flowshot explore board --platform desktop --rune-bin ./target/debug/my-app --scene board --source ./my-app`
   - Mobile / native desktop via driver bridge: `flowshot explore com.example.app --platform mobile --driver-cmd ./my-driver`
   - Offline coverage audit: `flowshot audit flowshot-output --source ./my-app`
-- MCP: `flowshot mcp` serves `crawl_site`, `explore_app`, `get_qa_checklist`, `list_screens`, `get_screen`, and `open_viewer`.
+  - Deterministic codebase / component-tree / data-tree Mermaid & IR: `flowshot code ./my-app --mode components --level 0`
+  - Link screens/states to source code (Lean 4 verified): `flowshot link flowshot-output --source ./my-app`
+  - Change-impact analysis (Lean 4 verified): `flowshot impact flowshot-output --source ./my-app --changed src/lib/pricing.ts`
+- MCP: `flowshot mcp` serves `crawl_site`, `explore_app`, `get_qa_checklist`, `analyze_code`, `get_screen_code`, `get_code_impact`, `list_screens`, `get_screen`, and `open_viewer`.
 
 ## Limits worth knowing
 

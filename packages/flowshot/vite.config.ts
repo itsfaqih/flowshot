@@ -9,6 +9,7 @@ export default defineConfig({
       "src/playwright.ts",
       "src/manifest.ts",
       "src/flow.ts",
+      "src/codeflow-browser.ts",
     ],
     dts: {
       generator: "tsgo",

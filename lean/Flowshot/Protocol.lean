@@ -2,6 +2,7 @@ import Lean.Data.Json
 import Flowshot.Tree
 import Flowshot.Graph
 import Flowshot.Coverage
+import Flowshot.Codeflow
 
 namespace Flowshot.Protocol
 
@@ -9,6 +10,7 @@ open Lean (Json ToJson FromJson toJson fromJson?)
 open Flowshot.Tree
 open Flowshot.Graph
 open Flowshot.Coverage
+open Flowshot.Codeflow
 
 -- ============================================================================
 -- JSON Codecs
@@ -283,5 +285,174 @@ def handleStandaloneAudit (j : Json) : Except String Json := do
     | .error _ => false
   let report := auditCoverage targets discovered transitions budgetExhausted
   pure (toJson report)
+
+-- ============================================================================
+-- Codeflow & Code↔Screen Linking JSON Codecs
+-- ============================================================================
+
+instance : FromJson CodeModule where
+  fromJson? j := do
+    let id ← j.getObjValAs? String "id"
+    let path ← j.getObjValAs? String "path"
+    let language ← j.getObjValAs? String "language"
+    let symbolIds := match j.getObjValAs? (List String) "symbolIds" with | .ok xs => xs | .error _ => []
+    pure { id, path, language, symbolIds }
+
+instance : ToJson CodeEdge where
+  toJson e := Json.mkObj
+    [ ("fromId", toJson e.fromId)
+    , ("toId", toJson e.toId)
+    , ("kind", toJson e.kind)
+    ]
+
+instance : FromJson CodeEdge where
+  fromJson? j := do
+    let fromId ← j.getObjValAs? String "fromId"
+    let toId ← j.getObjValAs? String "toId"
+    let kind := match j.getObjValAs? String "kind" with | .ok k => k | .error _ => "edge"
+    pure { fromId, toId, kind }
+
+instance : FromJson CodeSymbol where
+  fromJson? j := do
+    let id ← j.getObjValAs? String "id"
+    let moduleId ← j.getObjValAs? String "moduleId"
+    let name ← j.getObjValAs? String "name"
+    let qualifiedName := match j.getObjValAs? String "qualifiedName" with | .ok q => q | .error _ => name
+    let kind ← j.getObjValAs? String "kind"
+    let exported := match j.getObjValAs? Bool "exported" with | .ok b => b | .error _ => false
+    let startLine := match j.getObjValAs? Nat "startLine" with | .ok n => n | .error _ => 1
+    let endLine := match j.getObjValAs? Nat "endLine" with | .ok n => n | .error _ => startLine
+    pure { id, moduleId, name, qualifiedName, kind, exported, startLine, endLine }
+
+instance : FromJson CodeComponent where
+  fromJson? j := do
+    let id ← j.getObjValAs? String "id"
+    let moduleId ← j.getObjValAs? String "moduleId"
+    let name ← j.getObjValAs? String "name"
+    let framework := match j.getObjValAs? String "framework" with | .ok f => f | .error _ => "react"
+    let symbolId : Option String :=
+      match j.getObjVal? "symbolId" with
+      | .ok (.str s) => some s
+      | _ => none
+    let startLine := match j.getObjValAs? Nat "startLine" with | .ok n => n | .error _ => 1
+    let endLine := match j.getObjValAs? Nat "endLine" with | .ok n => n | .error _ => startLine
+    pure { id, moduleId, name, framework, symbolId, startLine, endLine }
+
+instance : FromJson CodeGraph where
+  fromJson? j := do
+    let modules := match j.getObjValAs? (List CodeModule) "modules" with | .ok xs => xs | .error _ => []
+    let moduleEdges := match j.getObjValAs? (List CodeEdge) "moduleEdges" with | .ok xs => xs | .error _ => []
+    let symbols := match j.getObjValAs? (List CodeSymbol) "symbols" with | .ok xs => xs | .error _ => []
+    let callEdges := match j.getObjValAs? (List CodeEdge) "callEdges" with | .ok xs => xs | .error _ => []
+    let components := match j.getObjValAs? (List CodeComponent) "components" with | .ok xs => xs | .error _ => []
+    let componentEdges := match j.getObjValAs? (List CodeEdge) "componentEdges" with | .ok xs => xs | .error _ => []
+    pure { modules, moduleEdges, symbols, callEdges, components, componentEdges }
+
+instance : ToJson ScreenCodeLink where
+  toJson l := Json.mkObj
+    [ ("stateId", toJson l.stateId)
+    , ("title", toJson l.title)
+    , ("location", toJson l.location)
+    , ("depth", toJson l.depth)
+    , ("replayPath", toJson l.replayPath)
+    , ("matchedTargetIds", toJson l.matchedTargetIds)
+    , ("entryModules", toJson l.entryModules)
+    , ("reachableModules", toJson l.reachableModules)
+    , ("entryComponents", toJson l.entryComponents)
+    , ("reachableComponents", toJson l.reachableComponents)
+    , ("handlerSymbols", toJson l.handlerSymbols)
+    , ("reachableSymbols", toJson l.reachableSymbols)
+    ]
+
+instance : FromJson ScreenCodeLink where
+  fromJson? j := do
+    let stateId ← j.getObjValAs? String "stateId"
+    let title ← j.getObjValAs? String "title"
+    let location ← j.getObjValAs? String "location"
+    let depth ← j.getObjValAs? Nat "depth"
+    let replayPath ← j.getObjValAs? (List Action) "replayPath"
+    let matchedTargetIds ← j.getObjValAs? (List String) "matchedTargetIds"
+    let entryModules ← j.getObjValAs? (List String) "entryModules"
+    let reachableModules ← j.getObjValAs? (List String) "reachableModules"
+    let entryComponents ← j.getObjValAs? (List String) "entryComponents"
+    let reachableComponents ← j.getObjValAs? (List String) "reachableComponents"
+    let handlerSymbols ← j.getObjValAs? (List String) "handlerSymbols"
+    let reachableSymbols ← j.getObjValAs? (List String) "reachableSymbols"
+    pure { stateId, title, location, depth, replayPath, matchedTargetIds,
+           entryModules, reachableModules, entryComponents, reachableComponents,
+           handlerSymbols, reachableSymbols }
+
+instance : ToJson CodeLinkReport where
+  toJson r := Json.mkObj
+    [ ("links", toJson r.links)
+    , ("mappedStateIds", toJson r.mappedStateIds)
+    , ("unmappedStateIds", toJson r.unmappedStateIds)
+    , ("orphanComponentIds", toJson r.orphanComponentIds)
+    , ("orphanModuleIds", toJson r.orphanModuleIds)
+    , ("digest", toJson r.digest)
+    ]
+
+instance : ToJson ImpactedState where
+  toJson s := Json.mkObj
+    [ ("stateId", toJson s.stateId)
+    , ("title", toJson s.title)
+    , ("location", toJson s.location)
+    , ("depth", toJson s.depth)
+    , ("replayPath", toJson s.replayPath)
+    , ("reasons", toJson s.reasons)
+    ]
+
+instance : ToJson ImpactReport where
+  toJson r := Json.mkObj
+    [ ("changedModules", toJson r.changedModules)
+    , ("impactedModules", toJson r.impactedModules)
+    , ("impactedStates", toJson r.impactedStates)
+    , ("unaffectedStateCount", toJson r.unaffectedStateCount)
+    , ("digest", toJson r.digest)
+    ]
+
+instance : ToJson ZoomProjectionNode where
+  toJson n := Json.mkObj
+    [ ("id", toJson n.id)
+    , ("label", toJson n.label)
+    , ("kind", toJson n.kind)
+    , ("moduleId", toJson n.moduleId)
+    ]
+
+instance : ToJson ZoomProjection where
+  toJson z := Json.mkObj
+    [ ("level", toJson z.level)
+    , ("focusId", match z.focusId with | some f => toJson f | none => Json.null)
+    , ("nodes", toJson z.nodes)
+    , ("edges", toJson z.edges)
+    , ("digest", toJson z.digest)
+    ]
+
+/-- Standalone Lean-verified linking of discovered UI states to CodeGraph. -/
+def handleStandaloneLink (j : Json) : Except String Json := do
+  let targets ← j.getObjValAs? (List StaticTarget) "targets"
+  let discovered ← j.getObjValAs? (List DiscoveredState) "discovered"
+  let codeGraph ← j.getObjValAs? CodeGraph "codeGraph"
+  let report := linkScreensToCode targets codeGraph discovered
+  pure (toJson report)
+
+/-- Standalone Lean-verified change-impact analysis from changed file paths to UI states. -/
+def handleStandaloneImpact (j : Json) : Except String Json := do
+  let changedPaths ← j.getObjValAs? (List String) "changedPaths"
+  let codeGraph ← j.getObjValAs? CodeGraph "codeGraph"
+  let links ← j.getObjValAs? (List ScreenCodeLink) "links"
+  let report := computeCodeImpact changedPaths codeGraph links
+  pure (toJson report)
+
+/-- Standalone Lean-verified semantic zoom projection over CodeGraph. -/
+def handleStandaloneCodeZoom (j : Json) : Except String Json := do
+  let level ← j.getObjValAs? Nat "level"
+  let focusId : Option String :=
+    match j.getObjVal? "focusId" with
+    | .ok (.str s) => if s.isEmpty then none else some s
+    | _ => none
+  let codeGraph ← j.getObjValAs? CodeGraph "codeGraph"
+  let proj := projectCodeZoom codeGraph level focusId
+  pure (toJson proj)
 
 end Flowshot.Protocol

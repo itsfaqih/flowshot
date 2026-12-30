@@ -1,4 +1,5 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import type { CodeGraphBundle } from "flowshot/codeflow";
 import { buildFlows, findFlowPlace, type FlowNode } from "flowshot/flow";
 import { shotUrl, type Manifest, type Screen } from "flowshot/manifest";
 import {
@@ -11,6 +12,7 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
 import { DetailSkeleton, ManifestUnavailable, PageShell } from "@/components/load-states";
+import { ScreenCodePanel } from "@/components/screen-code-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
@@ -21,6 +23,7 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty";
+import { loadCodeGraph } from "@/lib/code-graph";
 import { pluralize, screenTitle, triggerLabel } from "@/lib/format";
 import { loadManifest, searchFlows, type ViewerSearch } from "@/lib/manifest";
 
@@ -303,9 +306,11 @@ const Facts = ({ screen, manifest }: { readonly screen: Screen; readonly manifes
 const ScreenDetail = ({
   manifest,
   screen,
+  codeGraph,
 }: {
   readonly manifest: Manifest;
   readonly screen: Screen;
+  readonly codeGraph: CodeGraphBundle | null;
 }) => {
   const search = Route.useSearch();
 
@@ -371,6 +376,18 @@ const ScreenDetail = ({
         </figure>
 
         <Examples key={screen.id} screen={screen} />
+
+        {codeGraph !== null
+          ? (() => {
+              const screenLink = codeGraph.linkReport.links.find(
+                (item) => item.stateId === screen.id,
+              );
+
+              return screenLink === undefined ? null : (
+                <ScreenCodePanel key={screen.id} bundle={codeGraph} link={screenLink} />
+              );
+            })()
+          : null}
       </div>
     </PageShell>
   );
@@ -401,21 +418,26 @@ const UnknownScreen = ({ id }: { readonly id: string }) => (
 );
 
 const ScreenPage = () => {
-  const load = Route.useLoaderData();
+  const { manifestLoad, codeGraphLoad } = Route.useLoaderData();
   const { id } = Route.useParams();
 
-  if (load.kind !== "ok") return <ManifestUnavailable load={load} />;
-  const screen = load.manifest.screens.find((candidate) => candidate.id === id);
+  if (manifestLoad.kind !== "ok") return <ManifestUnavailable load={manifestLoad} />;
+  const screen = manifestLoad.manifest.screens.find((candidate) => candidate.id === id);
+  const codeGraph = codeGraphLoad.kind === "ok" ? codeGraphLoad.bundle : null;
 
   return screen === undefined ? (
     <UnknownScreen id={id} />
   ) : (
-    <ScreenDetail manifest={load.manifest} screen={screen} />
+    <ScreenDetail manifest={manifestLoad.manifest} screen={screen} codeGraph={codeGraph} />
   );
 };
 
 export const Route = createFileRoute("/screens/$id")({
-  loader: loadManifest,
+  loader: async () => {
+    const [manifestLoad, codeGraphLoad] = await Promise.all([loadManifest(), loadCodeGraph()]);
+
+    return { manifestLoad, codeGraphLoad };
+  },
   pendingComponent: DetailSkeleton,
   component: ScreenPage,
 });
