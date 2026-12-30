@@ -341,7 +341,7 @@ export function analyzeGoFiles(files: readonly VirtualFile[]): LanguageAnalysisR
           (kindTok?.value === "struct" || kindTok?.value === "interface")
         ) {
           const symKind: SymbolKind = kindTok.value === "struct" ? "struct" : "interface";
-          const symId = makeSymbolId(filePath, nameTok.value);
+          const symId = makeUniqueId(makeSymbolId(filePath, nameTok.value), seenSymbolIds);
           const openB = tokens[i + 3]?.value === "{" ? i + 3 : -1;
           const endIdx = openB !== -1 ? findMatchingDelimiter(tokens, openB, "{", "}") : i + 2;
           const span = makeSpan(filePath, tokens, i, endIdx);

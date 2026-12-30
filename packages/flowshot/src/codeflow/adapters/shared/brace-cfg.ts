@@ -16,6 +16,7 @@ export interface BraceCfgLanguageConfig {
   readonly throwKeywords: readonly string[];
   readonly awaitKeywords: readonly string[];
   readonly guardKeyword?: string | undefined;
+  readonly allowBracelessControl?: boolean | undefined;
   readonly resolveCall: (
     tokens: readonly SourceToken[],
     start: number,
@@ -52,10 +53,16 @@ const STATEMENT_BOUNDARY_KEYWORDS = new Set([
   "try",
 ]);
 
-const findNextBrace = (tokens: readonly SourceToken[], start: number, end: number): number => {
+const findNextBrace = (
+  tokens: readonly SourceToken[],
+  start: number,
+  end: number,
+  allowBracelessControl: boolean,
+): number => {
   let parenDepth = 0;
   let bracketDepth = 0;
-  let closedTopParen = false;
+  const startsWithParen = tokens[start]?.value === "(";
+  let closedHeaderParen = false;
 
   for (let i = start; i < end; i += 1) {
     const tok = tokens[i]!;
@@ -65,14 +72,15 @@ const findNextBrace = (tokens: readonly SourceToken[], start: number, end: numbe
       else if (tok.value === ")") {
         parenDepth = Math.max(0, parenDepth - 1);
 
-        if (parenDepth === 0 && bracketDepth === 0) closedTopParen = true;
+        if (startsWithParen && parenDepth === 0 && bracketDepth === 0) closedHeaderParen = true;
       } else if (tok.value === "[") bracketDepth += 1;
       else if (tok.value === "]") bracketDepth = Math.max(0, bracketDepth - 1);
       else if (tok.value === "{" && parenDepth === 0 && bracketDepth === 0) return i;
-      else if ((tok.value === ";" || tok.value === "}") && parenDepth === 0 && bracketDepth === 0) {
+      else if (tok.value === "}" && parenDepth === 0 && bracketDepth === 0) return -1;
+      else if (allowBracelessControl && tok.value === ";" && parenDepth === 0 && bracketDepth === 0)
         return -1;
-      }
     } else if (
+      allowBracelessControl &&
       parenDepth === 0 &&
       bracketDepth === 0 &&
       tok.kind === "ident" &&
@@ -80,7 +88,8 @@ const findNextBrace = (tokens: readonly SourceToken[], start: number, end: numbe
     ) {
       return -1;
     } else if (
-      closedTopParen &&
+      allowBracelessControl &&
+      closedHeaderParen &&
       parenDepth === 0 &&
       bracketDepth === 0 &&
       tok.kind === "ident" &&
@@ -88,7 +97,7 @@ const findNextBrace = (tokens: readonly SourceToken[], start: number, end: numbe
       tok.value !== "where" &&
       tok.value !== "throws"
     ) {
-      // Braceless `if (cond) doSomething()` or `for (...) stmt`
+      // Braceless `if (cond) doSomething()` or `for (...) stmt` in Java/Kotlin
       return -1;
     }
   }
@@ -164,6 +173,8 @@ export function parseBraceStatements(
   const statements: GenericStmt[] = [];
   let i = rangeStart;
 
+  const allowBraceless = Boolean(config.allowBracelessControl);
+
   while (i < rangeEnd) {
     const tok = tokens[i];
 
@@ -193,7 +204,7 @@ export function parseBraceStatements(
       tok.kind === "ident" &&
       tok.value === config.guardKeyword
     ) {
-      const openBrace = findNextBrace(tokens, i + 1, rangeEnd);
+      const openBrace = findNextBrace(tokens, i + 1, rangeEnd, allowBraceless);
 
       if (openBrace !== -1 && openBrace < rangeEnd) {
         const closeBrace = findMatchingDelimiter(tokens, openBrace, "{", "}", rangeEnd);
@@ -218,7 +229,7 @@ export function parseBraceStatements(
 
     // `if ... { ... } else if ... { ... } else { ... }` (and braceless single-statement `if (cond) stmt;`)
     if (tok.kind === "ident" && tok.value === "if") {
-      const openBrace = findNextBrace(tokens, i + 1, rangeEnd);
+      const openBrace = findNextBrace(tokens, i + 1, rangeEnd, allowBraceless);
 
       if (openBrace !== -1 && openBrace < rangeEnd) {
         const closeBrace = findMatchingDelimiter(tokens, openBrace, "{", "}", rangeEnd);
@@ -231,7 +242,7 @@ export function parseBraceStatements(
           cur += 1;
 
           if (cur < rangeEnd && tokens[cur]?.kind === "ident" && tokens[cur]?.value === "if") {
-            const nestedEnd = findNextBrace(tokens, cur + 1, rangeEnd);
+            const nestedEnd = findNextBrace(tokens, cur + 1, rangeEnd, allowBraceless);
 
             if (nestedEnd !== -1) {
               // Find end of full else-if chain
@@ -242,7 +253,7 @@ export function parseBraceStatements(
                 tokens[chainEnd]?.kind === "ident" &&
                 tokens[chainEnd]?.value === "else"
               ) {
-                const b = findNextBrace(tokens, chainEnd + 1, rangeEnd);
+                const b = findNextBrace(tokens, chainEnd + 1, rangeEnd, allowBraceless);
 
                 if (b === -1) break;
                 chainEnd = findMatchingDelimiter(tokens, b, "{", "}", rangeEnd) + 1;
@@ -298,7 +309,7 @@ export function parseBraceStatements(
 
     // `switch` / `when` / `select`
     if (tok.kind === "ident" && config.switchKeywords.includes(tok.value)) {
-      const openBrace = findNextBrace(tokens, i + 1, rangeEnd);
+      const openBrace = findNextBrace(tokens, i + 1, rangeEnd, allowBraceless);
 
       if (openBrace !== -1 && openBrace < rangeEnd) {
         const closeBrace = findMatchingDelimiter(tokens, openBrace, "{", "}", rangeEnd);
@@ -421,7 +432,7 @@ export function parseBraceStatements(
 
     // Loops (`for`, `while`, `repeat`)
     if (tok.kind === "ident" && config.loopKeywords.includes(tok.value)) {
-      const openBrace = findNextBrace(tokens, i + 1, rangeEnd);
+      const openBrace = findNextBrace(tokens, i + 1, rangeEnd, allowBraceless);
 
       if (openBrace !== -1 && openBrace < rangeEnd) {
         const closeBrace = findMatchingDelimiter(tokens, openBrace, "{", "}", rangeEnd);
@@ -441,7 +452,7 @@ export function parseBraceStatements(
 
     // `try` / Swift `do { ... } catch ...`
     if (tok.kind === "ident" && config.tryKeywords.includes(tok.value)) {
-      const openBrace = findNextBrace(tokens, i + 1, rangeEnd);
+      const openBrace = findNextBrace(tokens, i + 1, rangeEnd, allowBraceless);
 
       if (openBrace !== -1 && openBrace < rangeEnd) {
         const closeBrace = findMatchingDelimiter(tokens, openBrace, "{", "}", rangeEnd);
@@ -459,7 +470,7 @@ export function parseBraceStatements(
           config.catchKeywords.includes(tokens[cur]!.value)
         ) {
           const catchStart = cur;
-          const cbOpen = findNextBrace(tokens, cur + 1, rangeEnd);
+          const cbOpen = findNextBrace(tokens, cur + 1, rangeEnd, allowBraceless);
 
           if (cbOpen === -1) break;
           const cbClose = findMatchingDelimiter(tokens, cbOpen, "{", "}", rangeEnd);
@@ -471,7 +482,7 @@ export function parseBraceStatements(
 
         if (cur < rangeEnd && tokens[cur]?.kind === "ident" && tokens[cur]?.value === "finally") {
           const finStart = cur;
-          const finOpen = findNextBrace(tokens, cur + 1, rangeEnd);
+          const finOpen = findNextBrace(tokens, cur + 1, rangeEnd, allowBraceless);
 
           if (finOpen !== -1) {
             const finClose = findMatchingDelimiter(tokens, finOpen, "{", "}", rangeEnd);

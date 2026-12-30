@@ -548,6 +548,14 @@ fun String.parse(): Int { return 1 }
 fun Int.parse(): Int { return 2 }
 fun helper(x: Int): Int { return x }
 fun helper(x: String): Int { return 0 }
+
+interface Repo {
+    fun get(id: String): User
+    fun save(u: User)
+}
+
+object Loading
+private fun internalHelper(): Int { return 9 }
 `,
       },
       {
@@ -564,13 +572,18 @@ fun BadgeChip(label: String) {
         path: "jvm/Service.java",
         content: `package com.demo;
 
-public final class Service {
+public non-sealed class Service {
     private final Runnable task = new Runnable() {
         public void run() { work(); }
     };
 
     public Service() {}
     public Service(int seed) {}
+
+    @GetMapping(value = "/users")
+    public int listUsers() {
+        return work();
+    }
 
     public int process(int x, int y) {
         if (x < 0) return -1;
@@ -600,8 +613,20 @@ func Empty() struct{} {
     return struct{}{}
 }
 
-func Compute(ctx context.Context) int {
-    return 1
+func Compute(ctx context.Context, xs []int) int {
+    for i := 0; i < len(xs); i++ {
+        if err := check(i); err != nil {
+            return -1
+        }
+    }
+    if len(xs) > 0 && ctx != nil {
+        return 1
+    }
+    return 0
+}
+
+func check(i int) error {
+    return nil
 }
 `,
       },
@@ -622,6 +647,22 @@ struct Loader {
     func fetch<T: Sequence<Int>>(id: Int) -> Int { return id }
     func fetch(name: String) -> Int { return 0 }
 }
+
+extension Loader {
+    func reload(ready: Bool) -> Int {
+        guard let a = loadOne(), let b = loadTwo() else {
+            return 0
+        }
+        if isValid(a) && ready {
+            return b
+        }
+        return a
+    }
+}
+
+func loadOne() -> Int? { return 1 }
+func loadTwo() -> Int? { return 2 }
+func isValid(_ x: Int) -> Bool { return x > 0 }
 `,
       },
       {
@@ -664,21 +705,25 @@ struct Loader {
       ),
     ).toBe(true);
 
-    // Kotlin: multi-line class owns load() & nested generic sortItems(); extension receivers preserved
+    // Kotlin: multi-line class owns load() & nested generic sortItems(); extension receivers, bodiless interface methods, & object+private preserved
     expect(ir.symbols.some((s) => s.qualifiedName === "HomeViewModel.load")).toBe(true);
     expect(ir.symbols.some((s) => s.qualifiedName === "HomeViewModel.sortItems")).toBe(true);
     expect(ir.symbols.some((s) => s.qualifiedName === "String.parse")).toBe(true);
     expect(ir.symbols.some((s) => s.qualifiedName === "Int.parse")).toBe(true);
+    expect(ir.symbols.some((s) => s.qualifiedName === "Repo.get")).toBe(true);
+    expect(ir.symbols.some((s) => s.qualifiedName === "Repo.save")).toBe(true);
+    expect(ir.symbols.find((s) => s.qualifiedName === "internalHelper")?.exported).toBe(false);
 
-    // Java: public final class exported, anonymous `new Runnable()` NOT emitted as Service.Runnable, braceless `if` kept both decisions
+    // Java: public non-sealed class exported, @GetMapping(value = "/users") preserved, anonymous `new Runnable()` NOT emitted as Service.Runnable, braceless `if` kept both decisions
     const javaSvc = ir.symbols.find((s) => s.qualifiedName === "Service");
     expect(javaSvc?.exported).toBe(true);
+    expect(ir.symbols.some((s) => s.qualifiedName === "Service.listUsers")).toBe(true);
     expect(ir.symbols.some((s) => s.qualifiedName === "Service.Runnable")).toBe(false);
     const javaProc = ir.symbols.find((s) => s.qualifiedName === "Service.process");
     const decisionCount = javaProc?.cfg?.nodes.filter((n) => n.kind === "decision").length ?? 0;
     expect(decisionCount).toBe(2);
 
-    // Go: stdlib "context" doesn't falsely link to go/context/local.go; forward decl doesn't eat Empty()/Compute()
+    // Go: stdlib "context" doesn't falsely link to go/context/local.go; forward decl doesn't eat Empty()/Compute(); 3-clause for & init-if emit loop + decision nodes
     expect(
       ir.moduleEdges.some(
         (e) =>
@@ -686,11 +731,20 @@ struct Loader {
       ),
     ).toBe(false);
     expect(ir.symbols.some((s) => s.qualifiedName === "Empty")).toBe(true);
-    expect(ir.symbols.some((s) => s.qualifiedName === "Compute")).toBe(true);
+    const goCompute = ir.symbols.find((s) => s.qualifiedName === "Compute");
+    expect(goCompute?.cfg?.nodes.some((n) => n.kind === "loop")).toBe(true);
+    expect(
+      goCompute?.cfg?.nodes.filter((n) => n.kind === "decision").length ?? 0,
+    ).toBeGreaterThanOrEqual(2);
 
-    // Swift: nested generics + unique overloaded init/fetch
+    // Swift: nested generics, unique overloaded init/fetch, extension method linked to Loader with guard/if decisions
     expect(ir.symbols.filter((s) => s.qualifiedName === "Loader.fetch")).toHaveLength(2);
     expect(ir.symbols.filter((s) => s.qualifiedName === "Loader.init")).toHaveLength(2);
+    const swiftReload = ir.symbols.find((s) => s.qualifiedName === "Loader.reload");
+    expect(swiftReload?.parentSymbolId).toBe("sym:ios/Overloads.swift#Loader");
+    expect(
+      swiftReload?.cfg?.nodes.filter((n) => n.kind === "decision").length ?? 0,
+    ).toBeGreaterThanOrEqual(2);
 
     // Boundary schema parity: parseCodeGraphBundle accepts compose, swiftui, and react-native components
     const fullBundle = parseCodeGraphBundle({

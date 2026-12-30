@@ -231,7 +231,10 @@ export function analyzeJavaFiles(files: readonly VirtualFile[]): LanguageAnalysi
           while (modIdx >= 0) {
             const prevTok = tokens[modIdx]!;
 
-            if (prevTok.kind === "ident" && JAVA_MODIFIERS.has(prevTok.value)) {
+            if (
+              (prevTok.kind === "ident" && JAVA_MODIFIERS.has(prevTok.value)) ||
+              prevTok.value === "-"
+            ) {
               if (prevTok.value === "public") isPublic = true;
               modIdx -= 1;
               continue;
@@ -343,6 +346,7 @@ export function analyzeJavaFiles(files: readonly VirtualFile[]): LanguageAnalysi
                 const bodyClose = findMatchingDelimiter(tokens, afterP, "{", "}", closeBrace);
                 let declStart = m;
                 let hasAssignInHeader = false;
+                let headerParenDepth = 0;
 
                 while (
                   declStart > openBrace + 1 &&
@@ -350,7 +354,11 @@ export function analyzeJavaFiles(files: readonly VirtualFile[]): LanguageAnalysi
                   tokens[declStart - 1]?.value !== "}" &&
                   tokens[declStart - 1]?.value !== "{"
                 ) {
-                  if (tokens[declStart - 1]?.value === "=") hasAssignInHeader = true;
+                  const prevVal = tokens[declStart - 1]?.value;
+
+                  if (prevVal === ")") headerParenDepth += 1;
+                  else if (prevVal === "(") headerParenDepth = Math.max(0, headerParenDepth - 1);
+                  else if (prevVal === "=" && headerParenDepth === 0) hasAssignInHeader = true;
                   declStart -= 1;
                 }
 
@@ -522,6 +530,7 @@ export function analyzeJavaFiles(files: readonly VirtualFile[]): LanguageAnalysi
         catchKeywords: ["catch"],
         throwKeywords: ["throw"],
         awaitKeywords: [],
+        allowBracelessControl: true,
         resolveCall,
       });
 

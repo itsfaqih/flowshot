@@ -323,6 +323,8 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
 
         exprEnd = scanExpr;
         endIdx = Math.max(afterP, scanExpr - 1);
+      } else {
+        endIdx = Math.max(closeP, afterP - 1);
       }
 
       const qualified =
@@ -510,21 +512,23 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
             scan = skipAngleBrackets(tokens, scan, tokens.length);
           }
 
-          // Optional primary constructor (may span multiple lines) and modifiers like `constructor(...)`
+          // Optional primary constructor (may span multiple lines) and modifiers like `private constructor(...)`
+          let ctorModScan = scan;
+
           while (
-            scan < tokens.length &&
-            tokens[scan]?.kind === "ident" &&
-            (tokens[scan]?.value === "private" ||
-              tokens[scan]?.value === "internal" ||
-              tokens[scan]?.value === "protected" ||
-              tokens[scan]?.value === "public" ||
-              tokens[scan]?.value === "constructor")
+            ctorModScan < tokens.length &&
+            tokens[ctorModScan]?.kind === "ident" &&
+            (tokens[ctorModScan]?.value === "private" ||
+              tokens[ctorModScan]?.value === "internal" ||
+              tokens[ctorModScan]?.value === "protected" ||
+              tokens[ctorModScan]?.value === "public" ||
+              tokens[ctorModScan]?.value === "constructor")
           ) {
-            scan += 1;
+            ctorModScan += 1;
           }
 
-          if (tokens[scan]?.value === "(") {
-            scan = findMatchingDelimiter(tokens, scan, "(", ")") + 1;
+          if (tokens[ctorModScan]?.value === "(") {
+            scan = findMatchingDelimiter(tokens, ctorModScan, "(", ")") + 1;
           }
 
           // Optional `: SuperType(...), Interface` clause (may span multiple lines)
@@ -897,6 +901,7 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
         catchKeywords: ["catch"],
         throwKeywords: ["throw"],
         awaitKeywords: ["await"],
+        allowBracelessControl: true,
         resolveCall,
       });
 

@@ -199,6 +199,8 @@ export function analyzeSwiftFiles(files: readonly VirtualFile[]): LanguageAnalys
     const views: SwiftViewDraft[] = [];
     const typeMethods = new Map<string, Map<string, string>>();
     const seenSymbolIds = new Map<string, number>();
+    const seenComponentIds = new Map<string, number>();
+    const typeIdsByName = new Map<string, string>();
 
     const parseSwiftFuncAt = (
       funcIdx: number,
@@ -366,11 +368,16 @@ export function analyzeSwiftFiles(files: readonly VirtualFile[]): LanguageAnalys
                   ? "struct"
                   : "class";
 
-          const typeId = makeUniqueId(makeSymbolId(filePath, typeName), seenSymbolIds);
+          const typeId =
+            tok.value === "extension"
+              ? (typeIdsByName.get(typeName) ?? null)
+              : makeUniqueId(makeSymbolId(filePath, typeName), seenSymbolIds);
+
           const span = makeSpan(filePath, tokens, i, closeBrace);
           const exported = !pendingPrivate;
 
-          if (tok.value !== "extension") {
+          if (tok.value !== "extension" && typeId !== null) {
+            typeIdsByName.set(typeName, typeId);
             drafts.push({
               id: typeId,
               moduleId,
@@ -473,9 +480,9 @@ export function analyzeSwiftFiles(files: readonly VirtualFile[]): LanguageAnalys
             m += 1;
           }
 
-          if (isSwiftUiView) {
+          if (isSwiftUiView && typeId !== null) {
             views.push({
-              id: makeComponentId(filePath, typeName),
+              id: makeUniqueId(makeComponentId(filePath, typeName), seenComponentIds),
               moduleId,
               filePath,
               name: typeName,
