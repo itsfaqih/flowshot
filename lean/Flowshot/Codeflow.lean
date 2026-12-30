@@ -96,14 +96,19 @@ def normalizeRelPath (raw : String) : String :=
   let noDot := if slashed.startsWith "./" then (slashed.drop 2).toString else slashed
   if noDot.startsWith "/" then (noDot.drop 1).toString else noDot
 
-/-- True when a module path corresponds to a static target `sourceFile` or changed path
-    (handles monorepo prefixes such as `apps/web/src/routes/index.tsx` vs `src/routes/index.tsx`). -/
+/-- True when a module path corresponds to a static target `sourceFile` or changed path.
+    Requires exact equality when either path is a bare filename without a directory slash
+    (preventing root `utils.ts` from colliding with `src/lib/utils.ts`), while supporting
+    monorepo path prefixes (`apps/web/src/routes/index.tsx` vs `src/routes/index.tsx`). -/
 def pathMatchesSourceFile (modPath sourceFile : String) : Bool :=
   let m := normalizeRelPath modPath
   let s := normalizeRelPath sourceFile
   if m.isEmpty || s.isEmpty then false
+  else if m == s then true
+  else if m.contains '/' && s.contains '/' then
+    m.endsWith ("/" ++ s) || s.endsWith ("/" ++ m)
   else
-    m == s || m.endsWith ("/" ++ s) || s.endsWith ("/" ++ m)
+    false
 
 /-- Case-insensitive substring check (`containsSubstr` helper). -/
 def containsIgnoreCase (haystack needle : String) : Bool :=
@@ -181,6 +186,66 @@ theorem expandReverseStep_mem_of_mem (edges : List CodeEdge) (current : List Str
   refine foldl_mem_of_init _ ?_ edges current x hx
   intro acc e y hy
   split <;> simp [hy]
+
+/-- Every edge leaving a currently reached node adds its target in one `expandStep`. -/
+theorem expandStep_complete (edges : List CodeEdge) (current : List String) (e : CodeEdge)
+    (he : e ∈ edges) (hfrom : e.fromId ∈ current) :
+    e.toId ∈ expandStep edges current := by
+  unfold expandStep
+  rw [dedupSorted_mem_iff]
+  have hFold : ∀ (es : List CodeEdge) (init : List String),
+      (e ∈ es ∨ e.toId ∈ init) →
+      e.toId ∈ es.foldl (fun acc ed => if current.contains ed.fromId then ed.toId :: acc else acc) init := by
+    intro es
+    induction es with
+    | nil =>
+        intro init h
+        cases h with
+        | inl h1 => cases h1
+        | inr h2 => exact h2
+    | cons hd tl ih =>
+        intro init h
+        apply ih
+        cases h with
+        | inl h1 =>
+            rcases List.mem_cons.mp h1 with rfl | htl
+            · exact Or.inr (by simp [hfrom])
+            · exact Or.inl htl
+        | inr h2 =>
+            apply Or.inr
+            dsimp
+            split <;> simp [h2]
+  exact hFold edges current (Or.inl he)
+
+/-- Every edge entering a currently impacted node adds its source in one `expandReverseStep`. -/
+theorem expandReverseStep_complete (edges : List CodeEdge) (current : List String) (e : CodeEdge)
+    (he : e ∈ edges) (hto : e.toId ∈ current) :
+    e.fromId ∈ expandReverseStep edges current := by
+  unfold expandReverseStep
+  rw [dedupSorted_mem_iff]
+  have hFold : ∀ (es : List CodeEdge) (init : List String),
+      (e ∈ es ∨ e.fromId ∈ init) →
+      e.fromId ∈ es.foldl (fun acc ed => if current.contains ed.toId then ed.fromId :: acc else acc) init := by
+    intro es
+    induction es with
+    | nil =>
+        intro init h
+        cases h with
+        | inl h1 => cases h1
+        | inr h2 => exact h2
+    | cons hd tl ih =>
+        intro init h
+        apply ih
+        cases h with
+        | inl h1 =>
+            rcases List.mem_cons.mp h1 with rfl | htl
+            · exact Or.inr (by simp [hto])
+            · exact Or.inl htl
+        | inr h2 =>
+            apply Or.inr
+            dsimp
+            split <;> simp [h2]
+  exact hFold edges current (Or.inl he)
 
 theorem reachableLoop_mem_of_mem (edges : List CodeEdge) (fuel : Nat) (acc : List String)
     (x : String) (hx : x ∈ acc) : x ∈ reachableLoop edges fuel acc := by
@@ -304,16 +369,24 @@ def isLayoutWrappingRoute (layoutPath childPath : String) : Bool :=
       | _ =>
           if lp.startsWith "routes/__root." then cp.startsWith "routes/"
           else false
-    -- 2. TanStack flat pathless layout (`.../routes/_app.tsx` wraps `.../routes/_app.*.tsx`)
+    -- 2. TanStack flat pathless layout (`.../routes/_app.tsx` wraps `.../routes/_app.*.tsx`,
+    --    and nested `.../routes/_app._settings.tsx` wraps `.../routes/_app._settings.*.tsx`)
     let tanstackFlat :=
       let lpParts := lp.splitOn "/"
       let cpParts := cp.splitOn "/"
       match lpParts.reverse, cpParts.reverse with
       | lFile :: lDirRev, cFile :: cDirRev =>
-          if lDirRev == cDirRev && lFile.startsWith "_" && !lFile.startsWith "__" then
-            let stem := match lFile.splitOn "." with | s :: _ => s | [] => ""
-            !stem.isEmpty && (lFile == stem ++ ".tsx" || lFile == stem ++ ".ts") &&
-              cFile.startsWith (stem ++ ".")
+          if lDirRev == cDirRev && !lFile.startsWith "__" then
+            let baseOpt :=
+              if lFile.endsWith ".tsx" then some (lFile.dropEnd 4).toString
+              else if lFile.endsWith ".ts" then some (lFile.dropEnd 3).toString
+              else none
+            match baseOpt with
+            | none => false
+            | some base =>
+                let segs := base.splitOn "."
+                !segs.isEmpty && segs.all (fun s => s.startsWith "_" && !s.startsWith "__") &&
+                  cFile.startsWith (base ++ ".")
           else false
       | _, _ => false
     -- 3. Next.js App Router (`<dir>/layout.tsx` wraps `<dir>/**/page.tsx`)
@@ -418,10 +491,12 @@ def linkSingleState (targets : List StaticTarget) (graph : CodeGraph) (st : Disc
 def isStateMapped (lnk : ScreenCodeLink) : Bool :=
   !lnk.entryModules.isEmpty || !lnk.entryComponents.isEmpty
 
-def linkDigestInput (links : List ScreenCodeLink) (orphans : List String) : String :=
+def linkDigestInput (links : List ScreenCodeLink) (orphanComps orphanMods : List String) : String :=
   let linkSig := links.map (fun l =>
-    l.stateId ++ ":" ++ joinComma l.entryModules ++ "|" ++ joinComma l.reachableComponents)
-  joinComma linkSig ++ "||" ++ joinComma orphans
+    l.stateId ++ ":" ++ joinComma l.entryModules ++ "|" ++
+    joinComma l.reachableModules ++ "|" ++ joinComma l.reachableComponents ++ "|" ++
+    joinComma l.handlerSymbols ++ "|" ++ joinComma l.reachableSymbols)
+  joinComma linkSig ++ "||" ++ joinComma orphanComps ++ "||" ++ joinComma orphanMods
 
 /-- Deterministically link all discovered UI states/screens to the codebase graph. -/
 def linkScreensToCode (targets : List StaticTarget) (graph : CodeGraph)
@@ -438,7 +513,7 @@ def linkScreensToCode (targets : List StaticTarget) (graph : CodeGraph)
   let componentModuleIds := dedupSorted (graph.components.map (·.moduleId))
   let orphanModuleIds :=
     dedupSorted (componentModuleIds.filter (fun mid => !allReachedModules.contains mid))
-  let digest := fnv1a64Hex (linkDigestInput links orphanComponentIds)
+  let digest := fnv1a64Hex (linkDigestInput links orphanComponentIds orphanModuleIds)
   { links
   , mappedStateIds
   , unmappedStateIds
@@ -628,6 +703,9 @@ structure ZoomProjection where
   digest : String
   deriving Repr, BEq, Inhabited
 
+def edgeDigestList (edges : List CodeEdge) : String :=
+  joinComma (edges.map (fun e => e.fromId ++ "->" ++ e.toId ++ ":" ++ e.kind))
+
 /-- Deterministically project `CodeGraph` to semantic zoom level 0 (module architecture),
     level 1 (module-scoped or global call graph), or level 2 (component hierarchy focus). -/
 def projectCodeZoom (graph : CodeGraph) (level : Nat) (focusId : Option String) : ZoomProjection :=
@@ -635,8 +713,8 @@ def projectCodeZoom (graph : CodeGraph) (level : Nat) (focusId : Option String) 
   | 0 =>
       let nodes := graph.modules.map (fun m =>
         { id := m.id, label := m.path, kind := "module", moduleId := m.id })
-      let edges := graph.moduleEdges
-      let digest := fnv1a64Hex ("L0:" ++ joinComma (nodes.map (·.id)))
+      let edges := effectiveModuleEdges graph
+      let digest := fnv1a64Hex ("L0:" ++ joinComma (nodes.map (·.id)) ++ "|" ++ edgeDigestList edges)
       { level := 0, focusId := none, nodes, edges, digest }
   | 1 =>
       let primaryIds :=
@@ -652,7 +730,7 @@ def projectCodeZoom (graph : CodeGraph) (level : Nat) (focusId : Option String) 
       let visibleIds := dedupSorted (primaryIds ++ relevantEdges.map (·.fromId) ++ relevantEdges.map (·.toId))
       let nodes := (graph.symbols.filter (fun s => visibleIds.contains s.id)).map (fun s =>
         { id := s.id, label := s.qualifiedName, kind := s.kind, moduleId := s.moduleId })
-      let digest := fnv1a64Hex ("L1:" ++ (focusId.getD "all") ++ ":" ++ joinComma (nodes.map (·.id)))
+      let digest := fnv1a64Hex ("L1:" ++ (focusId.getD "all") ++ ":" ++ joinComma (nodes.map (·.id)) ++ "|" ++ edgeDigestList relevantEdges)
       { level := 1, focusId, nodes, edges := relevantEdges, digest }
   | _ =>
       let primaryCompIds :=
@@ -669,7 +747,7 @@ def projectCodeZoom (graph : CodeGraph) (level : Nat) (focusId : Option String) 
       let visibleIds := dedupSorted (primaryCompIds ++ relevantEdges.map (·.fromId) ++ relevantEdges.map (·.toId))
       let nodes := (graph.components.filter (fun c => visibleIds.contains c.id)).map (fun c =>
         { id := c.id, label := c.name, kind := c.framework, moduleId := c.moduleId })
-      let digest := fnv1a64Hex ("L2:" ++ (focusId.getD "all") ++ ":" ++ joinComma (nodes.map (·.id)))
+      let digest := fnv1a64Hex ("L2:" ++ (focusId.getD "all") ++ ":" ++ joinComma (nodes.map (·.id)) ++ "|" ++ edgeDigestList relevantEdges)
       { level := 2, focusId, nodes, edges := relevantEdges, digest }
 
 theorem projectCodeZoom_deterministic {g₁ g₂ : CodeGraph} {l₁ l₂ : Nat} {f₁ f₂ : Option String}

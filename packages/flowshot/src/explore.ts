@@ -261,6 +261,10 @@ export const exploreApp = async (
           snap = await driver.snapshot();
         }
 
+        if (snap.errors !== undefined && snap.errors.length > 0) {
+          throw new Error(snap.errors.join("; "));
+        }
+
         const structure = await session.fingerprint(snap.tree);
         const structureHash = shortHash(structure);
         const toStateId = makeStateId(snap.location, structureHash);
@@ -415,6 +419,7 @@ export const exploreApp = async (
         sourceDir: options.sourceDir,
         targets,
         discovered: report.discovered,
+        excludePaths: [options.outDir],
         engineBinary: options.engineBinary,
       });
 

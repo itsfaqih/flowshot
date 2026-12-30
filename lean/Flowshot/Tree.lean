@@ -13,16 +13,16 @@ inductive A11yNode where
 def dataOnlyRoles : List String := ["text", "img"]
 
 /-- Collection roles whose repeated children collapse into a canonical sorted set.
-    Note: `radiogroup` and `tablist` are handled in `orderedChoiceRoles` instead because
-    changing which radio/tab option is selected must remain structurally distinguishable. -/
+    Note: `radiogroup`, `tablist`, and `listbox` are handled in `orderedChoiceRoles` instead
+    because changing which option is selected must remain structurally distinguishable. -/
 def collectionRoles : List String :=
-  ["list", "listbox", "table", "rowgroup", "grid", "treegrid", "tree", "feed", "menu"]
+  ["list", "table", "rowgroup", "grid", "treegrid", "tree", "feed", "menu"]
 
 /-- Ordered choice containers whose children must keep exact positional identity
     (neither sorted-deduped nor run-collapsed) so selecting option `i` vs option `j`
-    in a 4+ item `tablist` or `radiogroup` always produces distinct state fingerprints. -/
+    in a 4+ item `tablist`, `radiogroup`, or `listbox` always produces distinct fingerprints. -/
 def orderedChoiceRoles : List String :=
-  ["tablist", "radiogroup"]
+  ["tablist", "radiogroup", "listbox"]
 
 /-- Collapse consecutive equal elements so varying sibling counts share a template key. -/
 def collapseRuns : List String → List String

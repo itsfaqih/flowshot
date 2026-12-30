@@ -36,11 +36,20 @@ export const MermaidDiagram = ({
   const rawId = useId();
   const safeId = rawId.replace(/[^a-zA-Z0-9]/g, "");
   const containerRef = useRef<HTMLDivElement>(null);
+  const renderCountRef = useRef(0);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [svg, setSvg] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
   const [copied, setCopied] = useState(false);
   const [dark, setDark] = useState<boolean>(detectDarkMode);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
 
   useEffect(() => {
     const query = window.matchMedia("(prefers-color-scheme: dark)");
@@ -54,7 +63,8 @@ export const MermaidDiagram = ({
     let active = true;
     ensureMermaidTheme(dark);
 
-    const renderId = `mmd_${safeId}_${Math.abs(code.length)}`;
+    renderCountRef.current += 1;
+    const renderId = `mmd_${safeId}_${renderCountRef.current}`;
 
     void mermaid
       .render(renderId, code)
@@ -99,10 +109,15 @@ export const MermaidDiagram = ({
   }, [nodeByMermaidId, onSelectNode]);
 
   const handleCopy = () => {
-    void navigator.clipboard.writeText(code).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1_500);
-    });
+    void navigator.clipboard
+      .writeText(code)
+      .then(() => {
+        setCopied(true);
+
+        if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => setCopied(false), 1_500);
+      })
+      .catch(() => undefined);
   };
 
   return (

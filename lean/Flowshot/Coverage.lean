@@ -34,11 +34,12 @@ structure CoverageReport where
   checklist : List ChecklistItem
   deriving Repr, BEq, Inhabited
 
-/-- Strip query parameters (e.g. `/sign-in?return_to` -> `/sign-in`) for path matching. -/
+/-- Strip query parameters (`?...`) and hash fragments (`#...`) for path matching. -/
 def stripQuery (p : String) : String :=
-  match p.splitOn "?" with
+  let noHash := match p.splitOn "#" with | head :: _ => head | [] => p
+  match noHash.splitOn "?" with
   | head :: _ => head
-  | [] => p
+  | [] => noHash
 
 /-- Normalize a route/location pattern for static-vs-dynamic matching. -/
 def normalizePattern (p : String) : String :=
@@ -48,14 +49,20 @@ def normalizePattern (p : String) : String :=
   else
     trimmed.toLower
 
-/-- Check whether a discovered state matches a static route/screen/state target. -/
+/-- Check whether a discovered state matches a static route/screen/state target.
+    Prefix matching (`tPat ++ "/"`) applies only to non-URL scene/screen identifiers
+    (e.g. Rune scene `board` matching `board/hq-board-tab-All`), never to web routes
+    starting with `/` so `/courses/:id` cannot falsely mark `/courses` as covered. -/
 def stateMatchesTarget (st : DiscoveredState) (target : StaticTarget) : Bool :=
   let tPat := normalizePattern target.pattern
   let sLoc := normalizePattern st.location
   let sBase := normalizePattern (stripQuery st.location)
   let sTitle := st.title.trimAscii.toString.toLower
-  sLoc == tPat || sBase == tPat || (tPat != "/" && sBase.startsWith (tPat ++ "/")) ||
-    st.id == target.id || sTitle == tPat
+  if tPat.isEmpty then false
+  else
+    sLoc == tPat || sBase == tPat ||
+      (!tPat.startsWith "/" && sBase.startsWith (tPat ++ "/")) ||
+      st.id == target.id || sTitle == tPat
 
 def matchesAnyState (states : List DiscoveredState) (target : StaticTarget) : Bool :=
   states.any (fun st => stateMatchesTarget st target)
@@ -172,11 +179,12 @@ theorem checklist_covers_all_states (targets : List StaticTarget) (states : List
   exact ⟨s, hs, rfl⟩
 
 /-- Universal query-stripping soundness: whenever a state's query-stripped normalized location
-    matches a static target's normalized pattern, `stateMatchesTarget` returns `true`. -/
+    matches a non-empty static target's normalized pattern, `stateMatchesTarget` returns `true`. -/
 theorem stateMatchesTarget_of_base_eq (st : DiscoveredState) (target : StaticTarget)
+    (hne : (normalizePattern target.pattern).isEmpty = false)
     (h : normalizePattern (stripQuery st.location) = normalizePattern target.pattern) :
     stateMatchesTarget st target = true := by
   unfold stateMatchesTarget
-  simp [h]
+  simp [hne, h]
 
 end Flowshot.Coverage

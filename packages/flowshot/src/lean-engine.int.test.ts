@@ -326,5 +326,33 @@ describe("Lean 4 flowshot-engine", () => {
     expect(report.complete).toBe(true);
     expect(report.coveredTargets.map((t) => t.id)).toEqual(["route:/sign-in"]);
     expect(report.uncoveredTargets).toEqual([]);
+
+    // Visiting /courses/:id must NOT falsely mark /courses as covered, and #fragment is stripped
+    const webRouteReport = await auditWithLeanEngine({
+      targets: [
+        { id: "route:/courses", kind: "route", pattern: "/courses", sourceFile: "courses.tsx" },
+        {
+          id: "route:/courses/:id",
+          kind: "route",
+          pattern: "/courses/:id",
+          sourceFile: "course.tsx",
+        },
+      ],
+      discovered: [
+        {
+          id: "s1",
+          title: "Course detail",
+          location: "/courses/:id?tab=1#top",
+          depth: 0,
+          replayPath: [],
+        },
+      ],
+      transitions: [],
+      budgetExhausted: false,
+    });
+
+    expect(webRouteReport.complete).toBe(false);
+    expect(webRouteReport.coveredTargets.map((t) => t.id)).toEqual(["route:/courses/:id"]);
+    expect(webRouteReport.uncoveredTargets.map((t) => t.id)).toEqual(["route:/courses"]);
   });
 });

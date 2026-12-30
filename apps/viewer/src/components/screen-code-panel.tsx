@@ -151,9 +151,11 @@ export const ScreenCodePanel = ({
             const nextMode = parseMode(picked);
             setMode(nextMode);
             setFocusId(
-              nextMode === "components"
-                ? (link.entryComponents[0] ?? null)
-                : (link.entryModules[0] ?? null),
+              nextMode === "data"
+                ? null
+                : nextMode === "components"
+                  ? (link.entryComponents[0] ?? null)
+                  : (link.entryModules[0] ?? null),
             );
           }}
         >

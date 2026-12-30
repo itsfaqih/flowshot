@@ -168,6 +168,10 @@ const routeFromTanStack = (rel: string): string | null => {
 
   const dirSegments = raw.split("/");
   const filePart = dirSegments.pop() ?? "";
+
+  // Skip SvelteKit companion files (+page.ts, +page.server.ts, +layout.ts, +server.ts).
+  if (filePart.startsWith("+")) return null;
+
   const dotParts = filePart.split(".");
 
   // Pure layout files (`__root`, `_app`, `_signin`) have no non-underscore route segment.

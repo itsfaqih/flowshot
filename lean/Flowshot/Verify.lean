@@ -25,6 +25,8 @@ import Flowshot
 #print axioms Flowshot.Coverage.checklist_covers_all_states
 #print axioms Flowshot.Coverage.stateMatchesTarget_of_base_eq
 #print axioms Flowshot.Codeflow.fnv1a64Hex_deterministic
+#print axioms Flowshot.Codeflow.expandStep_complete
+#print axioms Flowshot.Codeflow.expandReverseStep_complete
 #print axioms Flowshot.Codeflow.reachableNodes_seed_mem
 #print axioms Flowshot.Codeflow.reverseReachableNodes_seed_mem
 #print axioms Flowshot.Codeflow.reachableNodes_deterministic

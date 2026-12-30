@@ -338,15 +338,24 @@ instance : FromJson CodeComponent where
     let endLine := match j.getObjValAs? Nat "endLine" with | .ok n => n | .error _ => startLine
     pure { id, moduleId, name, framework, symbolId, startLine, endLine }
 
+private def getOptionalList [FromJson α] (j : Json) (key : String) : Except String (List α) :=
+  match j.getObjVal? key with
+  | .error _ => pure []
+  | .ok .null => pure []
+  | .ok val => fromJson? val
+
 instance : FromJson CodeGraph where
   fromJson? j := do
-    let modules := match j.getObjValAs? (List CodeModule) "modules" with | .ok xs => xs | .error _ => []
-    let moduleEdges := match j.getObjValAs? (List CodeEdge) "moduleEdges" with | .ok xs => xs | .error _ => []
-    let symbols := match j.getObjValAs? (List CodeSymbol) "symbols" with | .ok xs => xs | .error _ => []
-    let callEdges := match j.getObjValAs? (List CodeEdge) "callEdges" with | .ok xs => xs | .error _ => []
-    let components := match j.getObjValAs? (List CodeComponent) "components" with | .ok xs => xs | .error _ => []
-    let componentEdges := match j.getObjValAs? (List CodeEdge) "componentEdges" with | .ok xs => xs | .error _ => []
-    pure { modules, moduleEdges, symbols, callEdges, components, componentEdges }
+    match j with
+    | .obj _ =>
+        let modules ← getOptionalList j "modules"
+        let moduleEdges ← getOptionalList j "moduleEdges"
+        let symbols ← getOptionalList j "symbols"
+        let callEdges ← getOptionalList j "callEdges"
+        let components ← getOptionalList j "components"
+        let componentEdges ← getOptionalList j "componentEdges"
+        pure { modules, moduleEdges, symbols, callEdges, components, componentEdges }
+    | _ => throw "Expected CodeGraph JSON object"
 
 instance : ToJson ScreenCodeLink where
   toJson l := Json.mkObj

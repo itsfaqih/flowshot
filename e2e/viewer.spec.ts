@@ -229,4 +229,22 @@ test("user opens the viewer before any crawl", async ({ page, screenshotStep, em
     await expect(page.getByRole("heading", { name: "No crawl found" })).toBeVisible();
     await expect(page.getByText("flowshot crawl <url>", { exact: true })).toBeVisible();
   });
+
+  await screenshotStep("open the Code Explorer without a code graph", async () => {
+    await page.getByRole("link", { name: "Code", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "No code graph linked" })).toBeVisible();
+  });
+});
+
+test("user explores linked code and jumps to a screen detail panel", async ({
+  page,
+  screenshotStep,
+  viewerUrl,
+}) => {
+  await screenshotStep("open Code link from viewer header", async () => {
+    await page.goto(viewerUrl);
+    await page.getByRole("link", { name: "Code", exact: true }).click();
+    await expect(page).toHaveURL(/\/code$/);
+    await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+  });
 });

@@ -10,7 +10,7 @@ import {
   type ZoomViewNode,
 } from "flowshot/codeflow";
 import { ArrowLeft, ChevronRight, Code2, Search } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { DetailSkeleton, PageShell } from "@/components/load-states";
 import { MermaidDiagram } from "@/components/mermaid-diagram";
 import { Badge } from "@/components/ui/badge";
@@ -58,12 +58,37 @@ const FocusCombobox = ({
   readonly value: string | null;
   readonly onChange: (next: string | null) => void;
 }) => {
+  const panelId = useId();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [activeIndex, setActiveIndex] = useState(0);
+  const wrapperRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (open) inputRef.current?.focus();
+    if (!open) return;
+    inputRef.current?.focus();
+
+    const onPointerDown = (event: MouseEvent) => {
+      if (event.target instanceof Node && !wrapperRef.current?.contains(event.target)) {
+        setOpen(false);
+      }
+    };
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setOpen(false);
+      }
+    };
+
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
   }, [open]);
 
   const filtered = useMemo(() => {
@@ -79,23 +104,56 @@ const FocusCombobox = ({
       .slice(0, 60);
   }, [options, query]);
 
-  const currentLabel = options.find((opt) => opt.id === value)?.label ?? "All (root)";
+  const selectableItems = useMemo<readonly (FocusOption | null)[]>(
+    () => [null, ...filtered],
+    [filtered],
+  );
+
+  const clampedIndex = Math.min(activeIndex, Math.max(0, selectableItems.length - 1));
+
+  const currentLabel =
+    value === null
+      ? "All (root)"
+      : (options.find((opt) => opt.id === value)?.label ??
+        value.replace(/^(?:mod|sym|cmp|doc|data):/, ""));
+
+  const handleInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setActiveIndex((prev) => Math.min(prev + 1, selectableItems.length - 1));
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setActiveIndex((prev) => Math.max(prev - 1, 0));
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const chosen = selectableItems[clampedIndex];
+      onChange(chosen === undefined ? null : chosen === null ? null : chosen.id);
+      setOpen(false);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      setOpen(false);
+    }
+  };
 
   return (
-    <div className="relative w-full sm:max-w-sm">
+    <div ref={wrapperRef} className="relative w-full sm:max-w-sm">
       <Button
         type="button"
         variant="outline"
         className="h-9 w-full justify-between font-normal"
         aria-expanded={open}
-        aria-haspopup="listbox"
+        aria-haspopup="dialog"
+        aria-controls={open ? panelId : undefined}
         onClick={() => setOpen((prev) => !prev)}
       >
         <span className="truncate font-mono text-xs">{currentLabel}</span>
         <Search aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
       </Button>
       {open ? (
-        <div className="absolute z-30 mt-1 flex w-full flex-col gap-1 rounded-lg border bg-popover p-2 shadow-md">
+        <div
+          id={panelId}
+          className="absolute z-30 mt-1 flex w-full flex-col gap-1 rounded-lg border bg-popover p-2 shadow-md"
+        >
           <Input
             ref={inputRef}
             type="search"
@@ -103,38 +161,40 @@ const FocusCombobox = ({
             placeholder="Search modules, symbols, components…"
             className="h-8 text-xs"
             value={query}
-            onChange={(event) => setQuery(event.currentTarget.value)}
+            onChange={(event) => {
+              setQuery(event.currentTarget.value);
+              setActiveIndex(0);
+            }}
+            onKeyDown={handleInputKeyDown}
           />
           <ul aria-label="Focus targets" className="max-h-60 overflow-auto py-1">
-            <li>
-              <button
-                type="button"
-                aria-pressed={value === null}
-                className="flex w-full items-center justify-between rounded px-2 py-1.5 text-left text-xs hover:bg-muted aria-pressed:bg-muted/80 aria-pressed:font-medium"
-                onClick={() => {
-                  onChange(null);
-                  setOpen(false);
-                }}
-              >
-                <span>All (root)</span>
-              </button>
-            </li>
-            {filtered.map((opt) => (
-              <li key={opt.id}>
-                <button
-                  type="button"
-                  aria-pressed={value === opt.id}
-                  className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-muted aria-pressed:bg-muted/80 aria-pressed:font-medium"
-                  onClick={() => {
-                    onChange(opt.id);
-                    setOpen(false);
-                  }}
-                >
-                  <span className="truncate font-mono">{opt.label}</span>
-                  <span className="shrink-0 text-[10px] text-muted-foreground">{opt.group}</span>
-                </button>
-              </li>
-            ))}
+            {selectableItems.map((item, idx) => {
+              const isSelected = item === null ? value === null : value === item.id;
+              const isActive = idx === clampedIndex;
+
+              return (
+                <li key={item === null ? "__all__" : item.id}>
+                  <button
+                    type="button"
+                    aria-pressed={isSelected}
+                    className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-muted aria-pressed:font-medium ${isActive ? "bg-muted" : ""}`}
+                    onClick={() => {
+                      onChange(item === null ? null : item.id);
+                      setOpen(false);
+                    }}
+                  >
+                    <span className="truncate font-mono">
+                      {item === null ? "All (root)" : item.label}
+                    </span>
+                    {item === null ? null : (
+                      <span className="shrink-0 text-[10px] text-muted-foreground">
+                        {item.group}
+                      </span>
+                    )}
+                  </button>
+                </li>
+              );
+            })}
           </ul>
         </div>
       ) : null}
@@ -273,6 +333,7 @@ const CodeExplorer = ({ bundle }: { readonly bundle: CodeGraphBundle }) => {
           </ToggleGroup>
 
           <FocusCombobox
+            key={mode}
             options={focusOptions}
             value={focusId}
             onChange={(next) => {

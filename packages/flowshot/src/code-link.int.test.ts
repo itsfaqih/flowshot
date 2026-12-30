@@ -135,6 +135,10 @@ export default function AboutPage() {
 `,
   );
 
+  await writeSourceFile(dir, "utils.ts", "export const rootUtil = () => 1;\n");
+  await writeSourceFile(dir, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+  await writeSourceFile(dir, "flowshot-output/manifest.json", '{"version":2}\n');
+
   return dir;
 };
 
@@ -224,6 +228,19 @@ describe("Lean 4 verified Codeflow linking, change-impact, CLI, MCP, and viewer 
       "s-about-settings",
     ]);
     expect(shellImpact.unaffectedStateCount).toBe(0);
+
+    // Lockfiles and flowshot-output/ must never be ingested into dataTrees
+    expect(bundle1.ir.dataTrees.map((d) => d.path)).not.toContain("pnpm-lock.yaml");
+    expect(bundle1.ir.dataTrees.map((d) => d.path)).not.toContain("flowshot-output/manifest.json");
+
+    // Changing nested src/lib/utils.ts must NOT collide with root utils.ts
+    const nestedUtilsImpact = await computeImpactWithLeanEngine({
+      changedPaths: ["src/lib/utils.ts"],
+      codeGraph: leanGraph,
+      links: bundle1.linkReport.links,
+    });
+
+    expect(nestedUtilsImpact.changedModules).toEqual([]);
 
     // Lean 4 semantic zoom projections
     const l0 = await zoomCodeWithLeanEngine({ level: 0, codeGraph: leanGraph });

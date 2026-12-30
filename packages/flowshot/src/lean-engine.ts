@@ -319,6 +319,7 @@ const runLeanJsonCommand = async (
 ): Promise<z.infer<typeof z.json>> => {
   const bin = resolveLeanEngineBinary(binary);
   const child = spawn(bin, [subcommand], { stdio: ["pipe", "pipe", "pipe"] });
+  child.stdin.on("error", () => undefined);
   let stdout = "";
   let stderr = "";
   child.stdout.setEncoding("utf8");

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vite-plus/test";
 import { analyzeFiles, codeflowIrToLeanGraph, emitMermaid } from "./code-link.ts";
-import { detectDefaultMode, renderAtLevel } from "./codeflow-browser.ts";
+import { detectDefaultMode, parseCodeGraphBundle, renderAtLevel } from "./codeflow-browser.ts";
 import type { VirtualFile } from "./codeflow/core/ir.ts";
 
 describe("merged codeflow multi-language analyzer", () => {
@@ -110,5 +110,42 @@ defineProps<{ title: string }>();
     expect(leanGraph.modules.map((m) => m.path)).toContain("src/lib.rs");
     expect(leanGraph.components.map((c) => c.name)).toEqual(["App", "Card"]);
     expect(leanGraph.componentEdges.length).toBeGreaterThanOrEqual(1);
+  });
+
+  test("parseCodeGraphBundle rejects malformed IR missing required arrays", () => {
+    const malformed = {
+      version: 1,
+      engineVersion: "flowshot-engine 0.1.0 (Lean 4 verified)",
+      sourceDir: "/tmp/demo",
+      linkReport: {
+        links: [],
+        mappedStateIds: [],
+        unmappedStateIds: [],
+        orphanComponentIds: [],
+        orphanModuleIds: [],
+        digest: "0000000000000000",
+      },
+      ir: {
+        schemaVersion: "1.0.0",
+        projectName: "demo",
+        languages: [],
+        digest: "0000000000000000",
+        stats: {
+          moduleCount: 0,
+          symbolCount: 0,
+          moduleEdgeCount: 0,
+          callEdgeCount: 0,
+          cfgNodeCount: 0,
+          componentCount: 0,
+          componentEdgeCount: 0,
+          dataDocumentCount: 0,
+          dataNodeCount: 0,
+        },
+        modules: [],
+        components: [],
+      },
+    };
+
+    expect(parseCodeGraphBundle(malformed)).toBeNull();
   });
 });

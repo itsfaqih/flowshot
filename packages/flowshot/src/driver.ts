@@ -621,32 +621,37 @@ export const createPlaywrightWebDriver = async (
   const browser = context.browser();
   const initialPage = await context.newPage();
   const viewport = initialPage.viewportSize() ?? crawlDefaults.viewport;
-  await initialPage.emulateMedia({ reducedMotion });
 
   let workingContext: BrowserContext | null = null;
   let currentPage: Page = initialPage;
-
   let recreatePage: (() => Promise<Page>) | undefined;
 
-  if (browser !== null) {
-    const initialStorageState = await context.storageState();
+  try {
+    await initialPage.emulateMedia({ reducedMotion });
 
-    recreatePage = async (): Promise<Page> => {
-      if (workingContext !== null) {
-        await workingContext.close();
-      } else if (!initialPage.isClosed()) {
-        await initialPage.close();
-      }
+    if (browser !== null) {
+      const initialStorageState = await context.storageState();
 
-      workingContext = await browser.newContext({
-        viewport,
-        storageState: initialStorageState,
-        reducedMotion,
-      });
-      currentPage = await workingContext.newPage();
+      recreatePage = async (): Promise<Page> => {
+        if (workingContext !== null) {
+          await workingContext.close();
+        } else if (!initialPage.isClosed()) {
+          await initialPage.close();
+        }
 
-      return currentPage;
-    };
+        workingContext = await browser.newContext({
+          viewport,
+          storageState: initialStorageState,
+          reducedMotion,
+        });
+        currentPage = await workingContext.newPage();
+
+        return currentPage;
+      };
+    }
+  } catch (error) {
+    if (!initialPage.isClosed()) await initialPage.close().catch(() => undefined);
+    throw error;
   }
 
   return buildPageDriver({

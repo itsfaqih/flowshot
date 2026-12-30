@@ -68,7 +68,14 @@ describe("extractStaticInventory", () => {
   test("extracts SvelteKit, TanStack Router, and declarative flowshot.inventory.json targets", async () => {
     const dir = await makeTempDir();
     await write(dir, "src/routes/+page.svelte", "<main />");
+    await write(dir, "src/routes/+layout.ts", "export const load = () => ({});");
     await write(dir, "src/routes/settings/+page.svelte", "<main />");
+    await write(dir, "src/routes/settings/+page.server.ts", "export const load = () => ({});");
+    await write(
+      dir,
+      "src/routes/api/health/+server.ts",
+      "export const GET = () => new Response();",
+    );
     await write(dir, "src/routes/items/$itemId.tsx");
     await write(dir, "src/routes/__root.tsx");
     await write(

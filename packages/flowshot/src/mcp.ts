@@ -7,11 +7,11 @@ import pkg from "../package.json" with { type: "json" };
 import type { BrowserSource } from "./browser.ts";
 import {
   analyzePaths,
+  computeCodeGraphForOutputDir,
   computeImpactForOutputDir,
   describeCodeLinkReport,
   detectDefaultMode,
   emitMermaid,
-  linkOutputDirToSource,
   readCodeGraphBundle,
   type ZoomLevel,
 } from "./code-link.ts";
@@ -496,7 +496,7 @@ export const createMcpServer = (cwd = process.cwd()): FlowshotMcp => {
         existing.kind === "ok"
           ? existing.bundle
           : input.sourceDir !== undefined
-            ? await linkOutputDirToSource({
+            ? await computeCodeGraphForOutputDir({
                 outDir: dir,
                 sourceDir: resolve(cwd, input.sourceDir),
               })
@@ -556,6 +556,7 @@ export const createMcpServer = (cwd = process.cwd()): FlowshotMcp => {
         outDir: dir,
         sourceDir: input.sourceDir === undefined ? undefined : resolve(cwd, input.sourceDir),
         changedPaths: input.changedPaths,
+        persist: false,
       });
 
       const lines = [

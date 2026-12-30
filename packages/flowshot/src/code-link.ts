@@ -11,7 +11,7 @@ import {
   parseCodeGraphBundle,
   type CodeGraphBundle,
 } from "./codeflow-browser.ts";
-import { extractStaticInventory } from "./inventory.ts";
+import { extractStaticInventory, filterInventoryForPlatform } from "./inventory.ts";
 import {
   computeImpactWithLeanEngine,
   leanEngineVersion,
@@ -25,6 +25,7 @@ import {
 import { readManifest } from "./manifest-file.ts";
 
 const qaReportFileName = "qa-report.json";
+const PlatformKindSchema = z.enum(["web", "electron", "mobile", "desktop"]);
 
 export {
   analyzeFiles,
@@ -123,10 +124,16 @@ export const linkDiscoveryToSource = async (input: {
   readonly sourceDir: string;
   readonly targets: readonly StaticTarget[];
   readonly discovered: readonly EngineDiscoveredState[];
+  readonly excludePaths?: readonly string[] | undefined;
   readonly engineBinary?: string | undefined;
 }): Promise<CodeGraphBundle> => {
   const resolvedSource = resolve(input.sourceDir);
-  const { ir } = analyzePaths([resolvedSource]);
+
+  const { ir } =
+    input.excludePaths === undefined
+      ? analyzePaths([resolvedSource])
+      : analyzePaths([resolvedSource], { excludePaths: input.excludePaths });
+
   const codeGraph = codeflowIrToLeanGraph(ir);
   const engineVersion = await leanEngineVersion(input.engineBinary);
 
@@ -149,6 +156,7 @@ export const linkDiscoveryToSource = async (input: {
 };
 
 const DiscoveredStatesFile = z.object({
+  platform: PlatformKindSchema.optional(),
   discovered: z.array(
     z.object({
       id: z.string(),
@@ -168,16 +176,32 @@ const DiscoveredStatesFile = z.object({
   ),
 });
 
-const loadDiscoveredStatesFromDir = async (dir: string): Promise<EngineDiscoveredState[]> => {
+type LoadedDiscovery = {
+  readonly platform: z.infer<typeof PlatformKindSchema>;
+  readonly discovered: EngineDiscoveredState[];
+};
+
+const loadDiscoveredStatesFromDir = async (dir: string): Promise<LoadedDiscovery> => {
   const qaPath = join(dir, qaReportFileName);
+  let qaText: string | null = null;
 
   try {
-    const text = await readFile(qaPath, "utf8");
-    const parsed = DiscoveredStatesFile.safeParse(JSON.parse(text));
+    qaText = await readFile(qaPath, "utf8");
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+  }
 
-    if (parsed.success) return parsed.data.discovered;
-  } catch {
-    // Fall back to manifest.json when qa-report.json does not exist.
+  if (qaText !== null) {
+    const parsed = DiscoveredStatesFile.safeParse(JSON.parse(qaText));
+
+    if (!parsed.success) {
+      throw new Error(`Corrupt ${qaPath}: ${z.prettifyError(parsed.error)}`);
+    }
+
+    return {
+      platform: parsed.data.platform ?? "web",
+      discovered: parsed.data.discovered,
+    };
   }
 
   const manifestRead = await readManifest(dir);
@@ -185,23 +209,51 @@ const loadDiscoveredStatesFromDir = async (dir: string): Promise<EngineDiscovere
   if (manifestRead.kind !== "ok")
     throw new Error(`No qa-report.json or valid manifest.json found in ${dir}.`);
 
-  return manifestRead.manifest.screens.map((screen) => ({
-    id: screen.id,
-    title: screen.title,
-    location: screen.urlPattern,
-    depth: screen.kind === "page" && screen.reachedFrom === null ? 0 : 1,
-    replayPath:
-      screen.reachedFrom === null
-        ? []
-        : [
-            {
-              kind: screen.reachedFrom.trigger.role === "link" ? "navigate" : "click",
-              role: screen.reachedFrom.trigger.role,
-              name: screen.reachedFrom.trigger.name,
-              target: screen.examples[0]?.url ?? screen.urlPattern,
-            },
-          ],
-  }));
+  return {
+    platform: "web",
+    discovered: manifestRead.manifest.screens.map((screen) => ({
+      id: screen.id,
+      title: screen.title,
+      location: screen.urlPattern,
+      depth: screen.kind === "page" && screen.reachedFrom === null ? 0 : 1,
+      replayPath:
+        screen.reachedFrom === null
+          ? []
+          : [
+              {
+                kind: screen.reachedFrom.trigger.role === "link" ? "navigate" : "click",
+                role: screen.reachedFrom.trigger.role,
+                name: screen.reachedFrom.trigger.name,
+                target: screen.examples[0]?.url ?? screen.urlPattern,
+              },
+            ],
+    })),
+  };
+};
+
+/** Computes a Lean-verified `CodeGraphBundle` in memory without modifying disk (safe for read-only MCP queries). */
+export const computeCodeGraphForOutputDir = async (input: {
+  readonly outDir: string;
+  readonly sourceDir: string;
+  readonly engineBinary?: string | undefined;
+}): Promise<CodeGraphBundle> => {
+  const outDir = resolve(input.outDir);
+  const sourceDir = resolve(input.sourceDir);
+
+  const [loaded, allTargets] = await Promise.all([
+    loadDiscoveredStatesFromDir(outDir),
+    extractStaticInventory(sourceDir),
+  ]);
+
+  const targets = filterInventoryForPlatform(allTargets, loaded.platform);
+
+  return linkDiscoveryToSource({
+    sourceDir,
+    targets,
+    discovered: loaded.discovered,
+    excludePaths: [outDir],
+    engineBinary: input.engineBinary,
+  });
 };
 
 /** Links an existing crawl directory (`qa-report.json` or `manifest.json`) to `sourceDir` and writes `code-graph.json`. */
@@ -211,20 +263,7 @@ export const linkOutputDirToSource = async (input: {
   readonly engineBinary?: string | undefined;
 }): Promise<CodeGraphBundle> => {
   const outDir = resolve(input.outDir);
-  const sourceDir = resolve(input.sourceDir);
-
-  const [discovered, targets] = await Promise.all([
-    loadDiscoveredStatesFromDir(outDir),
-    extractStaticInventory(sourceDir),
-  ]);
-
-  const bundle = await linkDiscoveryToSource({
-    sourceDir,
-    targets,
-    discovered,
-    engineBinary: input.engineBinary,
-  });
-
+  const bundle = await computeCodeGraphForOutputDir(input);
   await writeFile(join(outDir, codeGraphFileName), `${JSON.stringify(bundle, null, 2)}\n`);
 
   return bundle;
@@ -240,6 +279,7 @@ export const computeImpactForOutputDir = async (input: {
   readonly outDir: string;
   readonly sourceDir?: string | undefined;
   readonly changedPaths: readonly string[];
+  readonly persist?: boolean | undefined;
   readonly engineBinary?: string | undefined;
 }): Promise<CodeImpactResult> => {
   const outDir = resolve(input.outDir);
@@ -258,11 +298,18 @@ export const computeImpactForOutputDir = async (input: {
         `No code-graph.json in ${outDir} and no --source provided. Run \`flowshot link ${outDir} --source <dir>\` first.`,
       );
 
-    bundle = await linkOutputDirToSource({
-      outDir,
-      sourceDir: resolvedSource,
-      engineBinary: input.engineBinary,
-    });
+    bundle =
+      input.persist === false
+        ? await computeCodeGraphForOutputDir({
+            outDir,
+            sourceDir: resolvedSource,
+            engineBinary: input.engineBinary,
+          })
+        : await linkOutputDirToSource({
+            outDir,
+            sourceDir: resolvedSource,
+            engineBinary: input.engineBinary,
+          });
   }
 
   const impact = await computeImpactWithLeanEngine(
