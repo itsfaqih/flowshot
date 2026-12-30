@@ -38,7 +38,9 @@ const ignoredDirs = new Set([
   ".jj",
   ".next",
   ".svelte-kit",
+  ".astro",
   ".turbo",
+  ".cache",
   "dist",
   "build",
   "target",
@@ -98,7 +100,7 @@ const formatRouteFromSegments = (segments: readonly string[]): string => {
 };
 
 const routeFromNextApp = (rel: string): string | null => {
-  const match = /^(?:src\/)?app\/(?:(.+)\/)?page\.(?:tsx|ts|jsx|js)$/.exec(rel);
+  const match = /(?:^|\/)(?:src\/)?app\/(?:(.+)\/)?page\.(?:tsx|ts|jsx|js)$/.exec(rel);
 
   if (match === null) return null;
   const dir = match[1] ?? "";
@@ -107,12 +109,18 @@ const routeFromNextApp = (rel: string): string | null => {
 };
 
 const routeFromNextPages = (rel: string): string | null => {
-  const match = /^(?:src\/)?pages\/(.+)\.(?:tsx|ts|jsx|js)$/.exec(rel);
+  const match = /(?:^|\/)(?:src\/)?pages\/(.+)\.(?:tsx|ts|jsx|js)$/.exec(rel);
 
   if (match?.[1] === undefined) return null;
   const raw = match[1];
 
-  if (raw.startsWith("api/") || raw.startsWith("_")) return null;
+  // Skip API routes, Next internals, and non-HTML endpoint files (robots.txt.ts, sitemap.xml.ts).
+  if (
+    raw.startsWith("api/") ||
+    raw.startsWith("_") ||
+    /\.(?:txt|xml|json|rss|atom|ico|png|svg|css|js)$/i.test(raw)
+  )
+    return null;
   const segments = raw.split("/");
 
   if (segments.at(-1) === "index") segments.pop();
@@ -121,7 +129,7 @@ const routeFromNextPages = (rel: string): string | null => {
 };
 
 const routeFromSvelteKit = (rel: string): string | null => {
-  const match = /^src\/routes\/(?:(.+)\/)?\+page\.svelte$/.exec(rel);
+  const match = /(?:^|\/)src\/routes\/(?:(.+)\/)?\+page\.svelte$/.exec(rel);
 
   if (match === null) return null;
   const dir = match[1] ?? "";
@@ -129,17 +137,73 @@ const routeFromSvelteKit = (rel: string): string | null => {
   return formatRouteFromSegments(dir === "" ? [] : dir.split("/"));
 };
 
-const routeFromTanStack = (rel: string): string | null => {
-  const match = /^src\/routes\/(.+)\.(?:tsx|ts)$/.exec(rel);
+const routeFromAstro = (rel: string): string | null => {
+  const match = /(?:^|\/)src\/pages\/(.+)\.astro$/.exec(rel);
 
   if (match?.[1] === undefined) return null;
   const raw = match[1];
-  const file = basename(raw, extname(raw));
+  const segments = raw.split("/");
+  const leaf = segments.at(-1) ?? "";
 
-  if (file.startsWith("__") || file.startsWith("_") || raw.includes(".test.")) return null;
-  const segments = raw.split("/").flatMap((part) => (part === "index" ? [] : [part]));
+  if (leaf === "404" || leaf === "500" || segments.some((part) => part.startsWith("_")))
+    return null;
+
+  if (leaf === "index") segments.pop();
 
   return formatRouteFromSegments(segments);
+};
+
+/**
+ * Parses both nested (`src/routes/items/$itemId.tsx`) and flat dot-delimited
+ * (`src/routes/_app.courses.$courseId.tsx`, `src/routes/_signin.sign-in.tsx`, `src/routes/s.$slug.tsx`)
+ * TanStack Router file routes while skipping pure layout files (`__root.tsx`, `_app.tsx`).
+ */
+const routeFromTanStack = (rel: string): string | null => {
+  const match = /(?:^|\/)src\/routes\/(.+)\.(?:tsx|ts)$/.exec(rel);
+
+  if (match?.[1] === undefined) return null;
+  const raw = match[1];
+
+  if (raw.includes(".test.") || raw.includes(".spec.")) return null;
+
+  const dirSegments = raw.split("/");
+  const filePart = dirSegments.pop() ?? "";
+  const dotParts = filePart.split(".");
+
+  // Pure layout files (`__root`, `_app`, `_signin`) have no non-underscore route segment.
+  if (dotParts.every((part) => part.startsWith("_"))) return null;
+
+  const combined = [...dirSegments, ...dotParts].flatMap((part) => {
+    if (part === "" || part === "index" || part.startsWith("_")) return [];
+
+    return [part];
+  });
+
+  return formatRouteFromSegments(combined);
+};
+
+/** Extracts code-defined TanStack Router routes (`createRoute({ ..., path: "/users/$userId" })`). */
+const extractCodeTanStackRoutes = (source: string, relFile: string): StaticTarget[] => {
+  if (!source.includes("createRoute")) return [];
+  const targets: StaticTarget[] = [];
+
+  for (const match of source.matchAll(
+    /createRoute\s*\([\s\S]{0,400}?path\s*:\s*["']([^"']+)["']/gu,
+  )) {
+    const rawPath = match[1];
+
+    if (rawPath === undefined || rawPath === "") continue;
+    const normalized = formatRouteFromSegments(rawPath.split("/").filter((part) => part !== ""));
+
+    targets.push({
+      id: `route:${normalized}`,
+      kind: "route",
+      pattern: normalized,
+      sourceFile: relFile,
+    });
+  }
+
+  return targets;
 };
 
 const extractRuneDemoScenes = (rustSource: string, relFile: string): StaticTarget[] => {
@@ -167,6 +231,13 @@ const extractRuneDemoScenes = (rustSource: string, relFile: string): StaticTarge
   }
 
   return targets;
+};
+
+const screenFromSwift = (rel: string): string | null => {
+  if (!rel.endsWith("Screen.swift")) return null;
+  const stem = basename(rel, extname(rel));
+
+  return stem === "Screen" ? null : stem;
 };
 
 const tryReadDeclarativeInventory = async (sourceDir: string): Promise<StaticTarget[]> => {
@@ -217,9 +288,10 @@ export const readSeedConfig = async (seedPath: string): Promise<SeedConfig> => {
 };
 
 /**
- * Extracts a deterministic static inventory of routes, pages, and native scenes from a local
- * repository (Next.js App/Pages Router, SvelteKit, TanStack Router, Rust/Anomaly Rune
- * `DEMO_SCENES`, `docs/features.map.json`, static HTML entry points, and `flowshot.inventory.json`).
+ * Extracts a deterministic static inventory of routes, pages, and native screens/scenes from a local
+ * repository (Next.js App/Pages Router, SvelteKit, Astro, TanStack Router file & code routes,
+ * Rust/Anomaly Rune `DEMO_SCENES`, `docs/features.map.json`, SwiftUI `*Screen.swift`,
+ * static HTML entry points, and `flowshot.inventory.json`).
  */
 export const extractStaticInventory = async (sourceDir: string): Promise<StaticTarget[]> => {
   const files = await walkFiles(sourceDir);
@@ -247,6 +319,7 @@ export const extractStaticInventory = async (sourceDir: string): Promise<StaticT
       routeFromNextApp(rel) ??
       routeFromNextPages(rel) ??
       routeFromSvelteKit(rel) ??
+      routeFromAstro(rel) ??
       routeFromTanStack(rel);
 
     if (route !== null) {
@@ -259,12 +332,34 @@ export const extractStaticInventory = async (sourceDir: string): Promise<StaticT
       });
     }
 
+    if (/(?:^|\/)router\.(?:tsx|ts)$/.test(rel)) {
+      const code = await readFile(absPath, "utf8");
+      const codeRoutes = extractCodeTanStackRoutes(code, rel);
+
+      if (codeRoutes.length > 0) hasFrameworkWebRoute = true;
+
+      for (const target of codeRoutes) {
+        add(target);
+      }
+    }
+
     if (rel.endsWith("/scenes.rs") || rel === "scenes.rs") {
       const rustSource = await readFile(absPath, "utf8");
 
       for (const scene of extractRuneDemoScenes(rustSource, rel)) {
         add(scene);
       }
+    }
+
+    const swiftScreen = screenFromSwift(rel);
+
+    if (swiftScreen !== null) {
+      add({
+        id: `screen:${swiftScreen}`,
+        kind: "screen",
+        pattern: swiftScreen,
+        sourceFile: rel,
+      });
     }
 
     if (rel === "index.html" || rel === "landing/index.html") {

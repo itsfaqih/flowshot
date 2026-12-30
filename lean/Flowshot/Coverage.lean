@@ -34,6 +34,12 @@ structure CoverageReport where
   checklist : List ChecklistItem
   deriving Repr, BEq, Inhabited
 
+/-- Strip query parameters (e.g. `/sign-in?return_to` -> `/sign-in`) for path matching. -/
+def stripQuery (p : String) : String :=
+  match p.splitOn "?" with
+  | head :: _ => head
+  | [] => p
+
 /-- Normalize a route/location pattern for static-vs-dynamic matching. -/
 def normalizePattern (p : String) : String :=
   let trimmed := p.trimAscii.toString
@@ -46,8 +52,10 @@ def normalizePattern (p : String) : String :=
 def stateMatchesTarget (st : DiscoveredState) (target : StaticTarget) : Bool :=
   let tPat := normalizePattern target.pattern
   let sLoc := normalizePattern st.location
+  let sBase := normalizePattern (stripQuery st.location)
   let sTitle := st.title.trimAscii.toString.toLower
-  sLoc == tPat || (tPat != "/" && sLoc.startsWith (tPat ++ "/")) || st.id == target.id || sTitle == tPat
+  sLoc == tPat || sBase == tPat || (tPat != "/" && sBase.startsWith (tPat ++ "/")) ||
+    st.id == target.id || sTitle == tPat
 
 def matchesAnyState (states : List DiscoveredState) (target : StaticTarget) : Bool :=
   states.any (fun st => stateMatchesTarget st target)
@@ -162,5 +170,13 @@ theorem checklist_covers_all_states (targets : List StaticTarget) (states : List
   unfold auditCoverage
   simp only [List.mem_map]
   exact ⟨s, hs, rfl⟩
+
+/-- Universal query-stripping soundness: whenever a state's query-stripped normalized location
+    matches a static target's normalized pattern, `stateMatchesTarget` returns `true`. -/
+theorem stateMatchesTarget_of_base_eq (st : DiscoveredState) (target : StaticTarget)
+    (h : normalizePattern (stripQuery st.location) = normalizePattern target.pattern) :
+    stateMatchesTarget st target = true := by
+  unfold stateMatchesTarget
+  simp [h]
 
 end Flowshot.Coverage

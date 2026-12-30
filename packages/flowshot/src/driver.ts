@@ -29,6 +29,7 @@ export type DriverSnapshot = {
   readonly title: string;
   readonly tree: readonly AriaNode[];
   readonly actions: readonly EngineAction[];
+  readonly errors?: readonly string[] | undefined;
 };
 
 export type AppDriver = {
@@ -116,6 +117,35 @@ const readInteractiveControls = (elements: Element[]): RawControl[] => {
     return rect.width > 1 && rect.height > 1;
   };
 
+  const isUnoccluded = (clickEl: Element, altEl?: Element | null): boolean => {
+    const rect = clickEl.getBoundingClientRect();
+    const left = Math.max(0, rect.left);
+    const top = Math.max(0, rect.top);
+    const right = Math.min(window.innerWidth, rect.right);
+    const bottom = Math.min(window.innerHeight, rect.bottom);
+
+    if (right - left <= 1 || bottom - top <= 1) return true;
+
+    const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+
+    if (hit === null) return true;
+
+    if (clickEl.contains(hit) || hit.contains(clickEl)) return true;
+
+    if (altEl !== null && altEl !== undefined && (altEl.contains(hit) || hit.contains(altEl)))
+      return true;
+
+    return false;
+  };
+
+  const openModals = [
+    ...document.querySelectorAll(
+      'dialog[open], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+    ),
+  ].filter((modal) => hasVisibleBox(modal));
+
+  const activeModal = openModals.at(-1) ?? null;
+
   const results: RawControl[] = [];
 
   for (const [domIndex, el] of elements.entries()) {
@@ -152,6 +182,7 @@ const readInteractiveControls = (elements: Element[]): RawControl[] => {
     let visible = hasVisibleBox(el);
     let clickLabel: "none" | "ancestor" | "for" = "none";
     let labelText = "";
+    let clickTarget: Element = el;
 
     if (el instanceof HTMLInputElement && (inputType === "radio" || inputType === "checkbox")) {
       const ancestorLabel = el.closest("label");
@@ -163,6 +194,7 @@ const readInteractiveControls = (elements: Element[]): RawControl[] => {
         if (!visible && hasVisibleBox(associatedLabel)) {
           visible = true;
           clickLabel = ancestorLabel !== null ? "ancestor" : "for";
+          clickTarget = associatedLabel;
         }
       }
     } else if (el instanceof HTMLSelectElement) {
@@ -176,6 +208,14 @@ const readInteractiveControls = (elements: Element[]): RawControl[] => {
           labelText = clone.textContent ?? "";
         }
       }
+    }
+
+    if (visible && activeModal !== null && !activeModal.contains(clickTarget)) {
+      visible = false;
+    }
+
+    if (visible && !isUnoccluded(clickTarget, el)) {
+      visible = false;
     }
 
     const labelledBy = (el.getAttribute("aria-labelledby") ?? "")
@@ -242,28 +282,52 @@ const nextFrame = (page: Page): Promise<void> =>
       ),
   );
 
+const isLoadingPlaceholder = (tree: readonly AriaNode[]): boolean => {
+  if (tree.length === 0) return true;
+
+  return tree.every(
+    (node) =>
+      (node.role === "status" || node.role === "progressbar") &&
+      (node.children === undefined || node.children.length === 0) &&
+      (node.text === undefined || /\bloading\b/i.test(node.text)),
+  );
+};
+
 const waitSettled = async (page: Page): Promise<readonly AriaNode[]> => {
+  await page.waitForLoadState("networkidle", { timeout: 2_000 }).catch(() => undefined);
   await page.evaluate(() => document.fonts.ready.then(() => undefined));
   let tree = AriaTree.parse(await page.ariaSnapshotJSON());
   let prev = structureOf(tree);
+  let prevUrl = page.url();
 
-  for (let attempt = 0; attempt < 15; attempt += 1) {
+  for (let attempt = 0; attempt < 25; attempt += 1) {
     await nextFrame(page);
     tree = AriaTree.parse(await page.ariaSnapshotJSON());
     const next = structureOf(tree);
+    const nextUrl = page.url();
 
-    if (next === prev) return tree;
+    if (next === prev && nextUrl === prevUrl && !isLoadingPlaceholder(tree)) return tree;
     prev = next;
+    prevUrl = nextUrl;
   }
 
   return tree;
 };
 
+const fillableControlSelector = [
+  'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="reset"])',
+  "textarea",
+  '[contenteditable="true"]',
+].join(", ");
+
 const applySeededInputs = async (page: Page, seed: SeedConfig | undefined): Promise<void> => {
   if (seed === undefined || seed.formValues.length === 0) return;
 
   for (const field of seed.formValues) {
-    const locator = page.getByLabel(new RegExp(field.match, "i")).first();
+    const locator = page
+      .getByLabel(new RegExp(field.match, "i"))
+      .and(page.locator(fillableControlSelector))
+      .first();
 
     if ((await locator.count()) > 0 && (await locator.isVisible())) {
       await locator.fill(field.value);
@@ -285,17 +349,54 @@ const buildPageDriver = (options: {
   readonly fullPage: boolean;
   readonly exclude: RegExp;
   readonly seed?: SeedConfig | undefined;
+  readonly recreatePage?: (() => Promise<Page>) | undefined;
   readonly onClose: () => Promise<void>;
 }): AppDriver => {
-  const { page, platform, startTarget, fullPage, exclude, seed, onClose } = options;
+  const { platform, startTarget, fullPage, exclude, seed, recreatePage, onClose } = options;
   const startUrl = canonicalize(startTarget, startTarget);
+  let page = options.page;
   const viewport = page.viewportSize() ?? crawlDefaults.viewport;
+  const stepRuntimeErrors: string[] = [];
+
+  const recordRuntimeError = (message: string): void => {
+    if (!stepRuntimeErrors.includes(message)) stepRuntimeErrors.push(message);
+  };
+
+  const attachListeners = (target: Page): void => {
+    target.on("pageerror", (error: Error) => {
+      recordRuntimeError(`Uncaught pageerror: ${error.message}`);
+    });
+
+    target.on("response", (response) => {
+      if (response.status() >= 500) {
+        recordRuntimeError(`HTTP ${response.status()} on ${response.url()}`);
+      }
+    });
+  };
+
+  attachListeners(page);
+
+  const drainRuntimeErrors = (): void => {
+    if (stepRuntimeErrors.length === 0) return;
+    const joined = stepRuntimeErrors.splice(0).join("; ");
+    throw new Error(joined);
+  };
 
   const reset = async (): Promise<void> => {
-    if (startUrl !== null) {
-      await page.goto(startUrl.href, { waitUntil: "load" });
-    } else {
-      await page.reload({ waitUntil: "load" });
+    stepRuntimeErrors.length = 0;
+
+    if (recreatePage !== undefined) {
+      page = await recreatePage();
+      attachListeners(page);
+    }
+
+    const response =
+      startUrl !== null
+        ? await page.goto(startUrl.href, { waitUntil: "load" })
+        : await page.reload({ waitUntil: "load" });
+
+    if (response !== null && response.status() >= 400) {
+      recordRuntimeError(`HTTP ${response.status()} on ${response.url()}`);
     }
 
     await waitSettled(page);
@@ -371,10 +472,14 @@ const buildPageDriver = (options: {
       }
     }
 
-    return { location, url: currentHref, title, tree, actions };
+    const errors = stepRuntimeErrors.length > 0 ? stepRuntimeErrors.splice(0) : undefined;
+
+    return { location, url: currentHref, title, tree, actions, errors };
   };
 
   const perform = async (action: EngineAction): Promise<void> => {
+    stepRuntimeErrors.length = 0;
+
     switch (action.kind) {
       case "navigate": {
         const response = await page.goto(action.target, { waitUntil: "load" });
@@ -382,14 +487,20 @@ const buildPageDriver = (options: {
         if (response !== null && response.status() >= 400)
           throw new Error(`HTTP ${response.status()}`);
         await waitSettled(page);
+        drainRuntimeErrors();
 
         return;
       }
 
       case "fill": {
-        const input = page.getByLabel(action.name, { exact: false }).first();
+        const input = page
+          .getByLabel(action.name, { exact: false })
+          .and(page.locator(fillableControlSelector))
+          .first();
+
         await input.fill(action.value ?? "");
         await waitSettled(page);
+        drainRuntimeErrors();
 
         return;
       }
@@ -415,6 +526,7 @@ const buildPageDriver = (options: {
 
         await candidates.nth(matchDomIndex).selectOption(action.value ?? "", { timeout: 5_000 });
         await waitSettled(page);
+        drainRuntimeErrors();
 
         return;
       }
@@ -453,6 +565,7 @@ const buildPageDriver = (options: {
 
         await targetLocator.click({ timeout: 5_000 });
         await waitSettled(page);
+        drainRuntimeErrors();
       }
     }
   };
@@ -494,17 +607,53 @@ export const createPlaywrightWebDriver = async (
   const start = canonicalize(options.startUrl, options.startUrl);
 
   if (start === null) throw new Error(`Not an http(s) URL: ${options.startUrl}`);
-  const page = await context.newPage();
-  await page.emulateMedia({ reducedMotion: options.reducedMotion ?? "reduce" });
+  const reducedMotion = options.reducedMotion ?? "reduce";
+  const browser = context.browser();
+  const initialPage = await context.newPage();
+  const viewport = initialPage.viewportSize() ?? crawlDefaults.viewport;
+  await initialPage.emulateMedia({ reducedMotion });
+
+  let workingContext: BrowserContext | null = null;
+  let currentPage: Page = initialPage;
+
+  let recreatePage: (() => Promise<Page>) | undefined;
+
+  if (browser !== null) {
+    const initialStorageState = await context.storageState();
+
+    recreatePage = async (): Promise<Page> => {
+      if (workingContext !== null) {
+        await workingContext.close();
+      } else if (!initialPage.isClosed()) {
+        await initialPage.close();
+      }
+
+      workingContext = await browser.newContext({
+        viewport,
+        storageState: initialStorageState,
+        reducedMotion,
+      });
+      currentPage = await workingContext.newPage();
+
+      return currentPage;
+    };
+  }
 
   return buildPageDriver({
     platform: "web",
-    page,
+    page: initialPage,
     startTarget: start.href,
     fullPage: options.fullPage ?? crawlDefaults.fullPage,
     exclude: options.exclude ?? crawlDefaults.exclude,
     seed: options.seed,
-    onClose: () => page.close(),
+    recreatePage,
+    onClose: async () => {
+      if (workingContext !== null) {
+        await workingContext.close();
+      } else if (!currentPage.isClosed()) {
+        await currentPage.close();
+      }
+    },
   });
 };
 

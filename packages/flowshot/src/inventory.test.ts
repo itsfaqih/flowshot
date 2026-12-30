@@ -202,4 +202,64 @@ describe("extractStaticInventory", () => {
       "scene:settings",
     ]);
   });
+
+  test("extracts monorepo TanStack flat dot routes, code-defined createRoute, Astro pages, and SwiftUI screens while skipping non-HTML endpoints", async () => {
+    const dir = await makeTempDir();
+    // TanStack Router flat dot-delimited file routes (monorepo path)
+    await write(dir, "apps/web/src/routes/__root.tsx");
+    await write(dir, "apps/web/src/routes/_app.tsx");
+    await write(dir, "apps/web/src/routes/_signin.tsx");
+    await write(dir, "apps/web/src/routes/index.tsx");
+    await write(dir, "apps/web/src/routes/_app.courses.index.tsx");
+    await write(dir, "apps/web/src/routes/_app.courses.$courseId.tsx");
+    await write(dir, "apps/web/src/routes/_signin.sign-in.tsx");
+    await write(dir, "apps/web/src/routes/s.$slug.tsx");
+    // Code-defined TanStack Router
+    await write(
+      dir,
+      "apps/admin/src/router.tsx",
+      `const users = createRoute({ getParentRoute: () => root, path: "/users" });
+const user = createRoute({ getParentRoute: () => root, path: "/users/$userId" });
+const reports = createRoute({ getParentRoute: () => root, path: "/reports" });`,
+    );
+    // Astro pages + non-HTML endpoints
+    await write(dir, "apps/landing/src/pages/privacy.astro", "<main />");
+    await write(dir, "apps/landing/src/pages/id/terms.astro", "<main />");
+    await write(dir, "apps/landing/src/pages/404.astro", "<main />");
+    await write(dir, "apps/landing/src/pages/robots.txt.ts", "export function GET() {}");
+    await write(dir, "apps/landing/src/pages/sitemap.xml.ts", "export function GET() {}");
+    // SwiftUI screens
+    await write(
+      dir,
+      "apps/ios/UI/Sources/FLScreens/CoursesScreen.swift",
+      "struct CoursesScreen {}",
+    );
+    await write(dir, "apps/ios/UI/Sources/FLPlayer/PlayerScreen.swift", "struct PlayerScreen {}");
+
+    const all = await extractStaticInventory(dir);
+    const ids = all.map((t) => t.id);
+
+    expect(ids).toEqual([
+      "route:/",
+      "route:/courses",
+      "route:/courses/:id",
+      "route:/id/terms",
+      "route:/privacy",
+      "route:/reports",
+      "route:/s/:id",
+      "route:/sign-in",
+      "route:/users",
+      "route:/users/:id",
+      "screen:CoursesScreen",
+      "screen:PlayerScreen",
+    ]);
+
+    expect(filterInventoryForPlatform(all, "mobile").map((t) => t.id)).toEqual([
+      "screen:CoursesScreen",
+      "screen:PlayerScreen",
+    ]);
+    expect(filterInventoryForPlatform(all, "web").map((t) => t.id)).not.toContain(
+      "screen:CoursesScreen",
+    );
+  });
 });

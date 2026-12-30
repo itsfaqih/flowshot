@@ -271,4 +271,60 @@ describe("Lean 4 flowshot-engine", () => {
     expect(report.coveredTargets.map((t) => t.id)).toEqual(["scene:board"]);
     expect(report.uncoveredTargets).toEqual([]);
   });
+
+  test("distinguishes middle selected options in 4-item tablist and radiogroup and strips query strings in coverage audit", async () => {
+    const tab1 = await fingerprintWithLeanEngine([
+      {
+        role: "tablist",
+        children: [
+          { role: "tab" },
+          { role: "tab", selected: true },
+          { role: "tab" },
+          { role: "tab" },
+        ],
+      },
+    ]);
+
+    const tab2 = await fingerprintWithLeanEngine([
+      {
+        role: "tablist",
+        children: [
+          { role: "tab" },
+          { role: "tab" },
+          { role: "tab", selected: true },
+          { role: "tab" },
+        ],
+      },
+    ]);
+
+    expect(tab1).toBe("tablist(tab,tab[selected],tab,tab)");
+    expect(tab2).toBe("tablist(tab,tab,tab[selected],tab)");
+    expect(tab1).not.toBe(tab2);
+
+    const report = await auditWithLeanEngine({
+      targets: [
+        {
+          id: "route:/sign-in",
+          kind: "route",
+          pattern: "/sign-in",
+          sourceFile: "src/routes/_signin.sign-in.tsx",
+        },
+      ],
+      discovered: [
+        {
+          id: "s0",
+          title: "Sign in",
+          location: "/sign-in?return_to",
+          depth: 0,
+          replayPath: [],
+        },
+      ],
+      transitions: [],
+      budgetExhausted: false,
+    });
+
+    expect(report.complete).toBe(true);
+    expect(report.coveredTargets.map((t) => t.id)).toEqual(["route:/sign-in"]);
+    expect(report.uncoveredTargets).toEqual([]);
+  });
 });

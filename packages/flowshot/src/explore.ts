@@ -193,6 +193,28 @@ export const exploreApp = async (
       depth: 0,
     });
 
+    const initialErrors: EngineExploreError[] = [];
+
+    if (startSnap.errors !== undefined && startSnap.errors.length > 0) {
+      const startAction: EngineAction = {
+        kind: "navigate",
+        role: "document",
+        name: startSnap.location,
+        target: startSnap.url,
+      };
+
+      for (const message of startSnap.errors) {
+        const errMessage = firstLine(message);
+        initialErrors.push({ fromState: startId, action: startAction, message: errMessage });
+        options.onEvent?.({
+          kind: "error",
+          fromState: startId,
+          action: startAction,
+          message: errMessage,
+        });
+      }
+    }
+
     await session.observeStart({
       stateId: startId,
       title: startSnap.title,
@@ -332,7 +354,9 @@ export const exploreApp = async (
       ];
     });
 
-    const manifestErrors: CrawlError[] = donePayload.errors.map((err) => ({
+    const allErrors: EngineExploreError[] = [...initialErrors, ...donePayload.errors];
+
+    const manifestErrors: CrawlError[] = allErrors.map((err) => ({
       url: `${err.fromState} (${err.action.role} "${err.action.name}")`,
       message: err.message,
     }));
@@ -365,13 +389,13 @@ export const exploreApp = async (
         discoveredStates: donePayload.discovered.length,
         transitions: donePayload.transitions.length,
         stepsExecuted: donePayload.stepsExecuted,
-        errors: donePayload.errors.length,
+        errors: allErrors.length,
         budgetExhausted: donePayload.budgetExhausted,
         durationMs,
       },
       discovered: [...donePayload.discovered],
       transitions: [...donePayload.transitions],
-      errors: [...donePayload.errors],
+      errors: allErrors,
       coverage,
     };
 

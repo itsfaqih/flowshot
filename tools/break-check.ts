@@ -408,6 +408,42 @@ const breaks: readonly Break[] = [
     testFile: "packages/flowshot/src/explore.int.test.ts",
     testName: "skips inert/aria-hidden controls",
   },
+  {
+    name: "waitSettled settles prematurely on a Loading status placeholder",
+    file: "packages/flowshot/src/driver.ts",
+    find: "if (next === prev && nextUrl === prevUrl && !isLoadingPlaceholder(tree)) return tree;",
+    replace: "if (next === prev && nextUrl === prevUrl) return tree;",
+    project: "integration",
+    testFile: "packages/flowshot/src/explore.int.test.ts",
+    testName: "waits past async loading spinner redirects",
+  },
+  {
+    name: "readInteractiveControls clicks controls occluded by a floating menu",
+    file: "packages/flowshot/src/driver.ts",
+    find: "if (visible && !isUnoccluded(clickTarget, el)) {",
+    replace: "if (false && visible && !isUnoccluded(clickTarget, el)) {",
+    project: "integration",
+    testFile: "packages/flowshot/src/explore.int.test.ts",
+    testName: "waits past async loading spinner redirects",
+  },
+  {
+    name: "exploreApp drops initial HTTP 500 start-page errors",
+    file: "packages/flowshot/src/explore.ts",
+    find: "const allErrors: EngineExploreError[] = [...initialErrors, ...donePayload.errors];",
+    replace: "const allErrors: EngineExploreError[] = [...donePayload.errors];",
+    project: "integration",
+    testFile: "packages/flowshot/src/explore.int.test.ts",
+    testName: "surfaces initial HTTP 500 responses",
+  },
+  {
+    name: "static inventory skips TanStack flat dot-delimited file routes",
+    file: "packages/flowshot/src/inventory.ts",
+    find: 'const dotParts = filePart.split(".");',
+    replace: "const dotParts = [filePart];",
+    project: "unit",
+    testFile: "packages/flowshot/src/inventory.test.ts",
+    testName: "extracts monorepo TanStack flat dot routes",
+  },
 ];
 
 const root = resolve(import.meta.dirname, "..");

@@ -13,10 +13,16 @@ inductive A11yNode where
 def dataOnlyRoles : List String := ["text", "img"]
 
 /-- Collection roles whose repeated children collapse into a canonical sorted set.
-    Note: `radiogroup` and `tablist` are intentionally excluded because changing which
-    radio/tab option is selected must remain structurally distinguishable. -/
+    Note: `radiogroup` and `tablist` are handled in `orderedChoiceRoles` instead because
+    changing which radio/tab option is selected must remain structurally distinguishable. -/
 def collectionRoles : List String :=
   ["list", "listbox", "table", "rowgroup", "grid", "treegrid", "tree", "feed", "menu"]
+
+/-- Ordered choice containers whose children must keep exact positional identity
+    (neither sorted-deduped nor run-collapsed) so selecting option `i` vs option `j`
+    in a 4+ item `tablist` or `radiogroup` always produces distinct state fingerprints. -/
+def orderedChoiceRoles : List String :=
+  ["tablist", "radiogroup"]
 
 /-- Collapse consecutive equal elements so varying sibling counts share a template key. -/
 def collapseRuns : List String → List String
@@ -172,6 +178,7 @@ mutual
         let childKeys := layoutChildren children
         let kept :=
           if collectionRoles.contains role then dedupSorted childKeys
+          else if orderedChoiceRoles.contains role then childKeys
           else collapseRuns childKeys
         let lvl := match level with | none => "" | some n => "@" ++ toString n
         let st := formatStates states
@@ -213,6 +220,36 @@ theorem radiogroup_selection_distinguished :
       [ .node "radio" none ["checked"] [], .node "radio" none [] [] ]) ≠
     skeletonOf (.node "radiogroup" none []
       [ .node "radio" none [] [], .node "radio" none ["checked"] [] ]) := by
+  decide
+
+/-- Selecting middle tab 1 vs middle tab 2 in a 4-tab `tablist` yields distinct fingerprints
+    (preventing `collapseRuns` from collapsing both to `tab,tab[selected],tab`). -/
+theorem tablist_middle_options_distinguished :
+    skeletonOf (.node "tablist" none []
+      [ .node "tab" none [] []
+      , .node "tab" none ["selected"] []
+      , .node "tab" none [] []
+      , .node "tab" none [] [] ]) ≠
+    skeletonOf (.node "tablist" none []
+      [ .node "tab" none [] []
+      , .node "tab" none [] []
+      , .node "tab" none ["selected"] []
+      , .node "tab" none [] [] ]) := by
+  decide
+
+/-- Selecting middle radio 1 vs middle radio 2 in a 4-option `radiogroup` yields distinct
+    fingerprints. -/
+theorem radiogroup_middle_options_distinguished :
+    skeletonOf (.node "radiogroup" none []
+      [ .node "radio" none [] []
+      , .node "radio" none ["checked"] []
+      , .node "radio" none [] []
+      , .node "radio" none [] [] ]) ≠
+    skeletonOf (.node "radiogroup" none []
+      [ .node "radio" none [] []
+      , .node "radio" none [] []
+      , .node "radio" none ["checked"] []
+      , .node "radio" none [] [] ]) := by
   decide
 
 end Flowshot.Tree

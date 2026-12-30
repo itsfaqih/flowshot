@@ -9,6 +9,8 @@ import Flowshot
 #print axioms Flowshot.Tree.structureOf_deterministic
 #print axioms Flowshot.Tree.skeletonOf_state_distinguishes_flag
 #print axioms Flowshot.Tree.radiogroup_selection_distinguished
+#print axioms Flowshot.Tree.tablist_middle_options_distinguished
+#print axioms Flowshot.Tree.radiogroup_middle_options_distinguished
 #print axioms Flowshot.Graph.canonicalizeActions_mem_iff
 #print axioms Flowshot.Graph.canonicalizeActions_safe
 #print axioms Flowshot.Graph.bfs_replay_sound
@@ -21,3 +23,4 @@ import Flowshot
 #print axioms Flowshot.Coverage.coverage_exact_count
 #print axioms Flowshot.Coverage.zero_missed_iff
 #print axioms Flowshot.Coverage.checklist_covers_all_states
+#print axioms Flowshot.Coverage.stateMatchesTarget_of_base_eq

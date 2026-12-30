@@ -465,4 +465,178 @@ if (snapPath) fs.writeFileSync(snapPath, Buffer.from("${tinyPngBase64}", "base64
       await driver.close();
     }
   });
+
+  test("waits past async loading spinner redirects, isolates localStorage across BFS branches, skips menu-occluded buttons, and targets only fillable controls for seeded inputs", async () => {
+    const landingHtml = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Loading</title></head>
+<body>
+  <div role="status">Loading</div>
+  <script>
+    setTimeout(() => { window.location.replace('/sign-in?return_to=%2Fcourses'); }, 700);
+  </script>
+</body>
+</html>`;
+
+    const signInHtml = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Sign in</title>
+<style>
+  body { margin: 0; font-family: sans-serif; }
+  .sidebar { position: fixed; left: 0; top: 0; width: 200px; padding: 16px; }
+  .sidebar button { display: block; width: 160px; height: 40px; margin-bottom: 8px; }
+  .menu-popup { position: fixed; left: 0; top: 0; width: 220px; height: 140px; background: white; z-index: 20; }
+  main { margin-left: 240px; padding: 16px; }
+</style>
+</head>
+<body>
+  <aside class="sidebar">
+    <button type="button" id="theme-btn">Switch to dark</button>
+    <button type="button" id="shortcuts-btn">Shortcuts</button>
+    <button type="button" id="account-btn">Account</button>
+    <div id="account-menu" class="menu-popup" role="menu" hidden>
+      <button type="button" role="menuitem" id="item-profile">Your account</button>
+    </div>
+  </aside>
+  <main>
+    <h1>Sign in</h1>
+    <form id="login-form">
+      <label for="pw">Password</label>
+      <input id="pw" name="password" type="password">
+      <button type="button" aria-label="Show password" id="toggle-pw">Show</button>
+      <button type="submit" id="submit-btn">Continue</button>
+    </form>
+    <div id="result"></div>
+  </main>
+  <script>
+    const themeBtn = document.getElementById('theme-btn');
+    const syncTheme = () => {
+      const dark = localStorage.getItem('dark') === '1';
+      themeBtn.textContent = dark ? 'Switch to light' : 'Switch to dark';
+      themeBtn.setAttribute('aria-pressed', String(dark));
+    };
+    syncTheme();
+    themeBtn.addEventListener('click', () => {
+      localStorage.setItem('dark', localStorage.getItem('dark') === '1' ? '0' : '1');
+      syncTheme();
+    });
+    document.getElementById('shortcuts-btn').addEventListener('click', () => {
+      document.getElementById('result').innerHTML = '<section><h2>Shortcuts</h2></section>';
+    });
+    document.getElementById('account-btn').addEventListener('click', () => {
+      document.getElementById('account-menu').hidden = false;
+    });
+    document.getElementById('item-profile').addEventListener('click', () => {
+      document.getElementById('result').innerHTML = '<article><h2>Profile</h2></article>';
+    });
+    document.getElementById('login-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const val = document.getElementById('pw').value;
+      document.getElementById('result').innerHTML = val ? '<aside><h3>Signed in</h3></aside>' : '<p role="alert">Missing</p>';
+    });
+  </script>
+</body>
+</html>`;
+
+    const server = createServer((req, res) => {
+      const pathname = new URL(req.url ?? "/", "http://local").pathname;
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(pathname === "/sign-in" ? signInHtml : landingHtml);
+    });
+
+    const url = await listen(server, 0, "127.0.0.1");
+    const outDir = await makeTempDir("flowshot-spa-resilience-");
+
+    try {
+      const { report } = await exploreSite({
+        startUrl: url,
+        outDir,
+        maxDepth: 2,
+        maxStates: 20,
+        maxSteps: 30,
+        seed: {
+          formValues: [{ match: "password", value: "s3cret" }],
+          extraUrls: [],
+          targets: [
+            {
+              id: "route:/sign-in",
+              kind: "route",
+              pattern: "/sign-in",
+              sourceFile: "src/routes/_signin.sign-in.tsx",
+            },
+          ],
+        },
+      });
+
+      // Zero errors: no timeout on menu-occluded Shortcuts/Switch to dark, no leaked localStorage, no Show password clash
+      expect(report.errors).toEqual([]);
+      // Settled past Loading spinner onto /sign-in?return_to and matched static /sign-in route
+      expect(report.discovered[0]?.location).toBe("/sign-in?return_to");
+      expect(report.coverage.complete).toBe(true);
+      // Reached menuitem inside Account menu cleanly at depth 2
+      const replayPaths = report.discovered.map((s) => s.replayPath.map((a) => a.name));
+      expect(replayPaths).toContainEqual(["Account", "Your account"]);
+      // Never tried to click occluded Shortcuts while Account menu was open
+
+      const fromAccount = report.transitions.filter(
+        (tr) =>
+          tr.fromState === report.discovered.find((s) => s.replayPath[0]?.name === "Account")?.id,
+      );
+
+      expect(fromAccount.map((tr) => tr.action.name)).not.toContain("Shortcuts");
+    } finally {
+      await closeServer(server);
+    }
+  });
+
+  test("surfaces initial HTTP 500 responses and click-triggered uncaught pageerror in qa-report errors", async () => {
+    const server500 = createServer((_req, res) => {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ code: "internal", message: "boom" }));
+    });
+
+    const serverCrash = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html><html><head><title>Crash</title></head><body>
+        <button type="button" id="boom">Trigger crash</button>
+        <script>
+          document.getElementById('boom').addEventListener('click', () => {
+            setTimeout(() => { throw new Error('Exploded on click'); }, 0);
+          });
+        </script>
+      </body></html>`);
+    });
+
+    const url500 = await listen(server500, 0, "127.0.0.1");
+    const urlCrash = await listen(serverCrash, 0, "127.0.0.1");
+    const out500 = await makeTempDir("flowshot-500-");
+    const outCrash = await makeTempDir("flowshot-crash-");
+
+    try {
+      const res500 = await exploreSite({
+        startUrl: url500,
+        outDir: out500,
+        maxDepth: 1,
+        maxStates: 5,
+        maxSteps: 5,
+      });
+
+      expect(res500.report.stats.errors).toBeGreaterThanOrEqual(1);
+      expect(res500.report.errors[0]?.message).toMatch(/HTTP 500/);
+
+      const resCrash = await exploreSite({
+        startUrl: urlCrash,
+        outDir: outCrash,
+        maxDepth: 1,
+        maxStates: 5,
+        maxSteps: 5,
+      });
+
+      expect(resCrash.report.stats.errors).toBe(1);
+      expect(resCrash.report.errors[0]?.message).toMatch(/Uncaught pageerror: Exploded on click/);
+    } finally {
+      await closeServer(server500);
+      await closeServer(serverCrash);
+    }
+  });
 });
