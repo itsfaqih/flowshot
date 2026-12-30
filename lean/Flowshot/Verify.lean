@@ -7,6 +7,8 @@ import Flowshot
 #print axioms Flowshot.Tree.collapseRuns_mem_iff
 #print axioms Flowshot.Tree.dedupSorted_mem_iff
 #print axioms Flowshot.Tree.structureOf_deterministic
+#print axioms Flowshot.Tree.skeletonOf_state_distinguishes_flag
+#print axioms Flowshot.Tree.radiogroup_selection_distinguished
 #print axioms Flowshot.Graph.canonicalizeActions_mem_iff
 #print axioms Flowshot.Graph.canonicalizeActions_safe
 #print axioms Flowshot.Graph.bfs_replay_sound

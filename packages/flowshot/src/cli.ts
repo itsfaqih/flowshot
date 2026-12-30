@@ -5,7 +5,12 @@ import { z } from "zod";
 import pkg from "../package.json" with { type: "json" };
 import type { BrowserSource } from "./browser.ts";
 import { crawlDefaults, type CrawlEvent } from "./crawl.ts";
-import { PlatformKind, createExternalCliDriver, createPlaywrightElectronDriver } from "./driver.ts";
+import {
+  PlatformKind,
+  createExternalCliDriver,
+  createPlaywrightElectronDriver,
+  createRuneDesktopDriver,
+} from "./driver.ts";
 import { describeQaReport, exploreApp, readQaReport, type ExploreEvent } from "./explore.ts";
 import { crawlSite, exploreSite } from "./index.ts";
 import { extractStaticInventory, readSeedConfig } from "./inventory.ts";
@@ -48,6 +53,11 @@ Explore options (Lean 4 verified state-graph engine):
       --driver-cmd <cmd>      External driver binary for mobile (agent-device/Appium) or desktop (macOS AX)
       --driver-arg <arg>      Argument passed to --driver-cmd (repeatable)
       --electron-bin <path>   Electron binary path (for --platform electron)
+      --rune-bin <path>       Anomaly Rune desktop binary path (for --platform desktop)
+      --scene <name>          Rune demo scene to start from (for --rune-bin)
+      --theme <dark|light>    Rune theme (default: dark)
+      --size <WxH>            Rune viewport size (default: 1280x800)
+      --realtime              Run Rune binary in --realtime live sidecar mode
       --engine-bin <path>     Override path to Lean 4 flowshot-engine binary
 
 Audit options:
@@ -93,6 +103,11 @@ const ExploreArgs = z.object({
   "driver-cmd": z.string().optional(),
   "driver-arg": z.array(z.string()).default([]),
   "electron-bin": z.string().optional(),
+  "rune-bin": z.string().optional(),
+  scene: z.string().optional(),
+  theme: z.enum(["dark", "light"]).optional(),
+  size: z.string().optional(),
+  realtime: z.boolean().default(false),
   "engine-bin": z.string().optional(),
   "viewport-only": z.boolean().default(false),
   "storage-state": z.string().optional(),
@@ -195,7 +210,30 @@ const runExplore = async (args: z.infer<typeof ExploreArgs>): Promise<void> => {
 
   let result;
 
-  if (args["driver-cmd"] !== undefined) {
+  if (args["rune-bin"] !== undefined) {
+    const driver = await createRuneDesktopDriver({
+      binary: resolve(args["rune-bin"]),
+      scene: args.scene ?? (args.target === args["rune-bin"] ? undefined : args.target),
+      theme: args.theme,
+      size: args.size,
+      realtime: args.realtime,
+    });
+
+    try {
+      result = await exploreApp(driver, {
+        outDir,
+        maxStates: args["max-states"],
+        maxDepth: args["max-depth"],
+        maxSteps: args["max-steps"],
+        sourceDir,
+        seed,
+        engineBinary: args["engine-bin"],
+        onEvent,
+      });
+    } finally {
+      await driver.close();
+    }
+  } else if (args["driver-cmd"] !== undefined) {
     const driver = createExternalCliDriver({
       platform: args.platform,
       startTarget: args.target,
@@ -305,6 +343,11 @@ const main = async (argv: readonly string[]): Promise<void> => {
       "driver-cmd": { type: "string" },
       "driver-arg": { type: "string", multiple: true },
       "electron-bin": { type: "string" },
+      "rune-bin": { type: "string" },
+      scene: { type: "string" },
+      theme: { type: "string" },
+      size: { type: "string" },
+      realtime: { type: "boolean" },
       "engine-bin": { type: "string" },
       port: { type: "string", short: "p" },
       host: { type: "string" },

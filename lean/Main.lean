@@ -51,28 +51,35 @@ private partial def runSessionLoop (session : InteractiveSession) : IO UInt32 :=
                 pure 0
 
 private def runSelfTest : IO UInt32 := do
-  -- 1. Tree fingerprinting collapses repeated siblings & drops data-only roles
+  -- 1. Tree fingerprinting collapses repeated siblings, drops data-only roles,
+  --    and distinguishes interactive state flags & live-region content.
   let tree1 : List A11yNode :=
-    [ .node "main" none
-        [ .node "heading" (some 1) [.node "text" none []]
-        , .node "list" none
-            [ .node "listitem" none [.node "text" none []]
-            , .node "listitem" none [.node "text" none []]
+    [ .node "main" none []
+        [ .node "heading" (some 1) [] [.node "text" none [] []]
+        , .node "list" none []
+            [ .node "listitem" none [] [.node "text" none [] []]
+            , .node "listitem" none [] [.node "text" none [] []]
             ]
         ]
     ]
   let tree2 : List A11yNode :=
-    [ .node "main" none
-        [ .node "heading" (some 1) [.node "text" none []]
-        , .node "list" none
-            [ .node "listitem" none [.node "img" none []]
-            , .node "listitem" none [.node "text" none []]
-            , .node "listitem" none [.node "text" none []]
+    [ .node "main" none []
+        [ .node "heading" (some 1) [] [.node "text" none [] []]
+        , .node "list" none []
+            [ .node "listitem" none [] [.node "img" none [] []]
+            , .node "listitem" none [] [.node "text" none [] []]
+            , .node "listitem" none [] [.node "text" none [] []]
             ]
         ]
     ]
   if structureOf tree1 != structureOf tree2 then
     IO.eprintln s!"self-test failed: structure mismatch {structureOf tree1} vs {structureOf tree2}"
+    return 1
+
+  let btnIdle : List A11yNode := [ .node "button" none [] [] ]
+  let btnPressed : List A11yNode := [ .node "button" none ["pressed"] [] ]
+  if structureOf btnIdle == structureOf btnPressed then
+    IO.eprintln "self-test failed: pressed button collapsed with idle button"
     return 1
 
   -- 2. Bounded BFS discovers cyclic graph completely and blocks destructive actions

@@ -213,4 +213,62 @@ describe("Lean 4 flowshot-engine", () => {
       LeanEngineSession.start({}, "/nonexistent/flowshot-engine-binary"),
     ).rejects.toThrow(/spawn error|exited unexpectedly/i);
   });
+
+  test("distinguishes interactive ARIA state flags, live status text, and radiogroup selection order", async () => {
+    const idleBtn = await fingerprintWithLeanEngine([{ role: "button" }]);
+    const pressedBtn = await fingerprintWithLeanEngine([{ role: "button", pressed: true }]);
+    expect(idleBtn).toBe("button");
+    expect(pressedBtn).toBe("button[pressed]");
+    expect(pressedBtn).not.toBe(idleBtn);
+
+    const emptyStatus = await fingerprintWithLeanEngine([{ role: "status" }]);
+
+    const filledStatus = await fingerprintWithLeanEngine([
+      { role: "status", text: "The Mac download is not ready yet." },
+    ]);
+
+    expect(emptyStatus).toBe("status");
+    expect(filledStatus).toBe("status[nonempty]");
+
+    const radioFirst = await fingerprintWithLeanEngine([
+      {
+        role: "radiogroup",
+        children: [{ role: "radio", checked: true }, { role: "radio" }],
+      },
+    ]);
+
+    const radioSecond = await fingerprintWithLeanEngine([
+      {
+        role: "radiogroup",
+        children: [{ role: "radio" }, { role: "radio", checked: true }],
+      },
+    ]);
+
+    expect(radioFirst).toBe("radiogroup(radio[checked],radio)");
+    expect(radioSecond).toBe("radiogroup(radio,radio[checked])");
+    expect(radioFirst).not.toBe(radioSecond);
+  });
+
+  test("matches scene prefix locations in standalone coverage audit", async () => {
+    const report = await auditWithLeanEngine({
+      targets: [
+        { id: "scene:board", kind: "scene", pattern: "board", sourceFile: "desktop/src/scenes.rs" },
+      ],
+      discovered: [
+        {
+          id: "s0",
+          title: "board/hq-board-tab-All",
+          location: "board/hq-board-tab-All",
+          depth: 0,
+          replayPath: [],
+        },
+      ],
+      transitions: [],
+      budgetExhausted: false,
+    });
+
+    expect(report.complete).toBe(true);
+    expect(report.coveredTargets.map((t) => t.id)).toEqual(["scene:board"]);
+    expect(report.uncoveredTargets).toEqual([]);
+  });
 });

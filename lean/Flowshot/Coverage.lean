@@ -47,7 +47,7 @@ def stateMatchesTarget (st : DiscoveredState) (target : StaticTarget) : Bool :=
   let tPat := normalizePattern target.pattern
   let sLoc := normalizePattern st.location
   let sTitle := st.title.trimAscii.toString.toLower
-  sLoc == tPat || st.id == target.id || sTitle == tPat
+  sLoc == tPat || (tPat != "/" && sLoc.startsWith (tPat ++ "/")) || st.id == target.id || sTitle == tPat
 
 def matchesAnyState (states : List DiscoveredState) (target : StaticTarget) : Bool :=
   states.any (fun st => stateMatchesTarget st target)

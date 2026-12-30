@@ -18,11 +18,18 @@ export {
   createExternalCliDriver,
   createPlaywrightElectronDriver,
   createPlaywrightWebDriver,
+  createRuneDesktopDriver,
+  listRuneScenes,
+  runeTreeToA11yTree,
+  runeTreeToActions,
   type AppDriver,
   type DriverSnapshot,
   type ExternalCliDriverOptions,
   type PlaywrightElectronDriverOptions,
   type PlaywrightWebDriverOptions,
+  type RuneDesktopDriverOptions,
+  type RuneElement,
+  type RuneTreeDump,
 } from "./driver.ts";
 
 export {
@@ -37,7 +44,13 @@ export {
   type QaReportRead,
 } from "./explore.ts";
 
-export { SeedConfig, SeedFieldValue, extractStaticInventory, readSeedConfig } from "./inventory.ts";
+export {
+  SeedConfig,
+  SeedFieldValue,
+  extractStaticInventory,
+  filterInventoryForPlatform,
+  readSeedConfig,
+} from "./inventory.ts";
 
 export {
   ChecklistItem,

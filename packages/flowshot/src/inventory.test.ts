@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vite-plus/test";
-import { extractStaticInventory, readSeedConfig } from "./inventory.ts";
+import { extractStaticInventory, filterInventoryForPlatform, readSeedConfig } from "./inventory.ts";
 
 const tempDirs: string[] = [];
 
@@ -144,5 +144,62 @@ describe("extractStaticInventory", () => {
         },
       ],
     });
+  });
+
+  test("extracts Rust/Rune DEMO_SCENES, docs/features.map.json, and static HTML landing pages, and filters by platform", async () => {
+    const dir = await makeTempDir();
+    await write(dir, "landing/index.html", "<!doctype html><html><body>Hi</body></html>");
+    await write(
+      dir,
+      "docs/features.map.json",
+      JSON.stringify({
+        version: 1,
+        features: [
+          {
+            slug: "board",
+            desktopScenes: ["board", "decision"],
+            sidecarRoutes: ["/api/board"],
+          },
+        ],
+      }),
+    );
+    await write(
+      dir,
+      "desktop/src/scenes.rs",
+      `const DEMO_SCENES: &[DemoScene] = &[
+    ("board", demo_board),
+    (
+        "settings",
+        demo_settings,
+    ),
+];
+`,
+    );
+
+    const all = await extractStaticInventory(dir);
+
+    expect(all).toEqual([
+      { id: "page:/", kind: "page", pattern: "/", sourceFile: "landing/index.html" },
+      { id: "scene:board", kind: "scene", pattern: "board", sourceFile: "docs/features.map.json" },
+      {
+        id: "scene:decision",
+        kind: "scene",
+        pattern: "decision",
+        sourceFile: "docs/features.map.json",
+      },
+      {
+        id: "scene:settings",
+        kind: "scene",
+        pattern: "settings",
+        sourceFile: "desktop/src/scenes.rs",
+      },
+    ]);
+
+    expect(filterInventoryForPlatform(all, "web").map((t) => t.id)).toEqual(["page:/"]);
+    expect(filterInventoryForPlatform(all, "desktop").map((t) => t.id)).toEqual([
+      "scene:board",
+      "scene:decision",
+      "scene:settings",
+    ]);
   });
 });

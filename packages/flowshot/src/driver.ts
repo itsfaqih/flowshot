@@ -1,6 +1,9 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { writeFile } from "node:fs/promises";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface, type Interface } from "node:readline";
+import { promisify } from "node:util";
 import {
   _electron as electron,
   type BrowserContext,
@@ -13,6 +16,8 @@ import { AriaTree, structureOf, type AriaNode } from "./fingerprint.ts";
 import type { SeedConfig } from "./inventory.ts";
 import { EngineAction } from "./lean-engine.ts";
 import { canonicalize, formatPattern, patternOf } from "./url-pattern.ts";
+
+const execFileAsync = promisify(execFile);
 
 export const PlatformKind = z.enum(["web", "electron", "mobile", "desktop"]);
 
@@ -33,33 +38,46 @@ export type AppDriver = {
   readonly reset: () => Promise<void>;
   readonly snapshot: () => Promise<DriverSnapshot>;
   readonly perform: (action: EngineAction) => Promise<void>;
+  /** Optional atomic replay+act fast path (used by headless native drivers like Anomaly Rune). */
+  readonly runPath?: (
+    replayPath: readonly EngineAction[],
+    action: EngineAction,
+  ) => Promise<DriverSnapshot>;
   readonly screenshot: (filePath: string) => Promise<void>;
   readonly close: () => Promise<void>;
 };
 
 type RawControl = {
-  readonly kind: "navigate" | "click" | "fill";
+  readonly domIndex: number;
+  readonly kind: "navigate" | "click" | "select";
   readonly role: string;
   readonly name: string;
   readonly target: string;
   readonly href: string;
+  readonly value?: string | undefined;
   readonly disabled: boolean;
   readonly visible: boolean;
+  readonly clickLabel: boolean;
 };
 
 const interactiveSelector = [
   "a[href]",
   "button",
   '[role="button"]',
-  '[role="tab"]:not([aria-selected="true"])',
+  '[role="tab"]',
+  '[role="link"]',
   '[role="menuitem"]',
+  '[role="option"]',
   '[role="switch"]',
   '[role="checkbox"]',
   '[role="radio"]',
   '[aria-haspopup]:not([aria-haspopup="false"])',
-  '[aria-expanded="false"]',
+  "[aria-expanded]",
   "button[popovertarget]",
-  "details:not([open]) > summary",
+  "details > summary",
+  'input[type="radio"]',
+  'input[type="checkbox"]',
+  "select",
 ].join(", ");
 
 // Serialized into the browser page by Playwright; must remain self-contained.
@@ -67,24 +85,96 @@ const readInteractiveControls = (elements: Element[]): RawControl[] => {
   const rendered = (node: Element | null): string =>
     node instanceof HTMLElement ? node.innerText : (node?.textContent ?? "");
 
-  const isVisible = (el: Element): boolean => {
+  const hasVisibleBox = (el: Element): boolean => {
     if (!(el instanceof HTMLElement)) return false;
-    const style = window.getComputedStyle(el);
 
-    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")
+    if (el.closest('[inert], [aria-hidden="true"], dialog:not([open])') !== null) return false;
+
+    const ownStyle = window.getComputedStyle(el);
+
+    if (
+      ownStyle.display === "none" ||
+      ownStyle.visibility === "hidden" ||
+      ownStyle.opacity === "0" ||
+      ownStyle.pointerEvents === "none"
+    )
       return false;
+
+    let ancestor: HTMLElement | null = el.parentElement;
+
+    while (ancestor !== null) {
+      const style = window.getComputedStyle(ancestor);
+
+      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")
+        return false;
+      ancestor = ancestor.parentElement;
+    }
+
     const rect = el.getBoundingClientRect();
 
-    return rect.width > 0 && rect.height > 0;
+    return rect.width > 1 && rect.height > 1;
   };
 
   const results: RawControl[] = [];
 
-  for (const [idx, el] of elements.entries()) {
+  for (const [domIndex, el] of elements.entries()) {
     const tag = el.tagName.toLowerCase();
     const roleAttr = el.getAttribute("role");
-    const role = roleAttr ?? (tag === "a" ? "link" : tag === "summary" ? "button" : tag);
+    const inputType = el instanceof HTMLInputElement ? el.type.toLowerCase() : "";
+
+    const role =
+      roleAttr ??
+      (tag === "a"
+        ? "link"
+        : tag === "summary"
+          ? "button"
+          : tag === "input" && (inputType === "radio" || inputType === "checkbox")
+            ? inputType
+            : tag === "select"
+              ? "combobox"
+              : tag);
+
     const href = el.getAttribute("href") ?? "";
+
+    const disabled =
+      el.hasAttribute("disabled") ||
+      el.getAttribute("aria-disabled") === "true" ||
+      (el instanceof HTMLButtonElement && el.disabled) ||
+      (el instanceof HTMLInputElement && el.disabled) ||
+      (el instanceof HTMLSelectElement && el.disabled);
+
+    // Skip already-checked radio inputs and already-selected tabs (no-op clicks).
+    if (el instanceof HTMLInputElement && inputType === "radio" && el.checked) continue;
+
+    if (role === "tab" && el.getAttribute("aria-selected") === "true") continue;
+
+    let visible = hasVisibleBox(el);
+    let clickLabel = false;
+    let labelText = "";
+
+    if (el instanceof HTMLInputElement && (inputType === "radio" || inputType === "checkbox")) {
+      const labelEl = el.labels?.[0] ?? el.closest("label");
+
+      if (labelEl !== null) {
+        labelText = rendered(labelEl);
+
+        if (!visible && hasVisibleBox(labelEl)) {
+          visible = true;
+          clickLabel = true;
+        }
+      }
+    } else if (el instanceof HTMLSelectElement) {
+      const labelEl = el.labels?.[0] ?? el.closest("label");
+
+      if (labelEl !== null) {
+        const clone = labelEl.cloneNode(true);
+
+        if (clone instanceof HTMLElement) {
+          for (const sel of clone.querySelectorAll("select")) sel.remove();
+          labelText = clone.textContent ?? "";
+        }
+      }
+    }
 
     const labelledBy = (el.getAttribute("aria-labelledby") ?? "")
       .split(/\s+/)
@@ -96,23 +186,44 @@ const readInteractiveControls = (elements: Element[]): RawControl[] => {
     const text = rendered(el);
 
     const name =
-      [labelledBy, label, heading, text]
+      [labelledBy, label, labelText, heading, text]
         .map((part) => part.trim().replace(/\s+/g, " ").slice(0, 80))
         .find((part) => part !== "") ?? "";
 
-    const disabled =
-      el.hasAttribute("disabled") ||
-      el.getAttribute("aria-disabled") === "true" ||
-      (el instanceof HTMLButtonElement && el.disabled);
+    if (el instanceof HTMLSelectElement) {
+      if (!visible || disabled || name === "") continue;
+
+      for (const option of el.options) {
+        if (option.disabled || option.selected) continue;
+        const optLabel = option.text.trim() || option.value;
+
+        results.push({
+          domIndex,
+          kind: "select",
+          role: "combobox",
+          name: `${name}: ${optLabel}`,
+          target: `select:${name}:${option.value}`,
+          href: "",
+          value: option.value,
+          disabled: false,
+          visible: true,
+          clickLabel: false,
+        });
+      }
+
+      continue;
+    }
 
     results.push({
+      domIndex,
       kind: tag === "a" && href !== "" ? "navigate" : "click",
       role,
       name,
-      target: tag === "a" && href !== "" ? href : `idx:${idx}:${role}:${name}`,
+      target: tag === "a" && href !== "" ? href : `${role}:${name}`,
       href,
       disabled,
-      visible: isVisible(el),
+      visible,
+      clickLabel,
     });
   }
 
@@ -156,6 +267,13 @@ const applySeededInputs = async (page: Page, seed: SeedConfig | undefined): Prom
   }
 };
 
+const disambiguateTarget = (base: string, counts: Map<string, number>): string => {
+  const seen = counts.get(base) ?? 0;
+  counts.set(base, seen + 1);
+
+  return seen === 0 ? base : `${base}#${seen}`;
+};
+
 const buildPageDriver = (options: {
   readonly platform: "web" | "electron";
   readonly page: Page;
@@ -183,9 +301,7 @@ const buildPageDriver = (options: {
     const tree = await waitSettled(page);
     const currentHref = page.url();
     const currentUrl = canonicalize(currentHref, currentHref);
-
     const location = currentUrl === null ? currentHref : formatPattern(patternOf(currentUrl));
-
     const title = (await page.title()).trim() || location;
 
     const rawControls = await page
@@ -193,6 +309,7 @@ const buildPageDriver = (options: {
       .evaluateAll(readInteractiveControls);
 
     const actions: EngineAction[] = [];
+    const targetCounts = new Map<string, number>();
 
     for (const ctrl of rawControls) {
       if (!ctrl.visible || ctrl.disabled) continue;
@@ -214,6 +331,14 @@ const buildPageDriver = (options: {
           name: ctrl.name || resolved.pathname,
           target: resolved.href,
         });
+      } else if (ctrl.kind === "select") {
+        actions.push({
+          kind: "select",
+          role: ctrl.role,
+          name: ctrl.name,
+          target: disambiguateTarget(ctrl.target, targetCounts),
+          value: ctrl.value,
+        });
       } else {
         if (ctrl.name === "") continue;
 
@@ -221,7 +346,7 @@ const buildPageDriver = (options: {
           kind: "click",
           role: ctrl.role,
           name: ctrl.name,
-          target: `${ctrl.role}:${ctrl.name}`,
+          target: disambiguateTarget(`${ctrl.role}:${ctrl.name}`, targetCounts),
         });
       }
     }
@@ -265,24 +390,59 @@ const buildPageDriver = (options: {
         return;
       }
 
+      case "select": {
+        const candidates = page.locator(interactiveSelector);
+        const controls = await candidates.evaluateAll(readInteractiveControls);
+        const targetCounts = new Map<string, number>();
+        let matchDomIndex = -1;
+
+        for (const ctrl of controls) {
+          if (!ctrl.visible || ctrl.disabled || ctrl.kind !== "select") continue;
+          const assigned = disambiguateTarget(ctrl.target, targetCounts);
+
+          if (assigned === action.target) {
+            matchDomIndex = ctrl.domIndex;
+            break;
+          }
+        }
+
+        if (matchDomIndex === -1)
+          throw new Error(`Select control not found: ${action.name} (${action.target})`);
+
+        await candidates.nth(matchDomIndex).selectOption(action.value ?? "", { timeout: 5_000 });
+        await waitSettled(page);
+
+        return;
+      }
+
       default: {
         await applySeededInputs(page, seed);
         const candidates = page.locator(interactiveSelector);
         const controls = await candidates.evaluateAll(readInteractiveControls);
 
-        const matchIndex = controls.findIndex(
-          (ctrl) =>
-            ctrl.visible &&
-            !ctrl.disabled &&
-            ctrl.kind === "click" &&
-            ctrl.role === action.role &&
-            ctrl.name === action.name,
-        );
+        const targetCounts = new Map<string, number>();
+        let matchDomIndex = -1;
+        let clickLabel = false;
 
-        if (matchIndex === -1)
-          throw new Error(`Control not found: ${action.role} "${action.name}"`);
+        for (const ctrl of controls) {
+          if (!ctrl.visible || ctrl.disabled || ctrl.kind !== "click" || ctrl.name === "") continue;
+          const assigned = disambiguateTarget(`${ctrl.role}:${ctrl.name}`, targetCounts);
 
-        await candidates.nth(matchIndex).click({ timeout: 5_000 });
+          if (assigned === action.target) {
+            matchDomIndex = ctrl.domIndex;
+            clickLabel = ctrl.clickLabel;
+            break;
+          }
+        }
+
+        if (matchDomIndex === -1)
+          throw new Error(`Control not found: ${action.role} "${action.name}" (${action.target})`);
+
+        const targetLocator = clickLabel
+          ? candidates.nth(matchDomIndex).locator("xpath=ancestor::label[1]")
+          : candidates.nth(matchDomIndex);
+
+        await targetLocator.click({ timeout: 5_000 });
         await waitSettled(page);
       }
     }
@@ -314,9 +474,10 @@ export type PlaywrightWebDriverOptions = {
   readonly fullPage?: boolean | undefined;
   readonly exclude?: RegExp | undefined;
   readonly seed?: SeedConfig | undefined;
+  readonly reducedMotion?: "reduce" | "no-preference" | undefined;
 };
 
-/** Deep Playwright driver for local web apps (supports multi-level clicks, tabs, modals, links, forms). */
+/** Deep Playwright driver for local web apps (multi-level clicks, tabs, modals, radios, selects, links, forms). */
 export const createPlaywrightWebDriver = async (
   context: BrowserContext,
   options: PlaywrightWebDriverOptions,
@@ -325,6 +486,7 @@ export const createPlaywrightWebDriver = async (
 
   if (start === null) throw new Error(`Not an http(s) URL: ${options.startUrl}`);
   const page = await context.newPage();
+  await page.emulateMedia({ reducedMotion: options.reducedMotion ?? "reduce" });
 
   return buildPageDriver({
     platform: "web",
@@ -373,6 +535,390 @@ export const createPlaywrightElectronDriver = async (
     onClose: () => app.close(),
   });
 };
+
+// ============================================================================
+// Native Anomaly Rune Desktop Driver (e.g. native desktop app)
+// ============================================================================
+
+const RuneElement = z.object({
+  path: z.string(),
+  role: z.string().optional(),
+  key: z.string().optional(),
+  label: z.string().optional(),
+  text: z.string().optional(),
+  help: z.string().optional(),
+  level: z.number().int().nonnegative().optional(),
+  rect: z.tuple([z.number(), z.number(), z.number(), z.number()]).optional(),
+  clips: z.boolean().optional(),
+  opacity: z.number().optional(),
+  layerOpacity: z.number().optional(),
+  focusable: z.boolean().optional(),
+  inert: z.boolean().optional(),
+  disabled: z.boolean().optional(),
+  expanded: z.boolean().optional(),
+  checked: z.boolean().optional(),
+  selected: z.boolean().optional(),
+  pressed: z.boolean().optional(),
+});
+
+const RuneTreeDump = z.object({
+  viewport: z.tuple([z.number(), z.number()]).optional(),
+  elements: z.array(RuneElement),
+});
+
+export type RuneElement = z.infer<typeof RuneElement>;
+
+export type RuneTreeDump = z.infer<typeof RuneTreeDump>;
+
+const structuralKeyMarker =
+  /(?:^hq-board-tab-|-modal$|-popover$|-dialog$|-drawer$|-page$|-pane$|^modal-|^popover-)/;
+
+const liveFeedbackRoles = new Set(["status", "alert", "log", "progressbar"]);
+
+const runeInteractiveRoles = new Set([
+  "button",
+  "tab",
+  "link",
+  "checkbox",
+  "radio",
+  "switch",
+  "menuitem",
+  "combobox",
+  "option",
+]);
+
+const isRuneVisible = (el: RuneElement): boolean => {
+  if (el.inert === true) return false;
+
+  if ((el.layerOpacity ?? el.opacity ?? 1) <= 0) return false;
+
+  if (el.rect !== undefined && (el.rect[2] <= 0 || el.rect[3] <= 0)) return false;
+
+  return true;
+};
+
+type MutableRuneNode = {
+  readonly role: string;
+  readonly level?: number | undefined;
+  readonly states: string[];
+  readonly children: MutableRuneNode[];
+};
+
+type MutableAriaOutput = {
+  role: string;
+  level?: number;
+  states?: readonly string[];
+  children?: readonly AriaNode[];
+};
+
+const toAriaNode = (node: MutableRuneNode): AriaNode => {
+  const out: MutableAriaOutput = { role: node.role };
+
+  if (node.level !== undefined) out.level = node.level;
+
+  if (node.states.length > 0) out.states = node.states;
+
+  if (node.children.length > 0) out.children = node.children.map(toAriaNode);
+
+  return out;
+};
+
+/** Converts an Anomaly Rune `--tree` JSON dump into a nested cross-platform `AriaNode[]`. */
+export const runeTreeToA11yTree = (dump: RuneTreeDump): AriaNode[] => {
+  const nodesByPath = new Map<string, MutableRuneNode>();
+  const roots: MutableRuneNode[] = [];
+
+  for (const el of dump.elements) {
+    if (!isRuneVisible(el)) continue;
+    const role = el.role ?? "group";
+    const states: string[] = [];
+
+    if (el.expanded === true) states.push("expanded");
+
+    if (el.disabled === true) states.push("disabled");
+
+    if (el.checked === true) states.push("checked");
+
+    if (el.selected === true) states.push("selected");
+
+    if (el.pressed === true) states.push("pressed");
+
+    if (
+      liveFeedbackRoles.has(role) &&
+      ((el.text !== undefined && el.text.trim() !== "") ||
+        (el.label !== undefined && el.label.trim() !== ""))
+    )
+      states.push("nonempty");
+
+    if (el.key !== undefined && structuralKeyMarker.test(el.key)) states.push(`key:${el.key}`);
+
+    const node: MutableRuneNode = {
+      role,
+      level: el.level,
+      states,
+      children: [],
+    };
+
+    nodesByPath.set(el.path, node);
+    const slash = el.path.lastIndexOf("/");
+    const parent = slash === -1 ? undefined : nodesByPath.get(el.path.slice(0, slash));
+
+    if (parent !== undefined) {
+      parent.children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+
+  return roots.map(toAriaNode);
+};
+
+type ClipBox = {
+  readonly left: number;
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+};
+
+const intersectBox = (a: ClipBox, rect: readonly [number, number, number, number]): ClipBox => ({
+  left: Math.max(a.left, rect[0]),
+  top: Math.max(a.top, rect[1]),
+  right: Math.min(a.right, rect[0] + rect[2]),
+  bottom: Math.min(a.bottom, rect[1] + rect[3]),
+});
+
+const centerInBox = (rect: readonly [number, number, number, number], box: ClipBox): boolean => {
+  const cx = rect[0] + rect[2] / 2;
+  const cy = rect[1] + rect[3] / 2;
+
+  return cx >= box.left && cx <= box.right && cy >= box.top && cy <= box.bottom;
+};
+
+/** Extracts deterministic interactive tap actions from a Rune `--tree` JSON dump. */
+export const runeTreeToActions = (dump: RuneTreeDump): EngineAction[] => {
+  const actions: EngineAction[] = [];
+
+  const rootClip: ClipBox =
+    dump.viewport === undefined
+      ? {
+          left: Number.NEGATIVE_INFINITY,
+          top: Number.NEGATIVE_INFINITY,
+          right: Number.POSITIVE_INFINITY,
+          bottom: Number.POSITIVE_INFINITY,
+        }
+      : { left: 0, top: 0, right: dump.viewport[0], bottom: dump.viewport[1] };
+
+  const clipsByPath = new Map<string, ClipBox>();
+
+  for (const el of dump.elements) {
+    const slash = el.path.lastIndexOf("/");
+
+    const inherited =
+      slash === -1 ? rootClip : (clipsByPath.get(el.path.slice(0, slash)) ?? rootClip);
+
+    const ownClip =
+      el.clips === true && el.rect !== undefined ? intersectBox(inherited, el.rect) : inherited;
+
+    clipsByPath.set(el.path, ownClip);
+
+    if (!isRuneVisible(el) || el.disabled === true) continue;
+
+    if (el.rect !== undefined && !centerInBox(el.rect, inherited)) continue;
+
+    if (el.key === undefined || el.key === "") continue;
+
+    const role = el.role ?? "group";
+
+    if (role === "textbox") continue;
+
+    const isInteractive = el.focusable === true || runeInteractiveRoles.has(role);
+
+    if (!isInteractive) continue;
+
+    const rawName = el.label ?? el.text ?? el.help ?? el.key;
+    const name = rawName.trim().replace(/\s+/g, " ").slice(0, 80);
+
+    if (name === "") continue;
+
+    actions.push({
+      kind: "tap",
+      role,
+      name,
+      target: el.key,
+    });
+  }
+
+  return actions;
+};
+
+const inferRuneLocation = (dump: RuneTreeDump, fallback: string): string => {
+  const modalKey = dump.elements.find(
+    (el) =>
+      isRuneVisible(el) &&
+      el.key !== undefined &&
+      /(?:-modal$|-popover$|-dialog$|-drawer$)/.test(el.key),
+  )?.key;
+
+  if (modalKey !== undefined) return `${fallback}/${modalKey}`;
+
+  const routePaneKey = dump.elements.find(
+    (el) =>
+      isRuneVisible(el) &&
+      el.key !== undefined &&
+      el.key.endsWith("-pane") &&
+      el.key !== "hq-board-pane" &&
+      el.key !== "hq-chat-pane",
+  )?.key;
+
+  if (routePaneKey !== undefined) return `${fallback}/${routePaneKey}`;
+
+  const tabKey = dump.elements.find(
+    (el) => isRuneVisible(el) && el.key !== undefined && el.key.startsWith("hq-board-tab-"),
+  )?.key;
+
+  if (tabKey !== undefined) return `${fallback}/${tabKey}`;
+
+  return fallback;
+};
+
+/** Lists all demo scenes exposed by an Anomaly Rune binary (`--list-scenes`). */
+export const listRuneScenes = async (binary: string): Promise<string[]> => {
+  const { stdout } = await execFileAsync(binary, ["--list-scenes"], { encoding: "utf8" });
+
+  return stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && !line.startsWith("Available") && !line.includes(" "));
+};
+
+export type RuneDesktopDriverOptions = {
+  readonly binary: string;
+  readonly scene?: string | undefined;
+  readonly theme?: "dark" | "light" | undefined;
+  readonly size?: string | undefined;
+  readonly realtime?: boolean | undefined;
+  readonly env?: Readonly<Record<string, string>> | undefined;
+};
+
+type ViewportSize = { readonly width: number; readonly height: number };
+
+const parseViewportSize = (size: string): ViewportSize => {
+  const match = /^(\d+)x(\d+)$/.exec(size);
+
+  if (match?.[1] !== undefined && match[2] !== undefined)
+    return { width: Number(match[1]), height: Number(match[2]) };
+
+  return { width: 1280, height: 800 };
+};
+
+/**
+ * First-class native desktop driver for Anomaly Rune apps (such as native desktop apps).
+ * Replays each BFS action path atomically via Rune's headless `--script`, `--tree`, and `--snap`.
+ */
+export const createRuneDesktopDriver = async (
+  options: RuneDesktopDriverOptions,
+): Promise<AppDriver> => {
+  const workDir = await mkdtemp(join(tmpdir(), "flowshot-rune-"));
+  const size = options.size ?? "1280x800";
+  const theme = options.theme ?? "dark";
+  const baseLocation = options.scene ?? "live";
+  let runSeq = 0;
+  let lastSnapPath: string | null = null;
+  let pendingActions: EngineAction[] = [];
+
+  const executeSteps = async (steps: readonly EngineAction[]): Promise<DriverSnapshot> => {
+    runSeq += 1;
+    const treePath = join(workDir, `step-${runSeq}.tree.json`);
+    const snapPath = join(workDir, `step-${runSeq}.png`);
+    const cliArgs: string[] = [];
+
+    if (options.scene !== undefined) cliArgs.push("--scene", options.scene);
+
+    if (options.realtime === true) cliArgs.push("--realtime");
+
+    cliArgs.push("--theme", theme, "--size", size, "--tree", treePath, "--snap", snapPath);
+
+    if (steps.length > 0) {
+      const scriptPath = join(workDir, `step-${runSeq}.script.json`);
+
+      const events = steps.map((step, index) => ({
+        t: Number((0.05 + index * 0.12).toFixed(2)),
+        type: "tap",
+        key: step.target,
+      }));
+
+      await writeFile(scriptPath, `${JSON.stringify(events, null, 2)}\n`);
+      const settleAt = Number((0.2 + steps.length * 0.12).toFixed(2));
+      cliArgs.push("--script", scriptPath, "--at", String(settleAt));
+    } else if (options.realtime === true) {
+      cliArgs.push("--at", "0.5");
+    }
+
+    try {
+      await execFileAsync(options.binary, cliArgs, {
+        encoding: "utf8",
+        env: options.env === undefined ? process.env : { ...process.env, ...options.env },
+        maxBuffer: 16 * 1024 * 1024,
+      });
+    } catch (error) {
+      const withStderr = z.object({ stderr: z.string() }).safeParse(error);
+
+      const detail =
+        withStderr.success && withStderr.data.stderr.trim() !== ""
+          ? withStderr.data.stderr.trim()
+          : error instanceof Error
+            ? error.message
+            : String(error);
+
+      throw new Error(detail || "Rune binary exited with non-zero status");
+    }
+
+    const dump = RuneTreeDump.parse(JSON.parse(await readFile(treePath, "utf8")));
+    lastSnapPath = snapPath;
+    const location = inferRuneLocation(dump, baseLocation);
+    const tree = runeTreeToA11yTree(dump);
+    const actions = runeTreeToActions(dump);
+
+    return {
+      location,
+      url: `rune://${location}`,
+      title: location,
+      tree,
+      actions,
+    };
+  };
+
+  return {
+    platform: "desktop",
+    startTarget:
+      options.scene === undefined ? options.binary : `${options.binary} --scene ${options.scene}`,
+    viewport: parseViewportSize(size),
+    reset: async () => {
+      pendingActions = [];
+    },
+    snapshot: () => executeSteps(pendingActions),
+    perform: async (action) => {
+      pendingActions = [...pendingActions, action];
+    },
+    runPath: (replayPath, action) => executeSteps([...replayPath, action]),
+    screenshot: async (filePath) => {
+      if (lastSnapPath === null) {
+        await executeSteps(pendingActions);
+      }
+
+      if (lastSnapPath !== null) {
+        await copyFile(lastSnapPath, filePath);
+      }
+    },
+    close: async () => {
+      await rm(workDir, { recursive: true, force: true });
+    },
+  };
+};
+
+// ============================================================================
+// Pluggable External CLI Driver (Mobile agent-device/Appium, macOS AX, etc.)
+// ============================================================================
 
 const ExternalSnapshotPayload = z.object({
   ok: z.literal(true),

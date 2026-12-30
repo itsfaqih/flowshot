@@ -5,7 +5,12 @@ import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 import pkg from "../package.json" with { type: "json" };
 import type { BrowserSource } from "./browser.ts";
-import { PlatformKind, createExternalCliDriver, createPlaywrightElectronDriver } from "./driver.ts";
+import {
+  PlatformKind,
+  createExternalCliDriver,
+  createPlaywrightElectronDriver,
+  createRuneDesktopDriver,
+} from "./driver.ts";
 import { describeQaReport, exploreApp, readQaReport, type QaReport } from "./explore.ts";
 import { crawlSite, exploreSite } from "./index.ts";
 import { readSeedConfig } from "./inventory.ts";
@@ -76,6 +81,14 @@ const ExploreInput = z.object({
     .optional()
     .describe("External CLI driver binary for mobile (agent-device/Appium) or desktop (macOS AX)"),
   driverArgs: z.array(z.string()).optional().describe("Arguments passed to driverCommand"),
+  runeBinary: z
+    .string()
+    .optional()
+    .describe("Path to an Anomaly Rune native desktop binary (e.g. desktop-app)"),
+  scene: z.string().optional().describe("Optional Rune demo scene name when using runeBinary"),
+  theme: z.enum(["dark", "light"]).optional().describe("Rune theme (dark or light)"),
+  size: z.string().optional().describe("Rune viewport size WxH (default 1280x800)"),
+  realtime: z.boolean().optional().describe("Run Rune binary in --realtime live sidecar mode"),
   agentBrowserSession: z
     .string()
     .optional()
@@ -210,6 +223,31 @@ export const createMcpServer = (cwd = process.cwd()): FlowshotMcp => {
         input.seedFile === undefined
           ? undefined
           : await readSeedConfig(resolve(cwd, input.seedFile));
+
+      if (input.runeBinary !== undefined) {
+        const driver = await createRuneDesktopDriver({
+          binary: resolve(cwd, input.runeBinary),
+          scene: input.scene ?? (input.target === input.runeBinary ? undefined : input.target),
+          theme: input.theme,
+          size: input.size,
+          realtime: input.realtime,
+        });
+
+        try {
+          const { report } = await exploreApp(driver, {
+            outDir: dir,
+            maxStates: input.maxStates,
+            maxDepth: input.maxDepth,
+            maxSteps: input.maxSteps,
+            sourceDir,
+            seed,
+          });
+
+          return text(describeChecklist(report, dir));
+        } finally {
+          await driver.close();
+        }
+      }
 
       if (input.driverCommand !== undefined) {
         const driver = createExternalCliDriver({

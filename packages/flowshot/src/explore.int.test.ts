@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vite-plus/test";
-import { createExternalCliDriver } from "./driver.ts";
+import { createExternalCliDriver, createRuneDesktopDriver } from "./driver.ts";
 import { QaReport, exploreApp } from "./explore.ts";
 import { exploreSite } from "./index.ts";
 import { closeServer, listen } from "./listen.ts";
@@ -305,6 +305,161 @@ rl.on("line", (line) => {
 
     try {
       await expect(driver.reset()).rejects.toThrow(/spawn error|exited unexpectedly/i);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  test("skips inert/aria-hidden controls, distinguishes duplicate buttons, labeled radios, select options, and live status regions", async () => {
+    const html = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Interactive</title>
+<style>
+  .sr-radio { position: absolute; width: 1px; height: 1px; opacity: 0; }
+</style>
+</head>
+<body>
+  <div aria-hidden="true" inert>
+    <button type="button" id="dead-btn">Merge to main</button>
+  </div>
+  <main>
+    <div role="radiogroup" aria-label="Mode">
+      <label><input class="sr-radio" type="radio" name="mode" value="code" checked><span>Code</span></label>
+      <label><input class="sr-radio" type="radio" name="mode" value="nocode"><span>No Code</span></label>
+    </div>
+    <section id="card-a"><button type="button" id="merge-a">Merge to main</button><div id="res-a"></div></section>
+    <section id="card-b"><button type="button" id="merge-b">Merge to main</button><div id="res-b"></div></section>
+    <label>Plan <select id="plan"><option value="free" selected>Free</option><option value="pro">Pro</option></select></label>
+    <div id="plan-detail"></div>
+    <button type="button" id="download">Download</button>
+    <p id="status" role="status"></p>
+  </main>
+  <script>
+    document.getElementById('merge-a').addEventListener('click', () => {
+      document.getElementById('res-a').innerHTML = '<article><h3>Merged A</h3></article>';
+    });
+    document.getElementById('merge-b').addEventListener('click', () => {
+      document.getElementById('res-b').innerHTML = '<aside><h4>Merged B</h4><table><tr><td>Done</td></tr></table></aside>';
+    });
+    document.getElementById('plan').addEventListener('change', (e) => {
+      document.getElementById('plan-detail').innerHTML = e.target.value === 'pro' ? '<section><p>Pro tier</p></section>' : '';
+    });
+    document.getElementById('download').addEventListener('click', () => {
+      document.getElementById('status').textContent = 'Download unavailable';
+    });
+  </script>
+</body>
+</html>`;
+
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(html);
+    });
+
+    const url = await listen(server, 0, "127.0.0.1");
+    const outDir = await makeTempDir("flowshot-rich-web-");
+
+    try {
+      const { report } = await exploreSite({
+        startUrl: url,
+        outDir,
+        maxDepth: 1,
+        maxStates: 20,
+        maxSteps: 20,
+      });
+
+      expect(report.errors).toEqual([]);
+      expect(report.stats.discoveredStates).toBe(6);
+
+      const actionTargets = report.transitions.map((tr) => tr.action.target);
+      expect(actionTargets).toContain("button:Merge to main");
+      expect(actionTargets).toContain("button:Merge to main#1");
+      expect(actionTargets).toContain("radio:No Code");
+      expect(actionTargets).toContain("button:Download");
+      expect(actionTargets).toContain("select:Plan:pro");
+    } finally {
+      await closeServer(server);
+    }
+  });
+
+  test("drives an Anomaly Rune desktop binary via createRuneDesktopDriver and atomic --script replays", async () => {
+    const dir = await makeTempDir("flowshot-rune-int-");
+    const outDir = join(dir, "out");
+    const fakeRuneBin = join(dir, "fake-rune.mjs");
+
+    const tinyPngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+    await writeFile(
+      fakeRuneBin,
+      `#!${process.execPath}
+import fs from "node:fs";
+const args = process.argv.slice(2);
+const flag = (k) => { const i = args.indexOf(k); return i === -1 ? undefined : args[i + 1]; };
+const treePath = flag("--tree");
+const snapPath = flag("--snap");
+const scriptPath = flag("--script");
+const events = scriptPath ? JSON.parse(fs.readFileSync(scriptPath, "utf8")) : [];
+let view = "board";
+for (const ev of events) {
+  if (ev.type === "tap" && ev.key === "btn-open-settings") view = "settings";
+  if (ev.type === "tap" && ev.key === "tab-logs") view = "settings-logs";
+}
+const elements = [
+  { path: "root", role: "group", key: "hq-root-ready", rect: [0, 0, 1280, 800], opacity: 1 },
+  { path: "root/btn-settings", role: "button", key: "btn-open-settings", label: "Settings", rect: [1100, 10, 90, 30], opacity: 1, focusable: true },
+  { path: "root/btn-offscreen", role: "button", key: "btn-offscreen", label: "Offscreen", rect: [40, 2400, 90, 30], opacity: 1, focusable: true },
+];
+if (view === "board") {
+  elements.push({ path: "root/tab", role: "region", key: "hq-board-tab-All", rect: [0, 50, 1280, 750], opacity: 1 });
+} else if (view === "settings") {
+  elements.push({ path: "root/modal", role: "dialog", key: "hq-settings-modal", rect: [200, 100, 800, 600], opacity: 1 });
+  elements.push({ path: "root/modal/tab-logs", role: "tab", key: "tab-logs", label: "Logs", rect: [220, 120, 80, 30], opacity: 1, focusable: true });
+} else if (view === "settings-logs") {
+  elements.push({ path: "root/modal", role: "dialog", key: "hq-settings-modal", rect: [200, 100, 800, 600], opacity: 1 });
+  elements.push({ path: "root/modal/logs", role: "region", key: "logs-pane", rect: [220, 160, 760, 500], opacity: 1 });
+}
+if (treePath) fs.writeFileSync(treePath, JSON.stringify({ viewport: [1280, 800], elements }));
+if (snapPath) fs.writeFileSync(snapPath, Buffer.from("${tinyPngBase64}", "base64"));
+`,
+      { mode: 0o755 },
+    );
+
+    const driver = await createRuneDesktopDriver({
+      binary: fakeRuneBin,
+      scene: "board",
+      theme: "dark",
+      size: "1280x800",
+    });
+
+    try {
+      const { report } = await exploreApp(driver, {
+        outDir,
+        maxDepth: 2,
+        maxStates: 10,
+        maxSteps: 10,
+        targets: [
+          {
+            id: "scene:board",
+            kind: "scene",
+            pattern: "board",
+            sourceFile: "desktop/src/scenes.rs",
+          },
+        ],
+      });
+
+      expect(report.errors).toEqual([]);
+      expect(report.coverage.complete).toBe(true);
+      expect(report.discovered.map((s) => s.location)).toEqual([
+        "board/hq-board-tab-All",
+        "board/hq-settings-modal",
+        "board/hq-settings-modal",
+      ]);
+      expect(report.discovered[2]?.replayPath.map((a) => a.target)).toEqual([
+        "btn-open-settings",
+        "tab-logs",
+      ]);
+      expect(report.transitions.map((t) => t.action.target)).not.toContain("btn-offscreen");
     } finally {
       await driver.close();
     }

@@ -1,17 +1,22 @@
 namespace Flowshot.Tree
 
 /-- Platform-agnostic accessibility tree node shared across Web ARIA, Electron,
-    iOS/Android accessibility trees, and macOS/Windows desktop accessibility APIs. -/
+    iOS/Android accessibility trees, Anomaly Rune, and macOS/Windows desktop APIs.
+    `states` holds semantic state flags (`checked`, `selected`, `pressed`, `expanded`,
+    `disabled`, `nonempty`, or active structural markers) so toggling interactive UI
+    controls produces distinct state fingerprints. -/
 inductive A11yNode where
-  | node (role : String) (level : Option Nat) (children : List A11yNode)
+  | node (role : String) (level : Option Nat) (states : List String) (children : List A11yNode)
   deriving Repr, BEq, Inhabited
 
 /-- Roles that carry dynamic content rather than structural layout. -/
 def dataOnlyRoles : List String := ["text", "img"]
 
-/-- Collection roles whose repeated children collapse into a canonical sorted set. -/
+/-- Collection roles whose repeated children collapse into a canonical sorted set.
+    Note: `radiogroup` and `tablist` are intentionally excluded because changing which
+    radio/tab option is selected must remain structurally distinguishable. -/
 def collectionRoles : List String :=
-  ["list", "listbox", "table", "rowgroup", "grid", "treegrid", "tree", "feed", "menu", "radiogroup"]
+  ["list", "listbox", "table", "rowgroup", "grid", "treegrid", "tree", "feed", "menu"]
 
 /-- Collapse consecutive equal elements so varying sibling counts share a template key. -/
 def collapseRuns : List String → List String
@@ -107,7 +112,7 @@ def insertSortedUnique (x : String) : List String → List String
       else if x < y then x :: y :: ys
       else y :: insertSortedUnique x ys
 
-/-- Canonical sorted deduplication for collection children. -/
+/-- Canonical sorted deduplication for collection children and node state flags. -/
 def dedupSorted : List String → List String
   | [] => []
   | x :: xs => insertSortedUnique x (dedupSorted xs)
@@ -157,22 +162,27 @@ def joinComma : List String → String
   | [x] => x
   | x :: xs => x ++ "," ++ joinComma xs
 
+def formatStates (states : List String) : String :=
+  let canon := dedupSorted states
+  if canon.isEmpty then "" else "[" ++ joinComma canon ++ "]"
+
 mutual
   def skeletonOf : A11yNode → String
-    | .node role level children =>
+    | .node role level states children =>
         let childKeys := layoutChildren children
         let kept :=
           if collectionRoles.contains role then dedupSorted childKeys
           else collapseRuns childKeys
-        let lvl := match level with | none => "" | some n => s!"@{n}"
-        if kept.isEmpty then s!"{role}{lvl}"
-        else s!"{role}{lvl}({joinComma kept})"
+        let lvl := match level with | none => "" | some n => "@" ++ toString n
+        let st := formatStates states
+        if kept.isEmpty then role ++ lvl ++ st
+        else role ++ lvl ++ st ++ "(" ++ joinComma kept ++ ")"
 
   def layoutChildren : List A11yNode → List String
     | [] => []
-    | (.node role level children) :: rest =>
+    | (.node role level states children) :: rest =>
         if dataOnlyRoles.contains role then layoutChildren rest
-        else skeletonOf (.node role level children) :: layoutChildren rest
+        else skeletonOf (.node role level states children) :: layoutChildren rest
 end
 
 /-- Canonical structural fingerprint of a cross-platform accessibility tree. -/
@@ -185,5 +195,24 @@ theorem structureOf_deterministic {t₁ t₂ : List A11yNode} (h : t₁ = t₂) 
   congrArg structureOf h
 
 theorem structureOf_nil : structureOf [] = "" := rfl
+
+/-- Toggling a semantic state flag (e.g. `pressed`, `selected`, `checked`, `nonempty`)
+    produces a distinct structural skeleton from an unflagged node. -/
+theorem skeletonOf_state_distinguishes_flag (role : String) (level : Option Nat)
+    (flag : String) :
+    skeletonOf (.node role level [flag] []) ≠ skeletonOf (.node role level [] []) := by
+  intro heq
+  cases level <;>
+    simp [skeletonOf, layoutChildren, formatStates, dedupSorted, collapseRuns, insertSortedUnique, joinComma] at heq <;>
+    (have hlen := congrArg String.length heq; simp [String.length_append] at hlen;
+     have hbr : ("[" : String).length = 1 := rfl; rw [hbr] at hlen; omega)
+
+/-- Selecting option 1 vs option 2 in a `radiogroup` yields distinct structural fingerprints. -/
+theorem radiogroup_selection_distinguished :
+    skeletonOf (.node "radiogroup" none []
+      [ .node "radio" none ["checked"] [], .node "radio" none [] [] ]) ≠
+    skeletonOf (.node "radiogroup" none []
+      [ .node "radio" none [] [], .node "radio" none ["checked"] [] ]) := by
+  decide
 
 end Flowshot.Tree

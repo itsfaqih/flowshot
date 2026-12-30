@@ -4,16 +4,32 @@ import { z } from "zod";
 export type AriaNode = {
   readonly role: string;
   readonly level?: number | undefined;
+  readonly checked?: boolean | "mixed" | undefined;
+  readonly selected?: boolean | undefined;
+  readonly pressed?: boolean | "mixed" | undefined;
+  readonly expanded?: boolean | undefined;
+  readonly disabled?: boolean | undefined;
+  readonly text?: string | undefined;
+  readonly states?: readonly string[] | undefined;
   readonly children?: readonly AriaNode[] | undefined;
 };
+
+const TriState = z.union([z.boolean(), z.literal("mixed")]);
 
 /** A snapshot node, or a bare string, which the snapshot uses for a run of text. */
 const AriaNode: z.ZodType<AriaNode> = z.lazy(() =>
   z.union([
-    z.string().transform((): AriaNode => ({ role: "text" })),
+    z.string().transform((text): AriaNode => ({ role: "text", text })),
     z.object({
       role: z.string(),
       level: z.number().optional(),
+      checked: TriState.optional(),
+      selected: z.boolean().optional(),
+      pressed: TriState.optional(),
+      expanded: z.boolean().optional(),
+      disabled: z.boolean().optional(),
+      text: z.string().optional(),
+      states: z.array(z.string()).optional(),
       children: z.array(AriaNode).optional(),
     }),
   ]),

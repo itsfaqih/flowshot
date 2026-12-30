@@ -390,6 +390,24 @@ const breaks: readonly Break[] = [
     testFile: "packages/flowshot/src/explore.int.test.ts",
     testName: "drives a multi-platform external CLI driver",
   },
+  {
+    name: "runeTreeToActions ignores viewport clip bounds",
+    file: "packages/flowshot/src/driver.ts",
+    find: "if (el.rect !== undefined && !centerInBox(el.rect, inherited)) continue;",
+    replace: "if (false && el.rect !== undefined && !centerInBox(el.rect, inherited)) continue;",
+    project: "unit",
+    testFile: "packages/flowshot/src/driver.test.ts",
+    testName: "filters offscreen and scroll-clipped controls",
+  },
+  {
+    name: "PlaywrightWebDriver clicks controls inside inert or aria-hidden containers",
+    file: "packages/flowshot/src/driver.ts",
+    find: `if (el.closest('[inert], [aria-hidden="true"], dialog:not([open])') !== null) return false;`,
+    replace: `if (false && el.closest('[inert], [aria-hidden="true"], dialog:not([open])') !== null) return false;`,
+    project: "integration",
+    testFile: "packages/flowshot/src/explore.int.test.ts",
+    testName: "skips inert/aria-hidden controls",
+  },
 ];
 
 const root = resolve(import.meta.dirname, "..");

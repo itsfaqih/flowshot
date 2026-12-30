@@ -4,7 +4,11 @@ import { z } from "zod";
 import type { AppDriver } from "./driver.ts";
 import { PlatformKind } from "./driver.ts";
 import { shortHash } from "./fingerprint.ts";
-import { extractStaticInventory, type SeedConfig } from "./inventory.ts";
+import {
+  extractStaticInventory,
+  filterInventoryForPlatform,
+  type SeedConfig,
+} from "./inventory.ts";
 import {
   CoverageReport,
   EngineAction,
@@ -140,7 +144,12 @@ export const exploreApp = async (
   await mkdir(shotsDir, { recursive: true });
 
   const fromSource =
-    options.sourceDir === undefined ? [] : await extractStaticInventory(options.sourceDir);
+    options.sourceDir === undefined
+      ? []
+      : filterInventoryForPlatform(
+          await extractStaticInventory(options.sourceDir),
+          driver.platform,
+        );
 
   const targets = mergeTargets(fromSource, options.seed?.targets ?? [], options.targets ?? []);
   const engineVersion = await leanEngineVersion(options.engineBinary);
@@ -212,14 +221,21 @@ export const exploreApp = async (
       const { work } = cmd;
 
       try {
-        await driver.reset();
+        let snap;
 
-        for (const stepAction of work.replayPath) {
-          await driver.perform(stepAction);
+        if (driver.runPath !== undefined) {
+          snap = await driver.runPath(work.replayPath, work.action);
+        } else {
+          await driver.reset();
+
+          for (const stepAction of work.replayPath) {
+            await driver.perform(stepAction);
+          }
+
+          await driver.perform(work.action);
+          snap = await driver.snapshot();
         }
 
-        await driver.perform(work.action);
-        const snap = await driver.snapshot();
         const structure = await session.fingerprint(snap.tree);
         const structureHash = shortHash(structure);
         const toStateId = makeStateId(snap.location, structureHash);

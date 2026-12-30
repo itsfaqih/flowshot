@@ -7,6 +7,17 @@ const InventoryFile = z.object({
   targets: z.array(StaticTarget),
 });
 
+const FeaturesMapFile = z.object({
+  version: z.literal(1),
+  features: z.array(
+    z.object({
+      slug: z.string().min(1),
+      desktopScenes: z.array(z.string().min(1)).default([]),
+      sidecarRoutes: z.array(z.string().min(1)).default([]),
+    }),
+  ),
+});
+
 export const SeedFieldValue = z.object({
   match: z.string(),
   value: z.string(),
@@ -24,13 +35,16 @@ export type SeedConfig = z.infer<typeof SeedConfig>;
 const ignoredDirs = new Set([
   "node_modules",
   ".git",
+  ".jj",
   ".next",
   ".svelte-kit",
   ".turbo",
   "dist",
   "build",
+  "target",
   "coverage",
   ".lake",
+  "e2e-artifacts",
 ]);
 
 const walkFiles = async (root: string, dir = root): Promise<string[]> => {
@@ -128,6 +142,33 @@ const routeFromTanStack = (rel: string): string | null => {
   return formatRouteFromSegments(segments);
 };
 
+const extractRuneDemoScenes = (rustSource: string, relFile: string): StaticTarget[] => {
+  const marker = "const DEMO_SCENES:";
+  const start = rustSource.indexOf(marker);
+
+  if (start === -1) return [];
+  const end = rustSource.indexOf("\n];", start);
+
+  if (end === -1) return [];
+  const body = rustSource.slice(start, end);
+  const targets: StaticTarget[] = [];
+
+  for (const match of body.matchAll(/^ {4}\((?:\s*\n {8})?"([^"]+)",/gmu)) {
+    const name = match[1];
+
+    if (name !== undefined && name !== "") {
+      targets.push({
+        id: `scene:${name}`,
+        kind: "scene",
+        pattern: name,
+        sourceFile: relFile,
+      });
+    }
+  }
+
+  return targets;
+};
+
 const tryReadDeclarativeInventory = async (sourceDir: string): Promise<StaticTarget[]> => {
   const candidatePath = join(sourceDir, "flowshot.inventory.json");
 
@@ -142,6 +183,32 @@ const tryReadDeclarativeInventory = async (sourceDir: string): Promise<StaticTar
   }
 };
 
+const tryReadFeaturesMap = async (sourceDir: string): Promise<StaticTarget[]> => {
+  const candidatePath = join(sourceDir, "docs", "features.map.json");
+
+  try {
+    const raw = await readFile(candidatePath, "utf8");
+    const parsed = FeaturesMapFile.parse(JSON.parse(raw));
+    const targets: StaticTarget[] = [];
+
+    for (const feature of parsed.features) {
+      for (const scene of feature.desktopScenes) {
+        targets.push({
+          id: `scene:${scene}`,
+          kind: "scene",
+          pattern: scene,
+          sourceFile: "docs/features.map.json",
+        });
+      }
+    }
+
+    return targets;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return [];
+    throw error;
+  }
+};
+
 /** Reads an optional declarative seed/fixture file for deterministic QA exploration. */
 export const readSeedConfig = async (seedPath: string): Promise<SeedConfig> => {
   const raw = await readFile(seedPath, "utf8");
@@ -150,8 +217,9 @@ export const readSeedConfig = async (seedPath: string): Promise<SeedConfig> => {
 };
 
 /**
- * Extracts a deterministic static inventory of routes/screens from a local repository
- * (Next.js App/Pages Router, SvelteKit, TanStack Router, and `flowshot.inventory.json`).
+ * Extracts a deterministic static inventory of routes, pages, and native scenes from a local
+ * repository (Next.js App/Pages Router, SvelteKit, TanStack Router, Rust/Anomaly Rune
+ * `DEMO_SCENES`, `docs/features.map.json`, static HTML entry points, and `flowshot.inventory.json`).
  */
 export const extractStaticInventory = async (sourceDir: string): Promise<StaticTarget[]> => {
   const files = await walkFiles(sourceDir);
@@ -165,6 +233,13 @@ export const extractStaticInventory = async (sourceDir: string): Promise<StaticT
     add(target);
   }
 
+  for (const target of await tryReadFeaturesMap(sourceDir)) {
+    add(target);
+  }
+
+  let hasFrameworkWebRoute = false;
+  const htmlEntries: string[] = [];
+
   for (const absPath of files) {
     const rel = toPosix(relative(sourceDir, absPath));
 
@@ -175,6 +250,7 @@ export const extractStaticInventory = async (sourceDir: string): Promise<StaticT
       routeFromTanStack(rel);
 
     if (route !== null) {
+      hasFrameworkWebRoute = true;
       add({
         id: `route:${route}`,
         kind: "route",
@@ -182,7 +258,44 @@ export const extractStaticInventory = async (sourceDir: string): Promise<StaticT
         sourceFile: rel,
       });
     }
+
+    if (rel.endsWith("/scenes.rs") || rel === "scenes.rs") {
+      const rustSource = await readFile(absPath, "utf8");
+
+      for (const scene of extractRuneDemoScenes(rustSource, rel)) {
+        add(scene);
+      }
+    }
+
+    if (rel === "index.html" || rel === "landing/index.html") {
+      htmlEntries.push(rel);
+    }
+  }
+
+  if (!hasFrameworkWebRoute) {
+    for (const rel of htmlEntries) {
+      add({
+        id: "page:/",
+        kind: "page",
+        pattern: "/",
+        sourceFile: rel,
+      });
+    }
   }
 
   return [...discovered.values()].toSorted((a, b) => a.id.localeCompare(b.id));
+};
+
+const webTargetKinds = new Set(["route", "page", "modal", "state"]);
+const nativeTargetKinds = new Set(["scene", "screen", "modal", "state"]);
+
+/** Filters auto-extracted static targets to those relevant for the active platform. */
+export const filterInventoryForPlatform = (
+  targets: readonly StaticTarget[],
+  platform: "web" | "electron" | "mobile" | "desktop",
+): StaticTarget[] => {
+  const allowed =
+    platform === "web" || platform === "electron" ? webTargetKinds : nativeTargetKinds;
+
+  return targets.filter((target) => allowed.has(target.kind));
 };

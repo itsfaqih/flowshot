@@ -14,9 +14,35 @@ open Flowshot.Coverage
 -- JSON Codecs
 -- ============================================================================
 
+def liveFeedbackRoles : List String := ["status", "alert", "log", "progressbar"]
+
+def extractFlag (j : Json) (key : String) : List String :=
+  match j.getObjVal? key with
+  | .ok (.bool true) => [key]
+  | .ok (.str s) =>
+      if s == "mixed" then [s!"{key}=mixed"]
+      else if !s.isEmpty && s != "false" then [s!"{key}={s}"]
+      else []
+  | _ => []
+
+partial def hasNonEmptyText (j : Json) : Bool :=
+  match j with
+  | .str s => !s.trimAscii.toString.isEmpty
+  | .obj _ =>
+      let ownText :=
+        match j.getObjVal? "text" with
+        | .ok (.str s) => !s.trimAscii.toString.isEmpty
+        | _ => false
+      if ownText then true
+      else
+        match j.getObjVal? "children" with
+        | .ok (.arr arr) => arr.toList.any hasNonEmptyText
+        | _ => false
+  | _ => false
+
 partial def parseA11yNode (j : Json) : Except String A11yNode := do
   match j with
-  | .str _ => pure (.node "text" none [])
+  | .str _ => pure (.node "text" none [] [])
   | .obj _ =>
       let role ← j.getObjValAs? String "role"
       let level : Option Nat ←
@@ -27,11 +53,25 @@ partial def parseA11yNode (j : Json) : Except String A11yNode := do
             else
               pure none
         | _ => pure none
+      let explicitStates : List String :=
+        match j.getObjValAs? (List String) "states" with
+        | .ok ss => ss
+        | .error _ => []
+      let derivedFlags :=
+        extractFlag j "checked" ++
+        extractFlag j "selected" ++
+        extractFlag j "pressed" ++
+        extractFlag j "expanded" ++
+        extractFlag j "disabled" ++
+        extractFlag j "current"
+      let liveFlag :=
+        if liveFeedbackRoles.contains role && hasNonEmptyText j then ["nonempty"] else []
+      let states := explicitStates ++ derivedFlags ++ liveFlag
       let children : List A11yNode ←
         match j.getObjVal? "children" with
         | .ok (.arr arr) => arr.toList.mapM parseA11yNode
         | _ => pure []
-      pure (.node role level children)
+      pure (.node role level states children)
   | _ => throw "Expected accessibility node object or text string"
 
 def parseA11yTree (j : Json) : Except String (List A11yNode) := do
