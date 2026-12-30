@@ -207,4 +207,10 @@ describe("Lean 4 flowshot-engine", () => {
     expect(report.coveredTargets).toHaveLength(2);
     expect(report.checklist[0]?.outgoingTransitions).toBe(1);
   });
+
+  test("rejects cleanly instead of crashing or hanging when given a nonexistent engine binary", async () => {
+    await expect(
+      LeanEngineSession.start({}, "/nonexistent/flowshot-engine-binary"),
+    ).rejects.toThrow(/spawn error|exited unexpectedly/i);
+  });
 });

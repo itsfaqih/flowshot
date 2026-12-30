@@ -295,4 +295,18 @@ rl.on("line", (line) => {
       await driver.close();
     }
   });
+
+  test("rejects cleanly when an external CLI driver binary does not exist", async () => {
+    const driver = createExternalCliDriver({
+      platform: "desktop",
+      startTarget: "com.example.missing",
+      command: "/nonexistent/flowshot-driver-binary",
+    });
+
+    try {
+      await expect(driver.reset()).rejects.toThrow(/spawn error|exited unexpectedly/i);
+    } finally {
+      await driver.close();
+    }
+  });
 });

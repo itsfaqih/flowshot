@@ -296,24 +296,55 @@ const makeInitRequest = (config: EngineSessionConfig): InitRequest => {
 export class LeanEngineSession {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly lines: Interface;
-  private readonly pending: ((line: string) => void)[] = [];
+  private readonly pending: {
+    readonly resolve: (line: string) => void;
+    readonly reject: (err: Error) => void;
+  }[] = [];
   private readonly buffer: string[] = [];
   private closed = false;
+  private exited = false;
+  private spawnError: Error | null = null;
   private stderrOutput = "";
 
   private constructor(child: ChildProcessWithoutNullStreams) {
     this.child = child;
+    this.child.stdin.on("error", () => undefined);
     this.child.stdout.setEncoding("utf8");
     this.child.stderr.setEncoding("utf8");
     this.child.stderr.on("data", (chunk: string) => {
       this.stderrOutput += chunk;
     });
+
+    const failAllPending = (err: Error): void => {
+      for (const waiter of this.pending.splice(0)) {
+        waiter.reject(err);
+      }
+    };
+
+    this.child.once("error", (err: Error) => {
+      this.spawnError = err;
+      this.exited = true;
+      failAllPending(new Error(`Lean 4 flowshot-engine spawn error: ${err.message}`));
+    });
+
+    this.child.once("close", (code, signal) => {
+      this.exited = true;
+      const detail = this.stderrOutput.trim();
+      const why = this.spawnError?.message ?? `exit ${code ?? signal ?? "unknown"}`;
+
+      failAllPending(
+        new Error(
+          `Lean 4 flowshot-engine exited unexpectedly (${why})${detail === "" ? "" : `: ${detail}`}`,
+        ),
+      );
+    });
+
     this.lines = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
     this.lines.on("line", (line) => {
       const waiter = this.pending.shift();
 
       if (waiter !== undefined) {
-        waiter(line);
+        waiter.resolve(line);
       } else {
         this.buffer.push(line);
       }
@@ -328,10 +359,15 @@ export class LeanEngineSession {
     const child = spawn(bin, ["session"], { stdio: ["pipe", "pipe", "pipe"] });
     const session = new LeanEngineSession(child);
 
-    const raw = await session.request(makeInitRequest(config), "init");
-    OkResponse.parse(raw);
+    try {
+      const raw = await session.request(makeInitRequest(config), "init");
+      OkResponse.parse(raw);
 
-    return session;
+      return session;
+    } catch (error) {
+      await session.close();
+      throw error;
+    }
   }
 
   private readLine(): Promise<string> {
@@ -339,22 +375,23 @@ export class LeanEngineSession {
 
     if (queued !== undefined) return Promise.resolve(queued);
 
+    if (this.spawnError !== null)
+      return Promise.reject(
+        new Error(`Lean 4 flowshot-engine spawn error: ${this.spawnError.message}`),
+      );
+
+    if (this.closed || this.exited) {
+      const detail = this.stderrOutput.trim();
+
+      return Promise.reject(
+        new Error(
+          `Lean 4 flowshot-engine closed unexpectedly${detail === "" ? "" : `: ${detail}`}`,
+        ),
+      );
+    }
+
     return new Promise<string>((resolveLine, rejectLine) => {
-      if (this.closed) {
-        rejectLine(new Error(`Lean 4 flowshot-engine closed unexpectedly: ${this.stderrOutput}`));
-
-        return;
-      }
-
-      const onClose = (): void => {
-        rejectLine(new Error(`Lean 4 flowshot-engine exited unexpectedly: ${this.stderrOutput}`));
-      };
-
-      this.child.once("close", onClose);
-      this.pending.push((line) => {
-        this.child.off("close", onClose);
-        resolveLine(line);
-      });
+      this.pending.push({ resolve: resolveLine, reject: rejectLine });
     });
   }
 
@@ -465,7 +502,7 @@ export class LeanEngineSession {
     this.lines.close();
 
     await new Promise<void>((done) => {
-      if (this.child.exitCode !== null) {
+      if (this.exited || this.child.exitCode !== null) {
         done();
 
         return;

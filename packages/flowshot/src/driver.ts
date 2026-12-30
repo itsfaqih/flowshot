@@ -354,7 +354,14 @@ export const createPlaywrightElectronDriver = async (
   if (options.executablePath !== undefined) launchOpts.executablePath = options.executablePath;
   const app: ElectronApplication = await electron.launch(launchOpts);
 
-  const page = await app.firstWindow();
+  let page: Page;
+
+  try {
+    page = await app.firstWindow();
+  } catch (error) {
+    await app.close();
+    throw error;
+  }
 
   return buildPageDriver({
     platform: "electron",
@@ -404,6 +411,7 @@ export const createExternalCliDriver = (options: ExternalCliDriverOptions): AppD
     stdio: ["pipe", "pipe", "pipe"],
   });
 
+  child.stdin.on("error", () => undefined);
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
   let stderr = "";
@@ -411,16 +419,46 @@ export const createExternalCliDriver = (options: ExternalCliDriverOptions): AppD
     stderr += chunk;
   });
 
-  const pending: ((line: string) => void)[] = [];
+  const pending: {
+    readonly resolve: (line: string) => void;
+    readonly reject: (err: Error) => void;
+  }[] = [];
+
   const buffer: string[] = [];
   let closed = false;
+  let exited = false;
+  let spawnError: Error | null = null;
+
+  const failAllPending = (err: Error): void => {
+    for (const waiter of pending.splice(0)) {
+      waiter.reject(err);
+    }
+  };
+
+  child.once("error", (err: Error) => {
+    spawnError = err;
+    exited = true;
+    failAllPending(new Error(`External driver spawn error: ${err.message}`));
+  });
+
+  child.once("close", (code, signal) => {
+    exited = true;
+    const detail = stderr.trim();
+    const why = spawnError?.message ?? `exit ${code ?? signal ?? "unknown"}`;
+
+    failAllPending(
+      new Error(
+        `External driver exited unexpectedly (${why})${detail === "" ? "" : `: ${detail}`}`,
+      ),
+    );
+  });
 
   const lines: Interface = createInterface({ input: child.stdout, crlfDelay: Infinity });
   lines.on("line", (line) => {
     const waiter = pending.shift();
 
     if (waiter !== undefined) {
-      waiter(line);
+      waiter.resolve(line);
     } else {
       buffer.push(line);
     }
@@ -431,22 +469,19 @@ export const createExternalCliDriver = (options: ExternalCliDriverOptions): AppD
 
     if (queued !== undefined) return Promise.resolve(queued);
 
+    if (spawnError !== null)
+      return Promise.reject(new Error(`External driver spawn error: ${spawnError.message}`));
+
+    if (closed || exited) {
+      const detail = stderr.trim();
+
+      return Promise.reject(
+        new Error(`External driver closed unexpectedly${detail === "" ? "" : `: ${detail}`}`),
+      );
+    }
+
     return new Promise<string>((resolveLine, rejectLine) => {
-      if (closed) {
-        rejectLine(new Error(`External driver closed unexpectedly: ${stderr}`));
-
-        return;
-      }
-
-      const onClose = (): void => {
-        rejectLine(new Error(`External driver exited unexpectedly: ${stderr}`));
-      };
-
-      child.once("close", onClose);
-      pending.push((line) => {
-        child.off("close", onClose);
-        resolveLine(line);
-      });
+      pending.push({ resolve: resolveLine, reject: rejectLine });
     });
   };
 
@@ -505,7 +540,7 @@ export const createExternalCliDriver = (options: ExternalCliDriverOptions): AppD
       lines.close();
 
       await new Promise<void>((done) => {
-        if (child.exitCode !== null) {
+        if (exited || child.exitCode !== null) {
           done();
 
           return;
