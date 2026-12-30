@@ -32,6 +32,8 @@ import { parseBraceStatements, type ResolvedBraceCall } from "../shared/brace-cf
 import {
   findMatchingDelimiter,
   lexBraceLanguage,
+  makeUniqueId,
+  skipAngleBrackets,
   sliceTokensText,
   type SourceToken,
 } from "../shared/brace-scanner.ts";
@@ -196,6 +198,7 @@ export function analyzeSwiftFiles(files: readonly VirtualFile[]): LanguageAnalys
     const drafts: SwiftSymbolDraft[] = [];
     const views: SwiftViewDraft[] = [];
     const typeMethods = new Map<string, Map<string, string>>();
+    const seenSymbolIds = new Map<string, number>();
 
     const parseSwiftFuncAt = (
       funcIdx: number,
@@ -216,12 +219,11 @@ export function analyzeSwiftFiles(files: readonly VirtualFile[]): LanguageAnalys
       if (tokens[cur]?.value === "?") cur += 1;
 
       if (tokens[cur]?.value === "<") {
-        while (cur < endLimit && tokens[cur]?.value !== ">") cur += 1;
-        cur += 1;
+        cur = skipAngleBrackets(tokens, cur, endLimit);
       }
 
       if (tokens[cur]?.value !== "(") return cur;
-      const closeP = findMatchingDelimiter(tokens, cur, "(", ")");
+      const closeP = findMatchingDelimiter(tokens, cur, "(", ")", endLimit);
       const parameters = parseSwiftParams(tokens, cur, closeP);
       let openBrace = closeP + 1;
       let isAsync = false;
@@ -242,7 +244,7 @@ export function analyzeSwiftFiles(files: readonly VirtualFile[]): LanguageAnalys
       }
 
       if (openBrace === -1 || tokens[openBrace]?.value !== "{") return closeP + 1;
-      const closeB = findMatchingDelimiter(tokens, openBrace, "{", "}");
+      const closeB = findMatchingDelimiter(tokens, openBrace, "{", "}", endLimit);
 
       const returnType =
         sliceTokensText(tokens, closeP + 1, openBrace)
@@ -251,7 +253,7 @@ export function analyzeSwiftFiles(files: readonly VirtualFile[]): LanguageAnalys
           .trim() || null;
 
       const qualified = ownerType === null ? funcName : `${ownerType}.${funcName}`;
-      const symId = makeSymbolId(filePath, qualified);
+      const symId = makeUniqueId(makeSymbolId(filePath, qualified), seenSymbolIds);
       const span = makeSpan(filePath, tokens, funcIdx, closeB);
       const exported = !isPrivate;
 
@@ -364,7 +366,7 @@ export function analyzeSwiftFiles(files: readonly VirtualFile[]): LanguageAnalys
                   ? "struct"
                   : "class";
 
-          const typeId = makeSymbolId(filePath, typeName);
+          const typeId = makeUniqueId(makeSymbolId(filePath, typeName), seenSymbolIds);
           const span = makeSpan(filePath, tokens, i, closeBrace);
           const exported = !pendingPrivate;
 
@@ -514,7 +516,11 @@ export function analyzeSwiftFiles(files: readonly VirtualFile[]): LanguageAnalys
 
   for (const pf of parsedFiles) {
     for (const draft of pf.drafts) {
-      if (!symbolByNameGlobal.has(draft.name)) {
+      if (
+        (draft.kind === "function" || draft.kind === "method") &&
+        draft.name !== "init" &&
+        !symbolByNameGlobal.has(draft.name)
+      ) {
         symbolByNameGlobal.set(draft.name, { id: draft.id, moduleId: pf.moduleId });
       }
     }

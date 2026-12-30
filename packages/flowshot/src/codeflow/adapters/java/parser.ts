@@ -25,6 +25,7 @@ import { parseBraceStatements, type ResolvedBraceCall } from "../shared/brace-cf
 import {
   findMatchingDelimiter,
   lexBraceLanguage,
+  makeUniqueId,
   sliceTokensText,
   type SourceToken,
 } from "../shared/brace-scanner.ts";
@@ -148,6 +149,7 @@ export function analyzeJavaFiles(files: readonly VirtualFile[]): LanguageAnalysi
     const exports: ModuleExport[] = [];
     const drafts: JavaSymbolDraft[] = [];
     const typeMethods = new Map<string, Map<string, string>>();
+    const seenSymbolIds = new Map<string, number>();
 
     let i = 0;
 
@@ -223,12 +225,46 @@ export function analyzeJavaFiles(files: readonly VirtualFile[]): LanguageAnalysi
 
         if (nameTok?.kind === "ident") {
           const typeName = nameTok.value;
-          const isPublic = i > 0 && tokens[i - 1]?.value === "public";
+          let modIdx = i - 1;
+          let isPublic = false;
+
+          while (modIdx >= 0) {
+            const prevTok = tokens[modIdx]!;
+
+            if (prevTok.kind === "ident" && JAVA_MODIFIERS.has(prevTok.value)) {
+              if (prevTok.value === "public") isPublic = true;
+              modIdx -= 1;
+              continue;
+            }
+
+            if (prevTok.value === ")") {
+              let depth = 1;
+              modIdx -= 1;
+
+              while (modIdx >= 0 && depth > 0) {
+                if (tokens[modIdx]?.value === ")") depth += 1;
+                else if (tokens[modIdx]?.value === "(") depth -= 1;
+                modIdx -= 1;
+              }
+
+              continue;
+            }
+
+            if (
+              (prevTok.kind === "ident" && modIdx > 0 && tokens[modIdx - 1]?.value === "@") ||
+              prevTok.value === "@"
+            ) {
+              modIdx -= 1;
+              continue;
+            }
+
+            break;
+          }
 
           const symKind: SymbolKind =
             tok.value === "interface" ? "interface" : tok.value === "enum" ? "enum" : "class";
 
-          const typeId = makeSymbolId(filePath, typeName);
+          const typeId = makeUniqueId(makeSymbolId(filePath, typeName), seenSymbolIds);
           let openBrace = i + 2;
 
           while (openBrace < tokens.length && tokens[openBrace]?.value !== "{") openBrace += 1;
@@ -286,9 +322,10 @@ export function analyzeJavaFiles(files: readonly VirtualFile[]): LanguageAnalysi
             if (
               mt.kind === "ident" &&
               !JAVA_CONTROL_KEYWORDS.has(mt.value) &&
+              tokens[m - 1]?.value !== "new" &&
               tokens[m + 1]?.value === "("
             ) {
-              const closeP = findMatchingDelimiter(tokens, m + 1, "(", ")");
+              const closeP = findMatchingDelimiter(tokens, m + 1, "(", ")", closeBrace);
               let afterP = closeP + 1;
 
               // Optional `throws ...`
@@ -303,11 +340,9 @@ export function analyzeJavaFiles(files: readonly VirtualFile[]): LanguageAnalysi
               }
 
               if (tokens[afterP]?.value === "{") {
-                const bodyClose = findMatchingDelimiter(tokens, afterP, "{", "}");
-                const isCtor = mt.value === typeName;
-                const qualified = `${typeName}.${mt.value}`;
-                const mId = makeSymbolId(filePath, qualified);
+                const bodyClose = findMatchingDelimiter(tokens, afterP, "{", "}", closeBrace);
                 let declStart = m;
+                let hasAssignInHeader = false;
 
                 while (
                   declStart > openBrace + 1 &&
@@ -315,8 +350,18 @@ export function analyzeJavaFiles(files: readonly VirtualFile[]): LanguageAnalysi
                   tokens[declStart - 1]?.value !== "}" &&
                   tokens[declStart - 1]?.value !== "{"
                 ) {
+                  if (tokens[declStart - 1]?.value === "=") hasAssignInHeader = true;
                   declStart -= 1;
                 }
+
+                if (hasAssignInHeader) {
+                  m = bodyClose + 1;
+                  continue;
+                }
+
+                const isCtor = mt.value === typeName;
+                const qualified = `${typeName}.${mt.value}`;
+                const mId = makeUniqueId(makeSymbolId(filePath, qualified), seenSymbolIds);
 
                 const headerText = sliceTokensText(tokens, declStart, m);
                 const exported = /\b(public|protected)\b/.test(headerText);

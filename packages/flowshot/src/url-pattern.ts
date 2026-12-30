@@ -124,7 +124,8 @@ export const locationPatternOf = (rawHref: string): string => {
     return basePattern;
   }
 
-  const hashPath = hash.startsWith("#!/") ? hash.slice(2) : hash.slice(1);
+  const rawHashPath = hash.startsWith("#!/") ? hash.slice(2) : hash.slice(1);
+  const hashPath = `/${rawHashPath.replace(/^\/+/, "")}`;
   const hashUrl = canonicalize(hashPath, "http://hash.local");
 
   if (hashUrl === null) return basePattern;
@@ -132,7 +133,9 @@ export const locationPatternOf = (rawHref: string): string => {
 
   if (hashPattern === "/") return basePattern;
 
-  const prefix = basePattern === "/" ? "" : basePattern;
+  if (basePattern === "/") return `/#${hashPattern}`;
 
-  return `${prefix}/#${hashPattern}`;
+  if (basePattern.includes("?")) return `${basePattern}#${hashPattern}`;
+
+  return `${basePattern}/#${hashPattern}`;
 };

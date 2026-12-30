@@ -97,5 +97,7 @@ describe("locationPatternOf", () => {
     expect(locationPatternOf("http://127.0.0.1:4173/#/")).toBe("/");
     expect(locationPatternOf("http://127.0.0.1:4173/docs#section-2")).toBe("/docs");
     expect(locationPatternOf("http://127.0.0.1:4173/#!/items/42")).toBe("/#/items/:id");
+    expect(locationPatternOf("http://127.0.0.1:4173/#//foo/bar")).toBe("/#/foo/bar");
+    expect(locationPatternOf("https://app.test/?lang=en#/items/42")).toBe("/?lang#/items/:id");
   });
 });

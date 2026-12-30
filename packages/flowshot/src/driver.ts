@@ -442,15 +442,24 @@ const buildPageDriver = (options: {
 
         const resolved = canonicalize(ctrl.href, currentHref);
 
+        const isHashRoute =
+          rawTarget !== null &&
+          (rawTarget.hash.startsWith("#/") || rawTarget.hash.startsWith("#!/"));
+
+        const hashRoutePath =
+          isHashRoute && rawTarget !== null
+            ? `/${(rawTarget.hash.startsWith("#!/") ? rawTarget.hash.slice(2) : rawTarget.hash.slice(1)).replace(/^\/+/, "")}`
+            : "";
+
         if (
           rawTarget === null ||
           resolved === null ||
           (startUrl !== null && resolved.origin !== startUrl.origin) ||
-          exclude.test(resolved.pathname)
+          exclude.test(resolved.pathname) ||
+          (isHashRoute && exclude.test(hashRoutePath))
         )
           continue;
 
-        const isHashRoute = rawTarget.hash.startsWith("#/") || rawTarget.hash.startsWith("#!/");
         const targetHref = isHashRoute ? `${resolved.href}${rawTarget.hash}` : resolved.href;
 
         const currentNormalized = (() => {
@@ -495,16 +504,31 @@ const buildPageDriver = (options: {
 
     if (seed !== undefined) {
       for (const extra of seed.extraUrls) {
+        let rawExtra: URL | null = null;
+
+        try {
+          rawExtra = new URL(extra, currentHref);
+        } catch {
+          rawExtra = null;
+        }
+
         const resolved = canonicalize(extra, currentHref);
 
-        if (resolved === null || (startUrl !== null && resolved.origin !== startUrl.origin))
+        if (
+          rawExtra === null ||
+          resolved === null ||
+          (startUrl !== null && resolved.origin !== startUrl.origin)
+        )
           continue;
+
+        const isHashExtra = rawExtra.hash.startsWith("#/") || rawExtra.hash.startsWith("#!/");
+        const extraHref = isHashExtra ? `${resolved.href}${rawExtra.hash}` : resolved.href;
 
         actions.push({
           kind: "navigate",
           role: "link",
-          name: resolved.pathname,
-          target: resolved.href,
+          name: isHashExtra ? rawExtra.hash : resolved.pathname,
+          target: extraHref,
         });
       }
     }

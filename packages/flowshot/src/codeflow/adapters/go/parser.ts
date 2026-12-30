@@ -25,6 +25,7 @@ import { parseBraceStatements, type ResolvedBraceCall } from "../shared/brace-cf
 import {
   findMatchingDelimiter,
   lexBraceLanguage,
+  makeUniqueId,
   sliceTokensText,
   type SourceToken,
 } from "../shared/brace-scanner.ts";
@@ -133,13 +134,66 @@ export function analyzeGoFiles(files: readonly VirtualFile[]): LanguageAnalysisR
     filesByDir.set(dir, list);
   }
 
+  const GO_STDLIB_ROOTS = new Set([
+    "bufio",
+    "bytes",
+    "context",
+    "crypto",
+    "database",
+    "embed",
+    "encoding",
+    "errors",
+    "expvar",
+    "flag",
+    "fmt",
+    "hash",
+    "html",
+    "http",
+    "image",
+    "io",
+    "iter",
+    "log",
+    "maps",
+    "math",
+    "mime",
+    "net",
+    "os",
+    "path",
+    "plugin",
+    "reflect",
+    "regexp",
+    "runtime",
+    "slices",
+    "sort",
+    "strconv",
+    "strings",
+    "sync",
+    "syscall",
+    "testing",
+    "text",
+    "time",
+    "unicode",
+    "unsafe",
+  ]);
+
   const resolveImportToFiles = (importPath: string): string[] => {
     const clean = importPath.replace(/\/+$/, "");
-    const matched: string[] = [];
+    const firstSeg = clean.split("/")[0] ?? "";
+
+    // Standard library imports (`context`, `net/http`, `encoding/json`) have no dot in the first segment
+    if (GO_STDLIB_ROOTS.has(firstSeg)) return [];
+
+    let bestDirLen = -1;
+    let matched: string[] = [];
 
     for (const [dir, paths] of filesByDir.entries()) {
       if (dir !== "." && (clean === dir || clean.endsWith(`/${dir}`))) {
-        matched.push(...paths);
+        if (dir.length > bestDirLen) {
+          bestDirLen = dir.length;
+          matched = [...paths];
+        } else if (dir.length === bestDirLen) {
+          matched.push(...paths);
+        }
       }
     }
 
@@ -171,6 +225,7 @@ export function analyzeGoFiles(files: readonly VirtualFile[]): LanguageAnalysisR
     const localByName = new Map<string, string>();
     const typeMethods = new Map<string, Map<string, string>>();
     const typeSymbolIds = new Map<string, string>();
+    const seenSymbolIds = new Map<string, number>();
 
     const recordImport = (alias: string | null, rawSpec: string, span: SourceSpan): void => {
       const spec = stripQuotes(rawSpec);
@@ -354,9 +409,26 @@ export function analyzeGoFiles(files: readonly VirtualFile[]): LanguageAnalysisR
             let openBrace = closeParams + 1;
 
             while (openBrace < tokens.length && tokens[openBrace]?.value !== "{") {
-              if (tokens[openBrace]?.value === ";") {
+              const curVal = tokens[openBrace]?.value;
+
+              if (
+                curVal === ";" ||
+                curVal === "func" ||
+                curVal === "type" ||
+                curVal === "var" ||
+                curVal === "const"
+              ) {
                 openBrace = -1;
                 break;
+              }
+
+              // Skip inline `struct{...}` or `interface{...}` return types without mistaking their `{` for the func body
+              if (
+                (curVal === "struct" || curVal === "interface") &&
+                tokens[openBrace + 1]?.value === "{"
+              ) {
+                openBrace = findMatchingDelimiter(tokens, openBrace + 1, "{", "}") + 1;
+                continue;
               }
 
               openBrace += 1;
@@ -369,7 +441,7 @@ export function analyzeGoFiles(files: readonly VirtualFile[]): LanguageAnalysisR
               const qualifiedName =
                 receiverType === null ? nameTok.value : `${receiverType}.${nameTok.value}`;
 
-              const symId = makeSymbolId(filePath, qualifiedName);
+              const symId = makeUniqueId(makeSymbolId(filePath, qualifiedName), seenSymbolIds);
               const span = makeSpan(filePath, tokens, i, closeBrace);
               const exported = isGoExported(nameTok.value);
 

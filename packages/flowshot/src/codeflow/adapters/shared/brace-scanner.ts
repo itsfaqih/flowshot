@@ -16,6 +16,7 @@ export interface LexerOptions {
   readonly singleQuoteStrings?: boolean;
   readonly backtickStrings?: boolean;
   readonly tripleQuoteStrings?: boolean;
+  readonly tripleQuoteNoEscape?: boolean;
 }
 
 /**
@@ -140,7 +141,7 @@ export function lexBraceLanguage(source: string, opts: LexerOptions): SourceToke
       advance();
 
       while (i < len && !source.startsWith('"""', i)) {
-        if (source[i] === "\\") {
+        if (!opts.tripleQuoteNoEscape && source[i] === "\\") {
           advance();
 
           if (i < len) advance();
@@ -307,7 +308,6 @@ export function lexBraceLanguage(source: string, opts: LexerOptions): SourceToke
       two === "&&" ||
       two === "||" ||
       two === "??" ||
-      two === "?->" ||
       two === ".."
     ) {
       advance();
@@ -342,10 +342,12 @@ export function findMatchingDelimiter(
   openIndex: number,
   openVal: string,
   closeVal: string,
+  limit: number = tokens.length,
 ): number {
+  const bound = Math.min(limit, tokens.length);
   let depth = 0;
 
-  for (let i = openIndex; i < tokens.length; i += 1) {
+  for (let i = openIndex; i < bound; i += 1) {
     const t = tokens[i]!;
 
     if (t.kind === "punct" && t.value === openVal) {
@@ -357,7 +359,40 @@ export function findMatchingDelimiter(
     }
   }
 
-  return tokens.length - 1;
+  return Math.max(openIndex, bound - 1);
+}
+
+/** Skips a balanced generic `<...>` argument list, returning the index after the closing `>`. */
+export function skipAngleBrackets(
+  tokens: readonly SourceToken[],
+  openIndex: number,
+  limit: number = tokens.length,
+): number {
+  const bound = Math.min(limit, tokens.length);
+
+  if (tokens[openIndex]?.value !== "<") return openIndex;
+  let depth = 0;
+
+  for (let i = openIndex; i < bound; i += 1) {
+    const val = tokens[i]?.value;
+
+    if (val === "<") depth += 1;
+    else if (val === ">") {
+      depth -= 1;
+
+      if (depth === 0) return i + 1;
+    }
+  }
+
+  return openIndex + 1;
+}
+
+/** Deterministically disambiguates duplicate IDs within a file (`base`, `base#2`, `base#3`, ...). */
+export function makeUniqueId(base: string, seen: Map<string, number>): string {
+  const count = (seen.get(base) ?? 0) + 1;
+  seen.set(base, count);
+
+  return count === 1 ? base : `${base}#${count}`;
 }
 
 export function sliceTokensText(

@@ -39,19 +39,57 @@ const makeSpan = (
   return { file: filePath, startLine, startCol, endLine, endCol };
 };
 
+const STATEMENT_BOUNDARY_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "break",
+  "continue",
+  "if",
+  "for",
+  "while",
+  "switch",
+  "when",
+  "try",
+]);
+
 const findNextBrace = (tokens: readonly SourceToken[], start: number, end: number): number => {
   let parenDepth = 0;
   let bracketDepth = 0;
+  let closedTopParen = false;
 
   for (let i = start; i < end; i += 1) {
     const tok = tokens[i]!;
 
     if (tok.kind === "punct") {
       if (tok.value === "(") parenDepth += 1;
-      else if (tok.value === ")") parenDepth = Math.max(0, parenDepth - 1);
-      else if (tok.value === "[") bracketDepth += 1;
+      else if (tok.value === ")") {
+        parenDepth = Math.max(0, parenDepth - 1);
+
+        if (parenDepth === 0 && bracketDepth === 0) closedTopParen = true;
+      } else if (tok.value === "[") bracketDepth += 1;
       else if (tok.value === "]") bracketDepth = Math.max(0, bracketDepth - 1);
       else if (tok.value === "{" && parenDepth === 0 && bracketDepth === 0) return i;
+      else if ((tok.value === ";" || tok.value === "}") && parenDepth === 0 && bracketDepth === 0) {
+        return -1;
+      }
+    } else if (
+      parenDepth === 0 &&
+      bracketDepth === 0 &&
+      tok.kind === "ident" &&
+      STATEMENT_BOUNDARY_KEYWORDS.has(tok.value)
+    ) {
+      return -1;
+    } else if (
+      closedTopParen &&
+      parenDepth === 0 &&
+      bracketDepth === 0 &&
+      tok.kind === "ident" &&
+      tok.value !== "else" &&
+      tok.value !== "where" &&
+      tok.value !== "throws"
+    ) {
+      // Braceless `if (cond) doSomething()` or `for (...) stmt`
+      return -1;
     }
   }
 
@@ -143,7 +181,7 @@ export function parseBraceStatements(
       if (tokens[i]?.kind === "ident") i += 1;
 
       if (tokens[i]?.value === "(") {
-        i = findMatchingDelimiter(tokens, i, "(", ")") + 1;
+        i = findMatchingDelimiter(tokens, i, "(", ")", rangeEnd) + 1;
       }
 
       continue;
@@ -158,7 +196,7 @@ export function parseBraceStatements(
       const openBrace = findNextBrace(tokens, i + 1, rangeEnd);
 
       if (openBrace !== -1 && openBrace < rangeEnd) {
-        const closeBrace = findMatchingDelimiter(tokens, openBrace, "{", "}");
+        const closeBrace = findMatchingDelimiter(tokens, openBrace, "{", "}", rangeEnd);
 
         const cond = sliceTokensText(tokens, i + 1, openBrace)
           .replace(/\belse\s*$/, "")
@@ -178,12 +216,12 @@ export function parseBraceStatements(
       }
     }
 
-    // `if ... { ... } else if ... { ... } else { ... }`
+    // `if ... { ... } else if ... { ... } else { ... }` (and braceless single-statement `if (cond) stmt;`)
     if (tok.kind === "ident" && tok.value === "if") {
       const openBrace = findNextBrace(tokens, i + 1, rangeEnd);
 
       if (openBrace !== -1 && openBrace < rangeEnd) {
-        const closeBrace = findMatchingDelimiter(tokens, openBrace, "{", "}");
+        const closeBrace = findMatchingDelimiter(tokens, openBrace, "{", "}", rangeEnd);
         const cond = sliceTokensText(tokens, i + 1, openBrace).replace(/^\((.*)\)$/, "$1");
         const thenBranch = parseBraceStatements(tokens, openBrace + 1, closeBrace, config);
         let cur = closeBrace + 1;
@@ -197,7 +235,7 @@ export function parseBraceStatements(
 
             if (nestedEnd !== -1) {
               // Find end of full else-if chain
-              let chainEnd = findMatchingDelimiter(tokens, nestedEnd, "{", "}") + 1;
+              let chainEnd = findMatchingDelimiter(tokens, nestedEnd, "{", "}", rangeEnd) + 1;
 
               while (
                 chainEnd < rangeEnd &&
@@ -207,16 +245,24 @@ export function parseBraceStatements(
                 const b = findNextBrace(tokens, chainEnd + 1, rangeEnd);
 
                 if (b === -1) break;
-                chainEnd = findMatchingDelimiter(tokens, b, "{", "}") + 1;
+                chainEnd = findMatchingDelimiter(tokens, b, "{", "}", rangeEnd) + 1;
               }
 
               elseBranch = parseBraceStatements(tokens, cur, Math.min(chainEnd, rangeEnd), config);
               cur = Math.min(chainEnd, rangeEnd);
+            } else {
+              const singleEnd = findStatementEnd(tokens, cur, rangeEnd);
+              elseBranch = parseBraceStatements(tokens, cur, singleEnd, config);
+              cur = singleEnd;
             }
           } else if (cur < rangeEnd && tokens[cur]?.value === "{") {
-            const elseClose = findMatchingDelimiter(tokens, cur, "{", "}");
+            const elseClose = findMatchingDelimiter(tokens, cur, "{", "}", rangeEnd);
             elseBranch = parseBraceStatements(tokens, cur + 1, elseClose, config);
             cur = elseClose + 1;
+          } else if (cur < rangeEnd) {
+            const singleEnd = findStatementEnd(tokens, cur, rangeEnd);
+            elseBranch = parseBraceStatements(tokens, cur, singleEnd, config);
+            cur = singleEnd;
           }
         }
 
@@ -230,6 +276,24 @@ export function parseBraceStatements(
         i = cur;
         continue;
       }
+
+      if (tokens[i + 1]?.value === "(") {
+        const closeCond = findMatchingDelimiter(tokens, i + 1, "(", ")", rangeEnd);
+        const cond = sliceTokensText(tokens, i + 2, closeCond);
+        const stmtStart = closeCond + 1;
+        const stmtEnd = findStatementEnd(tokens, stmtStart, rangeEnd);
+        const thenBranch = parseBraceStatements(tokens, stmtStart, stmtEnd, config);
+
+        statements.push({
+          kind: "if",
+          condition: cond || "condition",
+          span: makeSpan(config.filePath, tokens, i, Math.max(stmtStart, stmtEnd - 1)),
+          thenBranch,
+          elseBranch: [],
+        });
+        i = Math.max(i + 1, stmtEnd);
+        continue;
+      }
     }
 
     // `switch` / `when` / `select`
@@ -237,7 +301,7 @@ export function parseBraceStatements(
       const openBrace = findNextBrace(tokens, i + 1, rangeEnd);
 
       if (openBrace !== -1 && openBrace < rangeEnd) {
-        const closeBrace = findMatchingDelimiter(tokens, openBrace, "{", "}");
+        const closeBrace = findMatchingDelimiter(tokens, openBrace, "{", "}", rangeEnd);
         const expr = sliceTokensText(tokens, i + 1, openBrace).replace(/^\((.*)\)$/, "$1");
 
         const cases: {
@@ -321,7 +385,7 @@ export function parseBraceStatements(
             const afterArrow = arrowIdx + 1;
 
             if (tokens[afterArrow]?.value === "{") {
-              const armClose = findMatchingDelimiter(tokens, afterArrow, "{", "}");
+              const armClose = findMatchingDelimiter(tokens, afterArrow, "{", "}", closeBrace);
               cases.push({
                 label: label || "branch",
                 isDefault,
@@ -360,7 +424,7 @@ export function parseBraceStatements(
       const openBrace = findNextBrace(tokens, i + 1, rangeEnd);
 
       if (openBrace !== -1 && openBrace < rangeEnd) {
-        const closeBrace = findMatchingDelimiter(tokens, openBrace, "{", "}");
+        const closeBrace = findMatchingDelimiter(tokens, openBrace, "{", "}", rangeEnd);
         const header = sliceTokensText(tokens, i, openBrace);
         const body = parseBraceStatements(tokens, openBrace + 1, closeBrace, config);
 
@@ -380,7 +444,7 @@ export function parseBraceStatements(
       const openBrace = findNextBrace(tokens, i + 1, rangeEnd);
 
       if (openBrace !== -1 && openBrace < rangeEnd) {
-        const closeBrace = findMatchingDelimiter(tokens, openBrace, "{", "}");
+        const closeBrace = findMatchingDelimiter(tokens, openBrace, "{", "}", rangeEnd);
         const tryBody = parseBraceStatements(tokens, openBrace + 1, closeBrace, config);
         let cur = closeBrace + 1;
         let catchBody: GenericStmt[] = [];
@@ -398,7 +462,7 @@ export function parseBraceStatements(
           const cbOpen = findNextBrace(tokens, cur + 1, rangeEnd);
 
           if (cbOpen === -1) break;
-          const cbClose = findMatchingDelimiter(tokens, cbOpen, "{", "}");
+          const cbClose = findMatchingDelimiter(tokens, cbOpen, "{", "}", rangeEnd);
           catchLabel = sliceTokensText(tokens, catchStart, cbOpen) || "catch";
           catchSpan = makeSpan(config.filePath, tokens, catchStart, cbClose);
           catchBody.push(...parseBraceStatements(tokens, cbOpen + 1, cbClose, config));
@@ -410,7 +474,7 @@ export function parseBraceStatements(
           const finOpen = findNextBrace(tokens, cur + 1, rangeEnd);
 
           if (finOpen !== -1) {
-            const finClose = findMatchingDelimiter(tokens, finOpen, "{", "}");
+            const finClose = findMatchingDelimiter(tokens, finOpen, "{", "}", rangeEnd);
             finallySpan = makeSpan(config.filePath, tokens, finStart, finClose);
             finallyBody = parseBraceStatements(tokens, finOpen + 1, finClose, config);
             cur = finClose + 1;

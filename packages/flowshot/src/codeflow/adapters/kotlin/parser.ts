@@ -32,6 +32,8 @@ import { parseBraceStatements, type ResolvedBraceCall } from "../shared/brace-cf
 import {
   findMatchingDelimiter,
   lexBraceLanguage,
+  makeUniqueId,
+  skipAngleBrackets,
   sliceTokensText,
   type SourceToken,
 } from "../shared/brace-scanner.ts";
@@ -39,6 +41,7 @@ import { buildGenericCfg, type SimpleCallRef } from "../shared/cfg-builder.ts";
 
 interface KotlinSymbolDraft {
   readonly id: string;
+  readonly componentId: string | null;
   readonly moduleId: string;
   readonly name: string;
   readonly qualifiedName: string;
@@ -53,6 +56,8 @@ interface KotlinSymbolDraft {
   readonly span: SourceSpan;
   readonly bodyStart: number;
   readonly bodyEnd: number;
+  readonly exprStart: number;
+  readonly exprEnd: number;
 }
 
 interface ParsedKotlinFile {
@@ -166,6 +171,7 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
       blockComments: true,
       nestedBlockComments: true,
       tripleQuoteStrings: true,
+      tripleQuoteNoEscape: true,
     });
 
     let packageName = "";
@@ -173,6 +179,8 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
     const exports: ModuleExport[] = [];
     const drafts: KotlinSymbolDraft[] = [];
     const typeMethods = new Map<string, Map<string, string>>();
+    const seenSymbolIds = new Map<string, number>();
+    const seenComponentIds = new Map<string, number>();
 
     const parseFunctionAt = (
       funIdx: number,
@@ -185,25 +193,36 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
     ): number => {
       let cur = funIdx + 1;
 
-      // Optional generic `<T>`
+      // Optional nested generic `<T : Comparable<T>>`
       if (tokens[cur]?.value === "<") {
-        while (cur < endLimit && tokens[cur]?.value !== ">") cur += 1;
-        cur += 1;
+        cur = skipAngleBrackets(tokens, cur, endLimit);
       }
 
-      // Optional receiver `Type.name`
+      // Optional extension receiver `Type.name` or `Type<A>.name`
+      let receiverType: string | null = null;
       let nameTok = tokens[cur];
 
-      if (nameTok?.kind === "ident" && tokens[cur + 1]?.value === ".") {
-        cur += 2;
-        nameTok = tokens[cur];
+      if (nameTok?.kind === "ident") {
+        let probe = cur + 1;
+
+        if (tokens[probe]?.value === "<") {
+          probe = skipAngleBrackets(tokens, probe, endLimit);
+        }
+
+        if (tokens[probe]?.value === "?") probe += 1;
+
+        if (tokens[probe]?.value === "." && tokens[probe + 1]?.kind === "ident") {
+          receiverType = nameTok.value;
+          cur = probe + 1;
+          nameTok = tokens[cur];
+        }
       }
 
       if (nameTok?.kind !== "ident") return funIdx + 1;
       cur += 1;
 
       if (tokens[cur]?.value !== "(") return cur;
-      const closeP = findMatchingDelimiter(tokens, cur, "(", ")");
+      const closeP = findMatchingDelimiter(tokens, cur, "(", ")", endLimit);
       const parameters = parseKotlinParams(tokens, cur, closeP);
       let afterP = closeP + 1;
 
@@ -216,12 +235,18 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
         afterP += 1;
       }
 
-      // Scan onto next line if `{` starts on following line
+      // Scan onto next line if `{` or `=` starts on following line
       if (tokens[afterP]?.value !== "{" && tokens[afterP]?.value !== "=") {
         let probe = afterP;
 
         while (probe < endLimit && tokens[probe]?.value !== "{" && tokens[probe]?.value !== "=") {
-          if (tokens[probe]?.value === "fun" || tokens[probe]?.value === "class") {
+          if (
+            tokens[probe]?.value === "fun" ||
+            tokens[probe]?.value === "class" ||
+            tokens[probe]?.value === "interface" ||
+            tokens[probe]?.value === "object" ||
+            tokens[probe]?.value === "@"
+          ) {
             probe = endLimit;
             break;
           }
@@ -229,7 +254,9 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
           probe += 1;
         }
 
-        if (probe < endLimit && tokens[probe]?.value === "{") afterP = probe;
+        if (probe < endLimit && (tokens[probe]?.value === "{" || tokens[probe]?.value === "=")) {
+          afterP = probe;
+        }
       }
 
       const returnType =
@@ -239,17 +266,78 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
 
       let bodyStart = -1;
       let bodyEnd = -1;
+      let exprStart = -1;
+      let exprEnd = -1;
       let endIdx = afterP;
 
       if (tokens[afterP]?.value === "{") {
-        const closeB = findMatchingDelimiter(tokens, afterP, "{", "}");
+        const closeB = findMatchingDelimiter(tokens, afterP, "{", "}", endLimit);
         bodyStart = afterP + 1;
         bodyEnd = closeB;
         endIdx = closeB;
+      } else if (tokens[afterP]?.value === "=") {
+        exprStart = afterP + 1;
+        let scanExpr = exprStart;
+        let parenDepth = 0;
+        let bracketDepth = 0;
+        let braceDepth = 0;
+        const eqLine = tokens[afterP]?.line ?? 1;
+
+        while (scanExpr < endLimit) {
+          const et = tokens[scanExpr]!;
+
+          if (et.kind === "eof") break;
+
+          if (et.value === "(") parenDepth += 1;
+          else if (et.value === ")") parenDepth = Math.max(0, parenDepth - 1);
+          else if (et.value === "[") bracketDepth += 1;
+          else if (et.value === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+          else if (et.value === "{") braceDepth += 1;
+          else if (et.value === "}") {
+            if (braceDepth === 0) break;
+            braceDepth -= 1;
+          }
+
+          const nextTok = tokens[scanExpr + 1];
+
+          if (
+            parenDepth === 0 &&
+            bracketDepth === 0 &&
+            braceDepth === 0 &&
+            nextTok !== undefined &&
+            nextTok.line > et.line &&
+            et.line >= eqLine &&
+            et.value !== "=" &&
+            et.value !== "." &&
+            et.value !== "+" &&
+            et.value !== "-" &&
+            nextTok.value !== "." &&
+            nextTok.value !== "{"
+          ) {
+            scanExpr += 1;
+            break;
+          }
+
+          scanExpr += 1;
+        }
+
+        exprEnd = scanExpr;
+        endIdx = Math.max(afterP, scanExpr - 1);
       }
 
-      const qualified = ownerType === null ? nameTok.value : `${ownerType}.${nameTok.value}`;
-      const symId = makeSymbolId(filePath, qualified);
+      const qualified =
+        ownerType !== null
+          ? `${ownerType}.${nameTok.value}`
+          : receiverType !== null
+            ? `${receiverType}.${nameTok.value}`
+            : nameTok.value;
+
+      const symId = makeUniqueId(makeSymbolId(filePath, qualified), seenSymbolIds);
+
+      const componentId = isComposable
+        ? makeUniqueId(makeComponentId(filePath, nameTok.value), seenComponentIds)
+        : null;
+
       const span = makeSpan(filePath, tokens, funIdx, endIdx);
       const exported = !isPrivate;
 
@@ -267,6 +355,7 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
 
       drafts.push({
         id: symId,
+        componentId,
         moduleId,
         name: nameTok.value,
         qualifiedName: qualified,
@@ -281,6 +370,8 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
         span,
         bodyStart,
         bodyEnd,
+        exprStart,
+        exprEnd,
       });
 
       if (exported && ownerType === null) {
@@ -411,28 +502,78 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
           const symKind: SymbolKind =
             tok.value === "interface" ? "interface" : isEnum ? "enum" : "class";
 
-          const typeId = makeSymbolId(filePath, typeName);
+          const typeId = makeUniqueId(makeSymbolId(filePath, typeName), seenSymbolIds);
           let scan = i + 2;
 
+          // Optional generic `<T>` on class/interface
+          if (tokens[scan]?.value === "<") {
+            scan = skipAngleBrackets(tokens, scan, tokens.length);
+          }
+
+          // Optional primary constructor (may span multiple lines) and modifiers like `constructor(...)`
           while (
             scan < tokens.length &&
-            tokens[scan]?.value !== "{" &&
-            tokens[scan]?.line === nameTok.line
+            tokens[scan]?.kind === "ident" &&
+            (tokens[scan]?.value === "private" ||
+              tokens[scan]?.value === "internal" ||
+              tokens[scan]?.value === "protected" ||
+              tokens[scan]?.value === "public" ||
+              tokens[scan]?.value === "constructor")
           ) {
             scan += 1;
           }
 
-          let closeB = scan;
-
-          if (tokens[scan]?.value === "{") {
-            closeB = findMatchingDelimiter(tokens, scan, "{", "}");
+          if (tokens[scan]?.value === "(") {
+            scan = findMatchingDelimiter(tokens, scan, "(", ")") + 1;
           }
+
+          // Optional `: SuperType(...), Interface` clause (may span multiple lines)
+          if (tokens[scan]?.value === ":") {
+            scan += 1;
+
+            while (scan < tokens.length) {
+              const st = tokens[scan]!;
+
+              if (st.kind === "eof" || st.value === "{") break;
+
+              if (st.value === "(") {
+                scan = findMatchingDelimiter(tokens, scan, "(", ")") + 1;
+                continue;
+              }
+
+              if (st.value === "<") {
+                scan = skipAngleBrackets(tokens, scan, tokens.length);
+                continue;
+              }
+
+              const prevTok = tokens[scan - 1];
+
+              if (
+                prevTok !== undefined &&
+                st.line > prevTok.line &&
+                prevTok.value !== ":" &&
+                prevTok.value !== "," &&
+                st.value !== ","
+              ) {
+                break;
+              }
+
+              scan += 1;
+            }
+          }
+
+          const hasBody = tokens[scan]?.value === "{";
+
+          const closeB = hasBody
+            ? findMatchingDelimiter(tokens, scan, "{", "}")
+            : Math.max(i + 1, scan - 1);
 
           const span = makeSpan(filePath, tokens, i, closeB);
           const exported = !pendingPrivate;
 
           drafts.push({
             id: typeId,
+            componentId: null,
             moduleId,
             name: typeName,
             qualifiedName: typeName,
@@ -447,6 +588,8 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
             span,
             bodyStart: -1,
             bodyEnd: -1,
+            exprStart: -1,
+            exprEnd: -1,
           });
 
           if (exported) {
@@ -460,7 +603,7 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
             });
           }
 
-          if (tokens[scan]?.value === "{") {
+          if (hasBody) {
             let m = scan + 1;
             let mComp = false;
             let mSusp = false;
@@ -475,7 +618,8 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
                 if (tokens[m + 1]?.value === "Composable") mComp = true;
                 m += 2;
 
-                if (tokens[m]?.value === "(") m = findMatchingDelimiter(tokens, m, "(", ")") + 1;
+                if (tokens[m]?.value === "(")
+                  m = findMatchingDelimiter(tokens, m, "(", ")", closeB) + 1;
                 continue;
               }
 
@@ -506,7 +650,7 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
           pendingComposable = false;
           pendingSuspend = false;
           pendingPrivate = false;
-          i = closeB + 1;
+          i = hasBody ? closeB + 1 : Math.max(i + 2, scan);
           continue;
         }
       }
@@ -534,7 +678,7 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
   }
 
   const funcByNameGlobal = new Map<string, { id: string; moduleId: string }>();
-  const composableByName = new Map<string, string>();
+  const composableByName = new Map<string, { id: string; moduleId: string }>();
 
   for (const pf of parsedFiles) {
     for (const draft of pf.drafts) {
@@ -542,8 +686,8 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
         funcByNameGlobal.set(draft.name, { id: draft.id, moduleId: pf.moduleId });
       }
 
-      if (draft.isComposable) {
-        composableByName.set(draft.name, makeComponentId(pf.path, draft.name));
+      if (draft.isComposable && draft.componentId !== null && !composableByName.has(draft.name)) {
+        composableByName.set(draft.name, { id: draft.componentId, moduleId: pf.moduleId });
       }
     }
   }
@@ -555,6 +699,120 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
   const componentEdges: ComponentEdge[] = [];
   const callEdgeDedup = new Set<string>();
   const compEdgeDedup = new Set<string>();
+
+  const emitComposeComponent = (
+    pf: ParsedKotlinFile,
+    draft: KotlinSymbolDraft,
+    scanStart: number,
+    scanEnd: number,
+  ): void => {
+    const cmpId = draft.componentId ?? makeComponentId(pf.path, draft.name);
+    const hooks = new Set<string>();
+    const renderNodes: ComponentRenderNode[] = [];
+    const renderEdges: ComponentRenderEdge[] = [];
+    const rootRenderId = makeComponentRenderNodeId(cmpId, 0, "root");
+
+    renderNodes.push({
+      id: rootRenderId,
+      kind: "root",
+      label: `@Composable ${draft.name}`,
+      targetComponentId: cmpId,
+      targetComponentName: draft.name,
+      detail: null,
+      span: draft.span,
+    });
+
+    if (scanStart >= 0 && scanEnd > scanStart) {
+      for (let k = scanStart; k < scanEnd; k += 1) {
+        const tok = pf.tokens[k]!;
+
+        if (tok.kind === "ident" && COMPOSE_HOOKS.has(tok.value)) {
+          hooks.add(tok.value);
+        }
+
+        if (
+          tok.kind === "ident" &&
+          /^[A-Z][A-Za-z0-9_]*$/.test(tok.value) &&
+          !COMPOSE_IGNORED_CALLS.has(tok.value) &&
+          (pf.tokens[k + 1]?.value === "(" || pf.tokens[k + 1]?.value === "{")
+        ) {
+          const targetCmp = composableByName.get(tok.value) ?? null;
+          const targetCmpId = targetCmp?.id ?? null;
+
+          if (targetCmpId === cmpId) continue;
+          const childNodeId = makeComponentRenderNodeId(cmpId, renderNodes.length, "child");
+
+          renderNodes.push({
+            id: childNodeId,
+            kind: "child",
+            label: `<${tok.value} />`,
+            targetComponentId: targetCmpId,
+            targetComponentName: tok.value,
+            detail: null,
+            span: makeSpan(pf.path, pf.tokens, k, k),
+          });
+          renderEdges.push({
+            id: `cre:${rootRenderId}->${childNodeId}:${renderEdges.length}`,
+            from: rootRenderId,
+            to: childNodeId,
+            label: null,
+            style: "solid",
+          });
+
+          const edgeId = makeComponentEdgeId(cmpId, targetCmpId ?? tok.value, tok.line, "direct");
+
+          if (!compEdgeDedup.has(edgeId)) {
+            compEdgeDedup.add(edgeId);
+            componentEdges.push({
+              id: edgeId,
+              fromComponentId: cmpId,
+              toComponentId: targetCmpId,
+              toComponentName: tok.value,
+              kind: "direct",
+              condition: null,
+              propsPassed: [],
+              line: tok.line,
+              isExternal: targetCmpId === null,
+            });
+          }
+
+          // Synthesize same-package cross-file ModuleEdge so Lean 4 change-impact tracks Compose dependencies
+          if (targetCmp !== null && targetCmp.moduleId !== pf.moduleId) {
+            const mEdgeId = makeModuleEdgeId(pf.moduleId, targetCmp.moduleId, "import");
+
+            if (!moduleEdgeDedup.has(mEdgeId)) {
+              moduleEdgeDedup.add(mEdgeId);
+              moduleEdges.push({
+                id: mEdgeId,
+                fromModuleId: pf.moduleId,
+                toModuleId: targetCmp.moduleId,
+                kind: "import",
+                specifiers: [tok.value],
+                line: tok.line,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    components.push({
+      id: cmpId,
+      moduleId: pf.moduleId,
+      name: draft.name,
+      framework: "compose",
+      props: draft.parameters.map((p) => p.split(":")[0]?.trim() ?? p),
+      emits: [],
+      slots: [],
+      hooks: [...hooks].sort(compareStrings),
+      symbolId: draft.id,
+      exported: draft.exported,
+      isDefaultExport: false,
+      span: draft.span,
+      renderNodes,
+      renderEdges,
+    });
+  };
 
   for (const pf of parsedFiles) {
     for (const draft of pf.drafts) {
@@ -575,6 +833,11 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
           hasControlFlow: false,
           cfg: null,
         });
+
+        if (draft.isComposable) {
+          emitComposeComponent(pf, draft, draft.exprStart, draft.exprEnd);
+        }
+
         continue;
       }
 
@@ -664,92 +927,7 @@ export function analyzeKotlinFiles(files: readonly VirtualFile[]): LanguageAnaly
 
       // Extract Jetpack Compose UI component node & rendered child composables
       if (draft.isComposable) {
-        const cmpId = makeComponentId(pf.path, draft.name);
-        const hooks = new Set<string>();
-        const renderNodes: ComponentRenderNode[] = [];
-        const renderEdges: ComponentRenderEdge[] = [];
-        const rootRenderId = makeComponentRenderNodeId(cmpId, 0, "root");
-
-        renderNodes.push({
-          id: rootRenderId,
-          kind: "root",
-          label: `@Composable ${draft.name}`,
-          targetComponentId: cmpId,
-          targetComponentName: draft.name,
-          detail: null,
-          span: draft.span,
-        });
-
-        for (let k = draft.bodyStart; k < draft.bodyEnd; k += 1) {
-          const tok = pf.tokens[k]!;
-
-          if (tok.kind === "ident" && COMPOSE_HOOKS.has(tok.value)) {
-            hooks.add(tok.value);
-          }
-
-          if (
-            tok.kind === "ident" &&
-            /^[A-Z][A-Za-z0-9_]*$/.test(tok.value) &&
-            !COMPOSE_IGNORED_CALLS.has(tok.value) &&
-            (pf.tokens[k + 1]?.value === "(" || pf.tokens[k + 1]?.value === "{")
-          ) {
-            const targetCmpId = composableByName.get(tok.value) ?? null;
-
-            if (targetCmpId === cmpId) continue;
-            const childNodeId = makeComponentRenderNodeId(cmpId, renderNodes.length, "child");
-
-            renderNodes.push({
-              id: childNodeId,
-              kind: "child",
-              label: `<${tok.value} />`,
-              targetComponentId: targetCmpId,
-              targetComponentName: tok.value,
-              detail: null,
-              span: makeSpan(pf.path, pf.tokens, k, k),
-            });
-            renderEdges.push({
-              id: `cre:${rootRenderId}->${childNodeId}:${renderEdges.length}`,
-              from: rootRenderId,
-              to: childNodeId,
-              label: null,
-              style: "solid",
-            });
-
-            const edgeId = makeComponentEdgeId(cmpId, targetCmpId ?? tok.value, tok.line, "direct");
-
-            if (!compEdgeDedup.has(edgeId)) {
-              compEdgeDedup.add(edgeId);
-              componentEdges.push({
-                id: edgeId,
-                fromComponentId: cmpId,
-                toComponentId: targetCmpId,
-                toComponentName: tok.value,
-                kind: "direct",
-                condition: null,
-                propsPassed: [],
-                line: tok.line,
-                isExternal: targetCmpId === null,
-              });
-            }
-          }
-        }
-
-        components.push({
-          id: cmpId,
-          moduleId: pf.moduleId,
-          name: draft.name,
-          framework: "compose",
-          props: draft.parameters.map((p) => p.split(":")[0]?.trim() ?? p),
-          emits: [],
-          slots: [],
-          hooks: [...hooks].sort(compareStrings),
-          symbolId: draft.id,
-          exported: draft.exported,
-          isDefaultExport: false,
-          span: draft.span,
-          renderNodes,
-          renderEdges,
-        });
+        emitComposeComponent(pf, draft, draft.bodyStart, draft.bodyEnd);
       }
     }
 

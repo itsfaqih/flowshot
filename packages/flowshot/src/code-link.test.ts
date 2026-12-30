@@ -518,4 +518,197 @@ void parseRoute;
       ),
     ).toBe(true);
   });
+
+  test("handles overloads, bodiless/multi-line Kotlin classes, expression-body Composables, Java modifiers/braceless ifs, Go forward decls, and malformed delimiters", () => {
+    const files: VirtualFile[] = [
+      {
+        path: "android/ScreenA.kt",
+        content: `package com.demo.ui
+
+data class User(val id: String)
+
+@Composable
+fun UserCard(user: User) = BadgeChip(label = user.id)
+
+class HomeViewModel(
+    private val repo: String,
+) : BaseViewModel() {
+    fun load() {
+        val raw = """C:\\dir\\"""
+        if (raw.isNotEmpty()) return
+        refresh()
+    }
+
+    fun <T : Comparable<T>> sortItems(xs: List<T>): List<T> {
+        return xs
+    }
+}
+
+fun String.parse(): Int { return 1 }
+fun Int.parse(): Int { return 2 }
+fun helper(x: Int): Int { return x }
+fun helper(x: String): Int { return 0 }
+`,
+      },
+      {
+        path: "android/BadgeChip.kt",
+        content: `package com.demo.ui
+
+@Composable
+fun BadgeChip(label: String) {
+    Text(label)
+}
+`,
+      },
+      {
+        path: "jvm/Service.java",
+        content: `package com.demo;
+
+public final class Service {
+    private final Runnable task = new Runnable() {
+        public void run() { work(); }
+    };
+
+    public Service() {}
+    public Service(int seed) {}
+
+    public int process(int x, int y) {
+        if (x < 0) return -1;
+        if (y > 0) {
+            return work();
+        }
+        return 0;
+    }
+
+    public int process(long x) { return 1; }
+    private int work() { return 42; }
+}
+`,
+      },
+      {
+        path: "go/pkg/worker.go",
+        content: `package pkg
+
+import "context"
+
+func init() {}
+func init() {}
+
+func fastHash(x uint64) uintptr
+
+func Empty() struct{} {
+    return struct{}{}
+}
+
+func Compute(ctx context.Context) int {
+    return 1
+}
+`,
+      },
+      {
+        path: "go/context/local.go",
+        content: `package context
+
+func LocalOnly() {}
+`,
+      },
+      {
+        path: "ios/Overloads.swift",
+        content: `import SwiftUI
+
+struct Loader {
+    init(id: Int) {}
+    init(name: String) {}
+    func fetch<T: Sequence<Int>>(id: Int) -> Int { return id }
+    func fetch(name: String) -> Int { return 0 }
+}
+`,
+      },
+      {
+        path: "broken/Malformed.kt",
+        content: `fun broken(x: Int) { if (x > 0) { val s = """unterminated`,
+      },
+      {
+        path: "broken/Malformed.java",
+        content: `public class Broken { void run() { if (true) {`,
+      },
+    ];
+
+    const ir = analyzeFiles(files, { projectName: "edge-cases" });
+
+    // Every SymbolNode.id and ComponentNode.id must be strictly unique
+    const symIds = ir.symbols.map((s) => s.id);
+    expect(new Set(symIds).size).toBe(symIds.length);
+    const compIds = ir.components.map((c) => c.id);
+    expect(new Set(compIds).size).toBe(compIds.length);
+
+    // Kotlin: bodiless data class didn't eat @Composable UserCard; expression-body @Composable emitted + same-package ModuleEdge
+    const userCard = ir.components.find((c) => c.name === "UserCard" && c.framework === "compose");
+
+    const badgeChip = ir.components.find(
+      (c) => c.name === "BadgeChip" && c.framework === "compose",
+    );
+
+    expect(userCard).toBeDefined();
+    expect(badgeChip).toBeDefined();
+    expect(
+      ir.componentEdges.some(
+        (e) => e.fromComponentId === userCard?.id && e.toComponentId === badgeChip?.id,
+      ),
+    ).toBe(true);
+    expect(
+      ir.moduleEdges.some(
+        (e) =>
+          e.fromModuleId === "mod:android/ScreenA.kt" &&
+          e.toModuleId === "mod:android/BadgeChip.kt",
+      ),
+    ).toBe(true);
+
+    // Kotlin: multi-line class owns load() & nested generic sortItems(); extension receivers preserved
+    expect(ir.symbols.some((s) => s.qualifiedName === "HomeViewModel.load")).toBe(true);
+    expect(ir.symbols.some((s) => s.qualifiedName === "HomeViewModel.sortItems")).toBe(true);
+    expect(ir.symbols.some((s) => s.qualifiedName === "String.parse")).toBe(true);
+    expect(ir.symbols.some((s) => s.qualifiedName === "Int.parse")).toBe(true);
+
+    // Java: public final class exported, anonymous `new Runnable()` NOT emitted as Service.Runnable, braceless `if` kept both decisions
+    const javaSvc = ir.symbols.find((s) => s.qualifiedName === "Service");
+    expect(javaSvc?.exported).toBe(true);
+    expect(ir.symbols.some((s) => s.qualifiedName === "Service.Runnable")).toBe(false);
+    const javaProc = ir.symbols.find((s) => s.qualifiedName === "Service.process");
+    const decisionCount = javaProc?.cfg?.nodes.filter((n) => n.kind === "decision").length ?? 0;
+    expect(decisionCount).toBe(2);
+
+    // Go: stdlib "context" doesn't falsely link to go/context/local.go; forward decl doesn't eat Empty()/Compute()
+    expect(
+      ir.moduleEdges.some(
+        (e) =>
+          e.fromModuleId === "mod:go/pkg/worker.go" && e.toModuleId === "mod:go/context/local.go",
+      ),
+    ).toBe(false);
+    expect(ir.symbols.some((s) => s.qualifiedName === "Empty")).toBe(true);
+    expect(ir.symbols.some((s) => s.qualifiedName === "Compute")).toBe(true);
+
+    // Swift: nested generics + unique overloaded init/fetch
+    expect(ir.symbols.filter((s) => s.qualifiedName === "Loader.fetch")).toHaveLength(2);
+    expect(ir.symbols.filter((s) => s.qualifiedName === "Loader.init")).toHaveLength(2);
+
+    // Boundary schema parity: parseCodeGraphBundle accepts compose, swiftui, and react-native components
+    const fullBundle = parseCodeGraphBundle({
+      version: 1,
+      engineVersion: "flowshot-engine 0.1.0 (Lean 4 verified)",
+      sourceDir: "/tmp/demo",
+      ir,
+      linkReport: {
+        links: [],
+        mappedStateIds: [],
+        unmappedStateIds: [],
+        orphanComponentIds: [],
+        orphanModuleIds: [],
+        digest: "0000000000000000",
+      },
+    });
+
+    expect(fullBundle).not.toBeNull();
+    expect(fullBundle?.ir.components.some((c) => c.framework === "compose")).toBe(true);
+  });
 });

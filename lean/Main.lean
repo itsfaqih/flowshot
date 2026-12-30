@@ -156,6 +156,9 @@ private def runSelfTest : IO UInt32 := do
   if locationMatchesModulePath "/" "packages/kit/src/index.ts" then
     IO.eprintln "self-test failed: root location matched library barrel packages/kit/src/index.ts"
     return 1
+  if isSpaEntryPath "apps/api/src/main.ts" || isSpaEntryPath "server/src/main.ts" then
+    IO.eprintln "self-test failed: backend main.ts misclassified as frontend SPA entry"
+    return 1
   if !locationMatchesModulePath "/" "src/App.svelte" || !locationMatchesModulePath "/" "src/main.ts" then
     IO.eprintln "self-test failed: root location missed SPA entry src/App.svelte or src/main.ts"
     return 1
