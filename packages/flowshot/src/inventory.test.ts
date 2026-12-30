@@ -269,4 +269,45 @@ const reports = createRoute({ getParentRoute: () => root, path: "/reports" });`,
       "screen:CoursesScreen",
     );
   });
+
+  test("resolves Vite SPA index.html module entry and extracts Kotlin/Compose and React Native screens", async () => {
+    const dir = await makeTempDir();
+
+    await write(
+      dir,
+      "index.html",
+      `<!doctype html><html><body><script type="module" src="/src/main.ts"></script></body></html>`,
+    );
+    await write(dir, "src/main.ts", `export const boot = true;`);
+    await write(dir, "android/app/HomeScreen.kt", `@Composable fun HomeScreen() {}`);
+    await write(
+      dir,
+      "mobile/CheckoutScreen.tsx",
+      `import { View } from "react-native"; export function CheckoutScreen() { return <View />; }`,
+    );
+    // Web component named *Screen.tsx without react-native import must NOT be emitted as a native screen
+    await write(
+      dir,
+      "src/web/ProjectScreen.tsx",
+      `export function ProjectScreen() { return <main />; }`,
+    );
+
+    const targets = await extractStaticInventory(dir);
+
+    expect(targets).toEqual([
+      { id: "page:/", kind: "page", pattern: "/", sourceFile: "src/main.ts" },
+      {
+        id: "screen:CheckoutScreen",
+        kind: "screen",
+        pattern: "CheckoutScreen",
+        sourceFile: "mobile/CheckoutScreen.tsx",
+      },
+      {
+        id: "screen:HomeScreen",
+        kind: "screen",
+        pattern: "HomeScreen",
+        sourceFile: "android/app/HomeScreen.kt",
+      },
+    ]);
+  });
 });

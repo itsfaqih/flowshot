@@ -1,10 +1,13 @@
 import { describe, expect, test } from "vite-plus/test";
+import { analyzeFiles, codeflowIrToLeanGraph } from "./code-link.ts";
 import { structureOf, type AriaNode } from "./fingerprint.ts";
 import {
   LeanEngineSession,
   auditWithLeanEngine,
+  computeImpactWithLeanEngine,
   fingerprintWithLeanEngine,
   leanEngineVersion,
+  linkCodeWithLeanEngine,
   type EngineAction,
 } from "./lean-engine.ts";
 
@@ -354,5 +357,84 @@ describe("Lean 4 flowshot-engine", () => {
     expect(webRouteReport.complete).toBe(false);
     expect(webRouteReport.coveredTargets.map((t) => t.id)).toEqual(["route:/courses/:id"]);
     expect(webRouteReport.uncoveredTargets.map((t) => t.id)).toEqual(["route:/courses"]);
+  });
+
+  test("links Vite Svelte 5 SPA via src/main.ts without matching library index.ts barrels and traces change impact", async () => {
+    const ir = analyzeFiles(
+      [
+        {
+          path: "src/main.ts",
+          content: `import App from "./App.svelte";
+export default App;
+`,
+        },
+        {
+          path: "src/App.svelte",
+          content: `<script lang="ts">
+import Editor from "./editor/Editor.svelte";
+const loadAccount = () => import("./editor/accountUi");
+void loadAccount;
+</script>
+<main><Editor /></main>
+`,
+        },
+        {
+          path: "src/editor/Editor.svelte",
+          content: `<section>Canvas</section>`,
+        },
+        {
+          path: "src/editor/accountUi.ts",
+          content: `export { default as AccountScreen } from "./AccountScreen.svelte";`,
+        },
+        {
+          path: "src/editor/AccountScreen.svelte",
+          content: `<section>Sign in</section>`,
+        },
+        {
+          path: "packages/kit/src/index.ts",
+          content: `export const helper = () => 42;`,
+        },
+      ],
+      { projectName: "diagram-spa" },
+    );
+
+    const codeGraph = codeflowIrToLeanGraph(ir);
+
+    const linkReport = await linkCodeWithLeanEngine({
+      targets: [{ id: "page:/", kind: "page", pattern: "/", sourceFile: "src/main.ts" }],
+      codeGraph,
+      discovered: [
+        { id: "s:home", title: "Home", location: "/#/p/:id", depth: 0, replayPath: [] },
+        {
+          id: "s:signin",
+          title: "Sign in",
+          location: "/account/sign-in",
+          depth: 1,
+          replayPath: [
+            { kind: "click", role: "button", name: "Sign in", target: "button:Sign in" },
+          ],
+        },
+      ],
+    });
+
+    expect(linkReport.mappedStateIds).toEqual(["s:home", "s:signin"]);
+    expect(linkReport.orphanComponentIds).toEqual([]);
+    expect(linkReport.links[0]?.entryModules).toContain("mod:src/main.ts");
+    expect(linkReport.links[0]?.entryModules).not.toContain("mod:packages/kit/src/index.ts");
+    expect(linkReport.links[0]?.reachableComponents).toContain("cmp:src/App.svelte#App");
+    expect(linkReport.links[0]?.reachableComponents).toContain(
+      "cmp:src/editor/Editor.svelte#Editor",
+    );
+    expect(linkReport.links[0]?.reachableComponents).toContain(
+      "cmp:src/editor/AccountScreen.svelte#AccountScreen",
+    );
+
+    const impact = await computeImpactWithLeanEngine({
+      changedPaths: ["src/editor/Editor.svelte"],
+      codeGraph,
+      links: linkReport.links,
+    });
+
+    expect(impact.impactedStates.map((s) => s.stateId)).toEqual(["s:home", "s:signin"]);
   });
 });

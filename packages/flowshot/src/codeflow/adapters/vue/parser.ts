@@ -241,8 +241,34 @@ export function analyzeVueFiles(files: readonly VirtualFile[]): LanguageAnalysis
         }
       }
 
-      // Scan script AST for defineProps, defineEmits, and Vue composables/hooks
+      // Scan script AST for defineProps, defineEmits, Vue composables/hooks, and dynamic `import()`
       const scanScript = (node: ts.Node): void => {
+        if (
+          ts.isCallExpression(node) &&
+          node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+          node.arguments[0] !== undefined &&
+          ts.isStringLiteral(node.arguments[0])
+        ) {
+          const specifier = node.arguments[0].text;
+          const resolved = resolveVueRelative(filePath, specifier, knownPaths);
+          const resolvedModuleId = resolved ? makeModuleId(resolved) : null;
+
+          const sLine =
+            scriptSourceFile!.getLineAndCharacterOfPosition(node.getStart(scriptSourceFile!)).line +
+            1;
+
+          const eLine = scriptSourceFile!.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
+
+          imports.push({
+            specifier,
+            resolvedModuleId,
+            isExternal: resolvedModuleId === null && !specifier.startsWith("."),
+            isTypeOnly: false,
+            specifiers: [],
+            span: { file: filePath, startLine: sLine, startCol: 1, endLine: eLine, endCol: 1 },
+          });
+        }
+
         if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
           const fn = node.expression.text;
 

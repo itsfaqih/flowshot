@@ -320,23 +320,44 @@ structure CodeLinkReport where
   digest : String
   deriving Repr, BEq, Inhabited
 
+/-- True when `normPath` is a standard frontend SPA entry file (`src/main.*`, `src/App.*`, etc.),
+    excluding backend entrypoints under `server/`, `api/`, or `backend/`. -/
+def isSpaEntryPath (normPath : String) : Bool :=
+  let lower := normPath.toLower
+  if lower.startsWith "server/" || lower.startsWith "api/" || lower.startsWith "backend/" ||
+     (lower.splitOn "/server/").length > 1 || (lower.splitOn "/backend/").length > 1 then
+    false
+  else
+    lower == "src/main.ts" || lower == "src/main.tsx" || lower == "src/main.js" || lower == "src/main.jsx" ||
+    lower == "src/app.svelte" || lower == "src/app.tsx" || lower == "src/app.jsx" || lower == "src/app.vue" ||
+    lower == "main.ts" || lower == "main.tsx" || lower == "app.svelte" || lower == "app.tsx" || lower == "app.vue" ||
+    lower.endsWith "/src/main.ts" || lower.endsWith "/src/main.tsx" || lower.endsWith "/src/main.js" || lower.endsWith "/src/main.jsx" ||
+    lower.endsWith "/src/app.svelte" || lower.endsWith "/src/app.tsx" || lower.endsWith "/src/app.jsx" || lower.endsWith "/src/app.vue"
+
 /-- Fallback matcher connecting a discovered location (e.g. `/about` or `board`) directly
     to a module path when no static route target matched. -/
 def locationMatchesModulePath (location modPath : String) : Bool :=
   let base := stripQuery location
   let normPath := normalizeRelPath modPath
+  let lowerMod := normPath.toLower
   if base == "/" then
-    normPath.endsWith "/index.tsx" || normPath.endsWith "/index.ts" ||
-    normPath.endsWith "/index.jsx" || normPath.endsWith "/index.astro" ||
-    normPath.endsWith "/page.tsx" || normPath.endsWith "/+page.svelte" ||
-    normPath == "index.tsx" || normPath == "page.tsx"
+    isSpaEntryPath normPath ||
+    lowerMod.endsWith "/routes/index.tsx" || lowerMod.endsWith "/routes/index.ts" ||
+    lowerMod.endsWith "/routes/index.jsx" || lowerMod.endsWith "/routes/index.js" ||
+    lowerMod.endsWith "/pages/index.tsx" || lowerMod.endsWith "/pages/index.ts" ||
+    lowerMod.endsWith "/pages/index.jsx" || lowerMod.endsWith "/pages/index.js" ||
+    lowerMod.endsWith "/pages/index.astro" || lowerMod.endsWith "/pages/index.vue" ||
+    lowerMod.endsWith "/pages/index.svelte" ||
+    lowerMod.endsWith "/app/page.tsx" || lowerMod.endsWith "/app/page.ts" ||
+    lowerMod.endsWith "/app/page.jsx" || lowerMod.endsWith "/app/page.js" ||
+    lowerMod.endsWith "/routes/+page.svelte" ||
+    lowerMod == "index.tsx" || lowerMod == "page.tsx" || lowerMod == "+page.svelte"
   else
     let segments := (base.splitOn "/").filter fun seg => !seg.isEmpty && !seg.startsWith ":"
     match segments.reverse with
     | [] => false
     | last :: _ =>
         let stem := last.toLower
-        let lowerMod := normPath.toLower
         stem.length >= 2 &&
           (lowerMod.endsWith ("/" ++ stem ++ ".tsx") ||
            lowerMod.endsWith ("/" ++ stem ++ ".ts") ||
@@ -344,6 +365,8 @@ def locationMatchesModulePath (location modPath : String) : Bool :=
            lowerMod.endsWith ("/" ++ stem ++ ".vue") ||
            lowerMod.endsWith ("/" ++ stem ++ ".svelte") ||
            lowerMod.endsWith ("/" ++ stem ++ ".astro") ||
+           lowerMod.endsWith ("/" ++ stem ++ ".kt") ||
+           lowerMod.endsWith ("/" ++ stem ++ ".swift") ||
            lowerMod.endsWith ("/" ++ stem ++ "/page.tsx") ||
            lowerMod.endsWith ("/" ++ stem ++ "/index.tsx") ||
            lowerMod.endsWith ("/" ++ stem ++ "/+page.svelte") ||
@@ -443,14 +466,25 @@ def linkSingleState (targets : List StaticTarget) (graph : CodeGraph) (st : Disc
     ScreenCodeLink :=
   let matchedTargets := targets.filter (fun t => stateMatchesTarget st t)
   let matchedTargetIds := dedupSorted (matchedTargets.map (·.id))
-  let targetModules :=
+  let exactTargetModules :=
     graph.modules.filter (fun m =>
-      matchedTargets.any (fun t => pathMatchesSourceFile m.path t.sourceFile))
-  let entryModObjs :=
-    if targetModules.isEmpty then
-      graph.modules.filter (fun m => locationMatchesModulePath st.location m.path)
+      matchedTargets.any (fun t => normalizeRelPath m.path == normalizeRelPath t.sourceFile))
+  let targetModules :=
+    if !exactTargetModules.isEmpty then exactTargetModules
     else
-      targetModules
+      graph.modules.filter (fun m =>
+        matchedTargets.any (fun t => pathMatchesSourceFile m.path t.sourceFile))
+  let fallbackModObjs :=
+    graph.modules.filter (fun m => locationMatchesModulePath st.location m.path)
+  let spaFallbackObjs :=
+    if targets.any (fun t => t.kind == "page" && t.pattern == "/") then
+      graph.modules.filter (fun m => isSpaEntryPath (normalizeRelPath m.path))
+    else
+      []
+  let entryModObjs :=
+    if !targetModules.isEmpty then targetModules
+    else if !fallbackModObjs.isEmpty then fallbackModObjs ++ spaFallbackObjs
+    else spaFallbackObjs
   let entryModules := dedupSorted (entryModObjs.map (·.id))
   let reachableModules := reachableNodes (effectiveModuleEdges graph) entryModules
   let entryComps :=

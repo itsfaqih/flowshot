@@ -243,7 +243,7 @@ const ComponentNodeSchema = z.object({
   id: z.string(),
   moduleId: z.string(),
   name: z.string(),
-  framework: z.enum(["react", "vue", "solid", "svelte"]),
+  framework: z.enum(["react", "react-native", "vue", "solid", "svelte", "swiftui", "compose"]),
   props: z.array(z.string()),
   emits: z.array(z.string()),
   slots: z.array(z.string()),

@@ -14,6 +14,8 @@ export interface LexerOptions {
   readonly dollarIdent?: boolean;
   readonly rustRawStrings?: boolean;
   readonly singleQuoteStrings?: boolean;
+  readonly backtickStrings?: boolean;
+  readonly tripleQuoteStrings?: boolean;
 }
 
 /**
@@ -112,6 +114,50 @@ export function lexBraceLanguage(source: string, opts: LexerOptions): SourceToke
         });
         continue;
       }
+    }
+
+    // Go raw backtick strings `...`
+    if (opts.backtickStrings && ch === "`") {
+      advance();
+
+      while (i < len && source[i] !== "`") advance();
+
+      if (i < len) advance();
+      tokens.push({
+        kind: "string",
+        value: source.slice(startOffset, i),
+        line: startLine,
+        col: startCol,
+        offset: startOffset,
+      });
+      continue;
+    }
+
+    // Swift / Kotlin / Java triple-quoted strings """..."""
+    if (opts.tripleQuoteStrings && ch === '"' && source[i + 1] === '"' && source[i + 2] === '"') {
+      advance();
+      advance();
+      advance();
+
+      while (i < len && !source.startsWith('"""', i)) {
+        if (source[i] === "\\") {
+          advance();
+
+          if (i < len) advance();
+        } else {
+          advance();
+        }
+      }
+
+      for (let q = 0; q < 3 && i < len; q += 1) advance();
+      tokens.push({
+        kind: "string",
+        value: source.slice(startOffset, i),
+        line: startLine,
+        col: startCol,
+        offset: startOffset,
+      });
+      continue;
     }
 
     // Double-quoted strings
@@ -250,6 +296,10 @@ export function lexBraceLanguage(source: string, opts: LexerOptions): SourceToke
       two === "::" ||
       two === "->" ||
       two === "=>" ||
+      two === ":=" ||
+      two === "<-" ||
+      two === "?." ||
+      two === "?:" ||
       two === "==" ||
       two === "!=" ||
       two === "<=" ||

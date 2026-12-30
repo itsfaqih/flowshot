@@ -238,8 +238,34 @@ export function analyzeSvelteFiles(files: readonly VirtualFile[]): LanguageAnaly
         }
       }
 
-      // Svelte 5 runes (`let { a, b } = $props()`, `$state`, `$derived`, `$effect`) & hooks
+      // Svelte 5 runes (`let { a, b } = $props()`, `$state`, `$derived`, `$effect`), hooks, & dynamic `import()`
       const scanScript = (node: ts.Node): void => {
+        if (
+          ts.isCallExpression(node) &&
+          node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+          node.arguments[0] !== undefined &&
+          ts.isStringLiteral(node.arguments[0])
+        ) {
+          const specifier = node.arguments[0].text;
+          const resolved = resolveSvelteRelative(filePath, specifier, knownPaths);
+          const resolvedModuleId = resolved ? makeModuleId(resolved) : null;
+
+          const sLine =
+            scriptSourceFile!.getLineAndCharacterOfPosition(node.getStart(scriptSourceFile!)).line +
+            1;
+
+          const eLine = scriptSourceFile!.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
+
+          imports.push({
+            specifier,
+            resolvedModuleId,
+            isExternal: resolvedModuleId === null && !specifier.startsWith("."),
+            isTypeOnly: false,
+            specifiers: [],
+            span: { file: filePath, startLine: sLine, startCol: 1, endLine: eLine, endCol: 1 },
+          });
+        }
+
         if (
           ts.isVariableDeclaration(node) &&
           node.initializer &&

@@ -5,6 +5,7 @@ import {
   canonicalize,
   formatPattern,
   generalize,
+  locationPatternOf,
   looksLikeId,
   matches,
   patternOf,
@@ -83,5 +84,18 @@ describe("patterns", () => {
       "/blog/:param",
     );
     expect(formatPattern(patternOf(url("/")))).toBe("/");
+  });
+});
+
+describe("locationPatternOf", () => {
+  test("preserves hash-router SPA paths with normalized IDs and strips plain anchors", () => {
+    expect(
+      locationPatternOf(
+        "http://127.0.0.1:4173/#/p/dea18ab8-8b60-489b-a666-736155b3ab32/d/3739e158-a13b-47ad-92ea-a57875f6cac3/table",
+      ),
+    ).toBe("/#/p/:id/d/:id/table");
+    expect(locationPatternOf("http://127.0.0.1:4173/#/")).toBe("/");
+    expect(locationPatternOf("http://127.0.0.1:4173/docs#section-2")).toBe("/docs");
+    expect(locationPatternOf("http://127.0.0.1:4173/#!/items/42")).toBe("/#/items/:id");
   });
 });

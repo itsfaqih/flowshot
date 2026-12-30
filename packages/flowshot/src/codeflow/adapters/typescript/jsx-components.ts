@@ -120,6 +120,20 @@ function detectFramework(
 
   for (const imp of imports) {
     if (
+      imp.specifier === "react-native" ||
+      imp.specifier.startsWith("react-native/") ||
+      imp.specifier.startsWith("react-native-") ||
+      imp.specifier === "expo" ||
+      imp.specifier === "expo-router" ||
+      imp.specifier.startsWith("expo-") ||
+      imp.specifier.startsWith("@react-navigation/")
+    ) {
+      return "react-native";
+    }
+  }
+
+  for (const imp of imports) {
+    if (
       imp.specifier === "react" ||
       imp.specifier.startsWith("react/") ||
       imp.specifier === "react-dom" ||

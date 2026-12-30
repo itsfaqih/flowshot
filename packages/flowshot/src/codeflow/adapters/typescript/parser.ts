@@ -896,6 +896,34 @@ export function analyzeTypeScriptFiles(files: readonly VirtualFile[]): LanguageA
       }
     }
 
+    // Capture dynamic `import("./...")` calls (e.g., lazy route/screen chunks)
+    const scanDynamicImports = (node: ts.Node): void => {
+      if (
+        ts.isCallExpression(node) &&
+        node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+        node.arguments.length >= 1 &&
+        node.arguments[0] !== undefined &&
+        ts.isStringLiteral(node.arguments[0])
+      ) {
+        const specifier = node.arguments[0].text;
+        const resolvedPath = resolveRelativeSpecifier(filePath, specifier, knownPaths);
+        const resolvedModuleId = resolvedPath ? makeModuleId(resolvedPath) : null;
+
+        imports.push({
+          specifier,
+          resolvedModuleId,
+          isExternal: !specifier.startsWith("."),
+          isTypeOnly: false,
+          specifiers: [],
+          span: getSpan(node, sourceFile, filePath),
+        });
+      }
+
+      ts.forEachChild(node, scanDynamicImports);
+    };
+
+    scanDynamicImports(sourceFile);
+
     // Backfill symbolId on local named/default exports (`export { foo }`, `export default foo`)
     const resolvedExports: ModuleExport[] = exports.map((exp) => {
       if (exp.symbolId || exp.fromSpecifier) return exp;
@@ -1427,6 +1455,10 @@ export function analyzeTypeScriptFiles(files: readonly VirtualFile[]): LanguageA
         symbolIdByName: ctx.localSymbolsByName,
       })),
   );
+
+  if (jsxResult.components.some((c) => c.framework === "react-native")) {
+    detectedLanguages.add("react-native");
+  }
 
   symbols.sort((a, b) => compareStrings(a.id, b.id));
 

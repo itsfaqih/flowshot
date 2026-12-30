@@ -85,7 +85,8 @@ export function renderComponentsAtLevel(
       level,
       focusId: null,
       title: `${ir.projectName} — Component Tree`,
-      subtitle: "No UI components detected (React, Vue, Solid, Svelte)",
+      subtitle:
+        "No UI components detected (React, React Native, Vue, Solid, Svelte, SwiftUI, Jetpack Compose)",
       groups: [],
       nodes: [],
       edges: [],

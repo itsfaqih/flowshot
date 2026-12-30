@@ -148,4 +148,374 @@ defineProps<{ title: string }>();
 
     expect(parseCodeGraphBundle(malformed)).toBeNull();
   });
+
+  test("analyzes Go, Java, Kotlin/Compose, Swift/SwiftUI, and React Native deterministically", () => {
+    const files: VirtualFile[] = [
+      {
+        path: "api/service/orders.go",
+        content: `package service
+
+import (
+    "context"
+    "demo/api/repo"
+)
+
+type OrderService struct {
+    Store *repo.Store
+}
+
+func (s *OrderService) CreateOrder(ctx context.Context, id string) error {
+    if id == "" {
+        return nil
+    }
+    go s.notifyAsync(id)
+    return repo.SaveOrder(id)
+}
+
+func (s *OrderService) notifyAsync(id string) {
+    switch id {
+    case "vip":
+        return
+    default:
+        return
+    }
+}
+`,
+      },
+      {
+        path: "api/repo/store.go",
+        content: `package repo
+
+type Store struct{}
+
+func SaveOrder(id string) error {
+    for i := 0; i < 1; i++ {
+        if id != "" {
+            return nil
+        }
+    }
+    return nil
+}
+`,
+      },
+      {
+        path: "jvm/com/demo/BillingService.java",
+        content: `package com.demo;
+
+import com.demo.InvoiceHelper;
+
+public class BillingService {
+    public BillingService() {}
+
+    public int total(int amount) {
+        try {
+            if (amount <= 0) {
+                return 0;
+            }
+            return InvoiceHelper.roundUp(amount);
+        } catch (IllegalArgumentException e) {
+            return -1;
+        }
+    }
+}
+`,
+      },
+      {
+        path: "jvm/com/demo/InvoiceHelper.java",
+        content: `package com.demo;
+
+public class InvoiceHelper {
+    public static int roundUp(int amount) {
+        return amount + 1;
+    }
+}
+`,
+      },
+      {
+        path: "android/HomeScreen.kt",
+        content: `package com.demo.ui
+
+import com.demo.ui.LessonCard
+
+@Composable
+fun HomeScreen(items: List<String>) {
+    val count = remember { mutableStateOf(0) }
+    if (items.isNotEmpty()) {
+        for (item in items) {
+            LessonCard(title = item)
+        }
+    }
+}
+
+suspend fun refreshFeed(force: Boolean): Int {
+    when (force) {
+        true -> return 1
+        else -> return 0
+    }
+}
+`,
+      },
+      {
+        path: "android/LessonCard.kt",
+        content: `package com.demo.ui
+
+@Composable
+fun LessonCard(title: String) {
+    Text(title)
+}
+`,
+      },
+      {
+        path: "ios/ProfileScreen.swift",
+        content: `import SwiftUI
+
+struct ProfileScreen: View {
+    @State var loading = false
+
+    var body: some View {
+        VStack {
+            if loading {
+                BadgeView(label: "Loading")
+            } else {
+                BadgeView(label: "Ready")
+            }
+        }
+    }
+}
+
+func syncProfile(id: String?) async throws -> Bool {
+    guard let validId = id else {
+        return false
+    }
+    return await fetchRemote(validId)
+}
+
+func fetchRemote(_ id: String) async -> Bool {
+    return true
+}
+`,
+      },
+      {
+        path: "ios/BadgeView.swift",
+        content: `import SwiftUI
+
+struct BadgeView: View {
+    let label: String
+    var body: some View {
+        Text(label)
+    }
+}
+`,
+      },
+      {
+        path: "mobile/CheckoutScreen.tsx",
+        content: `import { View, Text } from "react-native";
+import { PriceRow } from "./PriceRow";
+
+export function CheckoutScreen({ total }: { total: number }) {
+  return (
+    <View>
+      <Text>Checkout</Text>
+      <PriceRow amount={total} />
+    </View>
+  );
+}
+`,
+      },
+      {
+        path: "mobile/PriceRow.tsx",
+        content: `import { Text } from "react-native";
+
+export function PriceRow({ amount }: { amount: number }) {
+  return <Text>{amount}</Text>;
+}
+`,
+      },
+    ];
+
+    const irA = analyzeFiles(files, { projectName: "all-langs" });
+    const irB = analyzeFiles([...files].reverse(), { projectName: "all-langs" });
+
+    expect(irA.digest).toBe(irB.digest);
+    expect(irA).toEqual(irB);
+    expect(irA.languages).toEqual([
+      "compose",
+      "go",
+      "java",
+      "kotlin",
+      "react-native",
+      "swift",
+      "swiftui",
+      "typescript",
+    ]);
+
+    // Go: exported symbol visibility, receiver method, cross-package module & call edge, CFG
+    const goCreate = irA.symbols.find((s) => s.qualifiedName === "OrderService.CreateOrder");
+    const goNotify = irA.symbols.find((s) => s.qualifiedName === "OrderService.notifyAsync");
+    expect(goCreate?.exported).toBe(true);
+    expect(goNotify?.exported).toBe(false);
+    expect(goCreate?.hasControlFlow).toBe(true);
+    expect(
+      irA.callEdges.some(
+        (e) =>
+          e.fromSymbolId === goCreate?.id &&
+          e.toSymbolId === "sym:api/repo/store.go#SaveOrder" &&
+          e.isCrossFile,
+      ),
+    ).toBe(true);
+
+    // Java: class + constructor + method + cross-file call + try/catch CFG
+    const javaTotal = irA.symbols.find((s) => s.qualifiedName === "BillingService.total");
+    expect(javaTotal?.hasControlFlow).toBe(true);
+    expect(
+      irA.callEdges.some(
+        (e) =>
+          e.fromSymbolId === javaTotal?.id &&
+          e.toSymbolId === "sym:jvm/com/demo/InvoiceHelper.java#InvoiceHelper.roundUp",
+      ),
+    ).toBe(true);
+
+    // Kotlin + Jetpack Compose: @Composable component tree + suspend fun + `when` CFG
+    const composeHome = irA.components.find(
+      (c) => c.framework === "compose" && c.name === "HomeScreen",
+    );
+
+    const composeCard = irA.components.find(
+      (c) => c.framework === "compose" && c.name === "LessonCard",
+    );
+
+    expect(composeHome?.hooks).toContain("remember");
+    expect(composeCard).toBeDefined();
+    expect(
+      irA.componentEdges.some(
+        (e) => e.fromComponentId === composeHome?.id && e.toComponentId === composeCard?.id,
+      ),
+    ).toBe(true);
+    const ktRefresh = irA.symbols.find((s) => s.name === "refreshFeed");
+    expect(ktRefresh?.isAsync).toBe(true);
+    expect(ktRefresh?.hasControlFlow).toBe(true);
+
+    // Swift + SwiftUI: View struct component tree + guard/async CFG + cross-file view edge
+    const swiftProfile = irA.components.find(
+      (c) => c.framework === "swiftui" && c.name === "ProfileScreen",
+    );
+
+    const swiftBadge = irA.components.find(
+      (c) => c.framework === "swiftui" && c.name === "BadgeView",
+    );
+
+    expect(swiftProfile?.hooks).toContain("@State");
+    expect(swiftBadge).toBeDefined();
+    expect(
+      irA.componentEdges.some(
+        (e) => e.fromComponentId === swiftProfile?.id && e.toComponentId === swiftBadge?.id,
+      ),
+    ).toBe(true);
+    const swiftSync = irA.symbols.find((s) => s.name === "syncProfile");
+    expect(swiftSync?.isAsync).toBe(true);
+    expect(swiftSync?.cfg?.nodes.some((n) => n.kind === "decision")).toBe(true);
+
+    // React Native: framework tagged as "react-native" + component edge
+    const rnCheckout = irA.components.find(
+      (c) => c.framework === "react-native" && c.name === "CheckoutScreen",
+    );
+
+    const rnPrice = irA.components.find(
+      (c) => c.framework === "react-native" && c.name === "PriceRow",
+    );
+
+    expect(rnCheckout).toBeDefined();
+    expect(rnPrice).toBeDefined();
+    expect(
+      irA.componentEdges.some(
+        (e) => e.fromComponentId === rnCheckout?.id && e.toComponentId === rnPrice?.id,
+      ),
+    ).toBe(true);
+
+    const compMermaid = emitMermaid(irA, 0, null, { mode: "components" });
+    expect(compMermaid.code).toContain("HomeScreen");
+    expect(compMermaid.code).toContain("ProfileScreen");
+    expect(compMermaid.code).toContain("CheckoutScreen");
+  });
+
+  test("resolves cross-adapter relative and dynamic imports across TypeScript and Svelte", () => {
+    const files: VirtualFile[] = [
+      {
+        path: "src/main.ts",
+        content: `import App from "./App.svelte";
+export function boot() {
+  return App;
+}
+`,
+      },
+      {
+        path: "src/App.svelte",
+        content: `<script lang="ts">
+import Editor from "./editor/Editor.svelte";
+import { openStore } from "./storage/store";
+const loadAccount = () => import("./editor/accountUi");
+void openStore;
+void loadAccount;
+</script>
+<main><Editor /></main>
+`,
+      },
+      {
+        path: "src/editor/Editor.svelte",
+        content: `<script lang="ts">
+import { parseRoute } from "./route";
+void parseRoute;
+</script>
+<section>Editor</section>
+`,
+      },
+      {
+        path: "src/editor/accountUi.ts",
+        content: `export { default as AccountScreen } from "./AccountScreen.svelte";
+`,
+      },
+      {
+        path: "src/editor/AccountScreen.svelte",
+        content: `<section>Account</section>
+`,
+      },
+      {
+        path: "src/editor/route.ts",
+        content: `export function parseRoute() { return "/"; }
+`,
+      },
+      {
+        path: "src/storage/store.ts",
+        content: `export function openStore() { return {}; }
+`,
+      },
+    ];
+
+    const ir = analyzeFiles(files, { projectName: "svelte-spa" });
+
+    expect(
+      ir.moduleEdges.some(
+        (e) => e.fromModuleId === "mod:src/main.ts" && e.toModuleId === "mod:src/App.svelte",
+      ),
+    ).toBe(true);
+    expect(
+      ir.moduleEdges.some(
+        (e) =>
+          e.fromModuleId === "mod:src/App.svelte" && e.toModuleId === "mod:src/storage/store.ts",
+      ),
+    ).toBe(true);
+    expect(
+      ir.moduleEdges.some(
+        (e) =>
+          e.fromModuleId === "mod:src/App.svelte" && e.toModuleId === "mod:src/editor/accountUi.ts",
+      ),
+    ).toBe(true);
+    expect(
+      ir.moduleEdges.some(
+        (e) =>
+          e.fromModuleId === "mod:src/editor/accountUi.ts" &&
+          e.toModuleId === "mod:src/editor/AccountScreen.svelte",
+      ),
+    ).toBe(true);
+  });
 });

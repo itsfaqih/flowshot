@@ -152,6 +152,14 @@ private def runSelfTest : IO UInt32 := do
     IO.eprintln "self-test failed: code impact mismatch"
     return 1
 
+  -- 5. SPA entry path matching must never falsely match arbitrary library `index.ts` barrels
+  if locationMatchesModulePath "/" "packages/kit/src/index.ts" then
+    IO.eprintln "self-test failed: root location matched library barrel packages/kit/src/index.ts"
+    return 1
+  if !locationMatchesModulePath "/" "src/App.svelte" || !locationMatchesModulePath "/" "src/main.ts" then
+    IO.eprintln "self-test failed: root location missed SPA entry src/App.svelte or src/main.ts"
+    return 1
+
   IO.println "flowshot-engine self-test: PASS"
   return 0
 

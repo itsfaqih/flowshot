@@ -48,7 +48,7 @@ For mobile (`agent-device`, Appium, Maestro) or native desktop (macOS AXUIElemen
 
 1. `manifest.json` + `screens/*.png` — compatible with `flowshot view` so the existing WebGL flow viewer renders the explored states.
 2. `qa-report.json` — the full Lean-certified state graph (`discovered`, `transitions`, `errors`) and `coverage` (`coveredTargets`, `uncoveredTargets`, `checklist` with exact `replayPath`s).
-3. `code-graph.json` (when `--source <dir>` is passed, or via `flowshot link`) — deterministic multi-language Codeflow IR (TypeScript, JavaScript, React, Solid, Vue, Svelte, Python, PHP, Rust, YAML, JSON) plus Lean-certified screen↔code links (`entryModules`, `reachableModules`, `entryComponents`, `reachableComponents`, `handlerSymbols`, `orphanComponentIds`), served at `/api/code-graph` for the interactive viewer's `/code` view and per-screen Linked Code panels.
+3. `code-graph.json` (when `--source <dir>` is passed, or via `flowshot link`) — deterministic multi-language Codeflow IR (TypeScript, JavaScript, React, React Native, Solid, Vue, Svelte, Go, Java, Kotlin / Jetpack Compose, Swift / SwiftUI, Python, PHP, Rust, YAML, JSON) with cross-adapter relative import resolution (`.ts` ↔ `.svelte` ↔ `.vue` + dynamic `import()`) plus Lean-certified screen↔code links (`entryModules`, `reachableModules`, `entryComponents`, `reachableComponents`, `handlerSymbols`, `orphanComponentIds`), served at `/api/code-graph` for the interactive viewer's `/code` view and per-screen Linked Code panels.
 
 ## Code Analysis & Change-Impact Commands
 

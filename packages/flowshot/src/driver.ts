@@ -15,7 +15,7 @@ import { crawlDefaults } from "./crawl.ts";
 import { AriaTree, structureOf, type AriaNode } from "./fingerprint.ts";
 import type { SeedConfig } from "./inventory.ts";
 import { EngineAction } from "./lean-engine.ts";
-import { canonicalize, formatPattern, patternOf } from "./url-pattern.ts";
+import { canonicalize, locationPatternOf } from "./url-pattern.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -174,8 +174,10 @@ const readInteractiveControls = (elements: Element[]): RawControl[] => {
       (el instanceof HTMLInputElement && el.disabled) ||
       (el instanceof HTMLSelectElement && el.disabled);
 
-    // Skip already-checked radio inputs and already-selected tabs (no-op clicks).
+    // Skip already-checked radio inputs/ARIA radios and already-selected tabs (no-op clicks).
     if (el instanceof HTMLInputElement && inputType === "radio" && el.checked) continue;
+
+    if (role === "radio" && el.getAttribute("aria-checked") === "true") continue;
 
     if (role === "tab" && el.getAttribute("aria-selected") === "true") continue;
 
@@ -416,7 +418,7 @@ const buildPageDriver = (options: {
     const tree = await waitSettled(page);
     const currentHref = page.url();
     const currentUrl = canonicalize(currentHref, currentHref);
-    const location = currentUrl === null ? currentHref : formatPattern(patternOf(currentUrl));
+    const location = locationPatternOf(currentHref);
     const title = (await page.title()).trim() || location;
 
     const rawControls = await page
@@ -430,21 +432,46 @@ const buildPageDriver = (options: {
       if (!ctrl.visible || ctrl.disabled) continue;
 
       if (ctrl.kind === "navigate") {
+        let rawTarget: URL | null = null;
+
+        try {
+          rawTarget = new URL(ctrl.href, currentHref);
+        } catch {
+          rawTarget = null;
+        }
+
         const resolved = canonicalize(ctrl.href, currentHref);
 
         if (
+          rawTarget === null ||
           resolved === null ||
           (startUrl !== null && resolved.origin !== startUrl.origin) ||
-          exclude.test(resolved.pathname) ||
-          (currentUrl !== null && resolved.href === currentUrl.href)
+          exclude.test(resolved.pathname)
         )
           continue;
+
+        const isHashRoute = rawTarget.hash.startsWith("#/") || rawTarget.hash.startsWith("#!/");
+        const targetHref = isHashRoute ? `${resolved.href}${rawTarget.hash}` : resolved.href;
+
+        const currentNormalized = (() => {
+          try {
+            const parsedCurrent = new URL(currentHref);
+
+            return parsedCurrent.hash.startsWith("#/") || parsedCurrent.hash.startsWith("#!/")
+              ? `${currentUrl?.href ?? currentHref}${parsedCurrent.hash}`
+              : (currentUrl?.href ?? currentHref);
+          } catch {
+            return currentUrl?.href ?? currentHref;
+          }
+        })();
+
+        if (targetHref === currentNormalized) continue;
 
         actions.push({
           kind: "navigate",
           role: "link",
-          name: ctrl.name || resolved.pathname,
-          target: resolved.href,
+          name: ctrl.name || (isHashRoute ? rawTarget.hash : resolved.pathname),
+          target: targetHref,
         });
       } else if (ctrl.kind === "select") {
         actions.push({

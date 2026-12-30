@@ -98,3 +98,41 @@ export const formatPattern = (pattern: UrlPattern): string => {
 
   return pattern.queryKeys.length === 0 ? path : `${path}?${pattern.queryKeys.join("&")}`;
 };
+
+/**
+ * Formats a full URL into a normalized route location pattern.
+ * Preserves hash-router SPA routes (`#/p/<uuid>/table`, `#!/items/42`) while
+ * normalizing ID-like hash segments to `:id`, collapsing `/#/` to `/`, and
+ * stripping plain in-page anchor hashes (`#section-2`).
+ */
+export const locationPatternOf = (rawHref: string): string => {
+  let rawUrl: URL;
+
+  try {
+    rawUrl = new URL(rawHref);
+  } catch {
+    return rawHref;
+  }
+
+  const canonical = canonicalize(rawHref, rawHref);
+
+  if (canonical === null) return rawHref;
+  const basePattern = formatPattern(patternOf(canonical));
+  const hash = rawUrl.hash;
+
+  if (!hash.startsWith("#/") && !hash.startsWith("#!/")) {
+    return basePattern;
+  }
+
+  const hashPath = hash.startsWith("#!/") ? hash.slice(2) : hash.slice(1);
+  const hashUrl = canonicalize(hashPath, "http://hash.local");
+
+  if (hashUrl === null) return basePattern;
+  const hashPattern = formatPattern(patternOf(hashUrl));
+
+  if (hashPattern === "/") return basePattern;
+
+  const prefix = basePattern === "/" ? "" : basePattern;
+
+  return `${prefix}/#${hashPattern}`;
+};

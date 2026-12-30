@@ -1,5 +1,5 @@
 import { readdir, readFile } from "node:fs/promises";
-import { basename, extname, join, relative, sep } from "node:path";
+import { basename, dirname, extname, join, relative, sep } from "node:path";
 import { z } from "zod";
 import { StaticTarget } from "./lean-engine.ts";
 
@@ -244,6 +244,45 @@ const screenFromSwift = (rel: string): string | null => {
   return stem === "Screen" ? null : stem;
 };
 
+const screenFromKotlin = (rel: string): string | null => {
+  if (!rel.endsWith("Screen.kt")) return null;
+  const stem = basename(rel, extname(rel));
+
+  return stem === "Screen" ? null : stem;
+};
+
+const screenFromReactNative = (rel: string, content: string): string | null => {
+  if (!rel.endsWith("Screen.tsx") && !rel.endsWith("Screen.jsx")) return null;
+
+  if (!/from\s+["'](?:react-native|expo-router|@react-navigation\/)/.test(content)) return null;
+  const stem = basename(rel, extname(rel));
+
+  return stem === "Screen" ? null : stem;
+};
+
+const resolveHtmlScriptEntry = (
+  htmlRel: string,
+  htmlContent: string,
+  knownRelPaths: ReadonlySet<string>,
+): string => {
+  const htmlDir = dirname(htmlRel);
+
+  for (const match of htmlContent.matchAll(/<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/giu)) {
+    const rawSrc = match[1]?.trim();
+
+    if (rawSrc === undefined || rawSrc === "" || /^https?:\/\//i.test(rawSrc)) continue;
+
+    const cleaned = rawSrc.replace(/^\.\//, "").replace(/^\/+/, "");
+    const candidate = htmlDir === "." ? cleaned : toPosix(join(htmlDir, cleaned));
+
+    if (knownRelPaths.has(candidate)) return candidate;
+
+    if (knownRelPaths.has(cleaned)) return cleaned;
+  }
+
+  return htmlRel;
+};
+
 const tryReadDeclarativeInventory = async (sourceDir: string): Promise<StaticTarget[]> => {
   const candidatePath = join(sourceDir, "flowshot.inventory.json");
 
@@ -314,7 +353,8 @@ export const extractStaticInventory = async (sourceDir: string): Promise<StaticT
   }
 
   let hasFrameworkWebRoute = false;
-  const htmlEntries: string[] = [];
+  const htmlEntries: { readonly rel: string; readonly absPath: string }[] = [];
+  const knownRelPaths = new Set(files.map((absPath) => toPosix(relative(sourceDir, absPath))));
 
   for (const absPath of files) {
     const rel = toPosix(relative(sourceDir, absPath));
@@ -366,18 +406,46 @@ export const extractStaticInventory = async (sourceDir: string): Promise<StaticT
       });
     }
 
+    const kotlinScreen = screenFromKotlin(rel);
+
+    if (kotlinScreen !== null) {
+      add({
+        id: `screen:${kotlinScreen}`,
+        kind: "screen",
+        pattern: kotlinScreen,
+        sourceFile: rel,
+      });
+    }
+
+    if (rel.endsWith("Screen.tsx") || rel.endsWith("Screen.jsx")) {
+      const rnSource = await readFile(absPath, "utf8");
+      const rnScreen = screenFromReactNative(rel, rnSource);
+
+      if (rnScreen !== null) {
+        add({
+          id: `screen:${rnScreen}`,
+          kind: "screen",
+          pattern: rnScreen,
+          sourceFile: rel,
+        });
+      }
+    }
+
     if (rel === "index.html" || rel === "landing/index.html") {
-      htmlEntries.push(rel);
+      htmlEntries.push({ rel, absPath });
     }
   }
 
   if (!hasFrameworkWebRoute) {
-    for (const rel of htmlEntries) {
+    for (const entry of htmlEntries) {
+      const htmlContent = await readFile(entry.absPath, "utf8");
+      const resolvedSource = resolveHtmlScriptEntry(entry.rel, htmlContent, knownRelPaths);
+
       add({
         id: "page:/",
         kind: "page",
         pattern: "/",
-        sourceFile: rel,
+        sourceFile: resolvedSource,
       });
     }
   }

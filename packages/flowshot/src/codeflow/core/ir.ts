@@ -161,7 +161,14 @@ export interface CallEdge {
   readonly line: number;
 }
 
-export type ComponentFramework = "react" | "vue" | "solid" | "svelte";
+export type ComponentFramework =
+  | "react"
+  | "react-native"
+  | "vue"
+  | "solid"
+  | "svelte"
+  | "swiftui"
+  | "compose";
 
 export type ComponentRenderKind = "direct" | "conditional" | "loop" | "slot" | "dynamic" | "async";
 
