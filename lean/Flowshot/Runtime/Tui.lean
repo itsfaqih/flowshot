@@ -1,37 +1,12 @@
-import Lean.Data.Json
 import Flowshot.Graph
 import Flowshot.Pathfind
-import Flowshot.Protocol
+import Flowshot.Runtime.Fs
 
 namespace Flowshot.Runtime.Tui
 
-open Lean (Json FromJson fromJson?)
 open Flowshot.Graph
 open Flowshot.Pathfind
-
-structure GraphBundle where
-  states : List DiscoveredState
-  transitions : List Transition
-  deriving Repr, Inhabited
-
-/-- Load discovered states and transitions from `qa-report.json` in `outDir`. -/
-def loadGraphBundle (outDir : System.FilePath) : IO GraphBundle := do
-  let qaPath := outDir / "qa-report.json"
-  if !(← qaPath.pathExists) then
-    throw (IO.userError s!"No qa-report.json found in {outDir}")
-  let raw ← IO.FS.readFile qaPath
-  let j ← match Json.parse raw with
-    | .ok v => pure v
-    | .error e => throw (IO.userError s!"Invalid qa-report.json: {e}")
-  let states : List DiscoveredState :=
-    match (j.getObjVal? "discovered").bind Json.getArr? with
-    | .ok arr => arr.toList.filterMap fun item => (fromJson? item).toOption
-    | .error _ => []
-  let transitions : List Transition :=
-    match (j.getObjVal? "transitions").bind Json.getArr? with
-    | .ok arr => arr.toList.filterMap fun item => (fromJson? item).toOption
-    | .error _ => []
-  pure { states, transitions }
+open Flowshot.Runtime.Fs
 
 private structure TuiState where
   cursor : Nat := 0

@@ -15,18 +15,18 @@ Every software surface — **Web, Electron, Mobile, Desktop (Rune/AX), CLI, TUI,
   - `Flow.lean` — hierarchical flow tree builder, context-preserving filter, flow order, parent lookup.
   - `Inventory.lean` — static target extraction across Web (Next/SvelteKit/Astro/TanStack/SPA), Native (Rune `DEMO_SCENES`, `features.map.json`, SwiftUI, Kotlin Compose, React Native), HTTP endpoints, WebSocket events, and MCP tools.
   - `Codeflow.lean` & `Codeflow/**` — 16-language Codeflow analyzers (TS/JS/React/React Native/Solid/Vue/Svelte/Go/Java/Kotlin+Compose/Swift+SwiftUI/Python/PHP/Rust/YAML/JSON), cross-adapter relative & dynamic `import()` resolution, Lean-verified screen↔code linking, sound & complete change-impact analysis, and L0/L1/L2 Mermaid generation.
-- **Native Zero-Node Protocol & Surface Drivers (`lean/Flowshot/Runtime/`):**
-  - `Net.lean` — pure Lean 4 SHA-1, Base64, RFC 6455 WebSocket client/server framing & handshake, and local HTTP/1.1 client over Lean 4.37 `Std.Internal.UV.TCP`.
+- **Protocol, Security & Unified Engine (`lean/Flowshot/Runtime/`):**
+  - `Fs.lean` — single shared path-containment security boundary (`isSafeRelPath`, `isSafeFilename`, `resolveContainedFile` with `realPath` containment & `!isDir`) and `loadGraphBundle`.
+  - `Net.lean` — pure Lean 4 SHA-1, Base64, RFC 6455 WebSocket client/server framing & handshake, and byte-exact RFC 9112 chunked HTTP/1.1 client over Lean 4.37 `Std.Internal.UV.TCP`.
   - `Ansi.lean` — pure Lean 4 VT100/ANSI escape parser (2D terminal grid, reverse-video/cursor detection, box-drawing & bracketed keybinding extraction).
-  - `Driver.lean` — Web & Electron (via external `agent-browser` CLI / CDP), Anomaly Rune desktop (`--rune-bin`), and external JSON stdio (`--driver-cmd`).
-  - `SurfaceDrivers.lean` — native path-finding drivers for **CLI** (`--platform cli`), **TUI** (`--platform tui`, POSIX PTY via `python3` stdlib `pty` + pure Lean ANSI parser), **HTTP/REST** (`--platform http`, OpenAPI + HATEOAS + JSON schema tree), **WebSocket** (`--platform ws`, native RFC 6455), and **MCP** (`--platform mcp`, JSON-RPC 2.0 `initialize` + `tools/list` + safe schema-synthesized probes).
-  - `Explore.lean` — in-process Lean 4 verified BFS explorer (`flowshot explore`) and template-deduplicated web crawler (`flowshot crawl`).
-- **Path-Finding Served Across All 5 Interfaces:**
-  - **CLI**: `flowshot path`, `flowshot topology`, `flowshot explore --platform cli|tui|http|ws|mcp|web|electron|desktop|mobile`.
-  - **TUI** (`Tui.lean`): `flowshot tui [dir]` — interactive ANSI terminal graph & path-finding explorer (`[j/k]`, `[s]`, `[g]`, `[a]`, `[t]`, `[Tab]`, `[Esc]`, `[q]`).
-  - **HTTP** (`Server.lean`): `GET /api/path`, `GET /api/topology`, `GET /api/states`, `POST /mcp` (Streamable HTTP MCP), `/api/manifest`, `/api/qa-report`, `/api/code-graph`, `/api/code-zoom`, `/shots/*`, and static `apps/viewer/dist`.
+  - `Driver.lean` & `SurfaceDrivers.lean` — universal `AppDriver` adapters for Web/Electron (`agent-browser`/CDP), Anomaly Rune (`--rune-bin`), external `--driver-cmd`, **CLI**, **TUI** (bounded POSIX PTY via `python3` stdlib `pty` + ANSI parser), **HTTP/REST**, **WebSocket** (RFC 6455), and **MCP** (JSON-RPC 2.0).
+  - `Explore.lean` & `Engine.lean` — unified stateful `EngineContext` (active workspace memory, cached 16-language Codeflow IR, single query/path/topology/screen/code-link/impact facade) shared by all 5 thin transport adapters.
+- **Thin Transport Adapters (All 5 Call `Engine.lean`):**
+  - **MCP** (`Mcp.lean`, Primary Agent Interface): `flowshot mcp` stdio JSON-RPC 2.0 server with 16 tools (`open_workspace`, `explore_app`, `crawl_site`, `find_path`, `find_all_paths`, `find_constrained_path`, `analyze_topology`, `list_screens`, `get_screen` with inline PNG screenshots, `get_qa_checklist`, `audit_coverage`, `get_inventory`, `analyze_code`, `link_code`, `get_screen_code`, `get_code_impact`) plus workflow prompts (`qa_audit_app`, `code_impact_qa`).
+  - **CLI** (`Main.lean`): `flowshot path`, `flowshot topology`, `flowshot explore --platform cli|tui|http|ws|mcp|web|electron|desktop|mobile`.
+  - **TUI** (`Tui.lean`): `flowshot tui [dir]` — interactive ANSI terminal graph & path-finding explorer (`[j/k]`, arrow keys, `[s]`, `[g]`, `[a]`, `[t]`, `[Tab]`, `[Esc]`, `[q]`/Ctrl-C).
+  - **HTTP + Hardened Streamable HTTP MCP** (`Server.lean`): `GET /api/path`, `GET /api/topology`, `GET /api/states`, read-only `POST /mcp` (with strict `Host`, `Origin`, `Content-Type: application/json`, and 4 MB `413` guards), `/api/manifest`, `/api/qa-report`, `/api/code-graph`, `/api/code-zoom`, `/shots/*`, and static `apps/viewer/dist`.
   - **WebSocket** (`Server.lean` + `Net.lean`): `GET /ws` RFC 6455 native Lean 4 WebSocket endpoint supporting real-time JSON commands (`ping`, `states`, `path`, `all_paths`, `constrained_path`, `topology`).
-  - **MCP** (`Mcp.lean`): `flowshot mcp` stdio JSON-RPC 2.0 server (and `POST /mcp` over HTTP) with 15 tools (`explore_app`, `crawl_site`, `find_path`, `find_all_paths`, `find_constrained_path`, `analyze_topology`, `list_screens`, `get_screen` with inline PNG image blocks, `get_qa_checklist`, `audit_coverage`, `get_inventory`, `analyze_code`, `link_code`, `get_screen_code`, `get_code_impact`) plus workflow prompts (`qa_audit_app`, `code_impact_qa`).
 
 ## Proven Theorems (65 total, 0 `sorryAx`)
 

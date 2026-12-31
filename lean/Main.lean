@@ -1,7 +1,7 @@
 import Lean.Data.Json
 import Flowshot
 
-open Lean (Json ToJson toJson FromJson fromJson?)
+open Lean (Json ToJson toJson)
 open Flowshot.Tree
 open Flowshot.Graph
 open Flowshot.Pathfind
@@ -14,11 +14,11 @@ open Flowshot.Codeflow.Types
 open Flowshot.Codeflow.Analyze
 open Flowshot.Codeflow.Zoom
 open Flowshot.Protocol
+open Flowshot.Runtime.Fs
 open Flowshot.Runtime.Net
 open Flowshot.Runtime.Ansi
-open Flowshot.Runtime.Driver
 open Flowshot.Runtime.SurfaceDrivers
-open Flowshot.Runtime.Explore
+open Flowshot.Runtime.Engine
 open Flowshot.Runtime.Tui
 open Flowshot.Runtime.Server
 open Flowshot.Runtime.Mcp
@@ -84,10 +84,6 @@ private def positionalArgs (args : List String) (valueFlags : List String) : Lis
         else if a.startsWith "-" then go rest
         else a :: go rest
   go args
-
-private def readDiscoveredStates (outDir : System.FilePath) : IO (List DiscoveredState) := do
-  let bundle ← loadGraphBundle outDir
-  pure bundle.states
 
 -- ============================================================================
 -- Comprehensive Pure Lean 4 Self-Test Suite (All Modules, 16 Languages & 5 Surfaces)
@@ -168,7 +164,7 @@ private def runSelfTest : IO UInt32 := do
   if resolveStateQuery pfStates "/goal" != some "D" || resolveStateQuery pfStates "Leaf" != some "F" then
     IO.eprintln "self-test failed: state query resolution"; return 1
 
-  -- 4. Pure Lean 4 RFC 6455 WebSocket Handshake, Chunked Decoding, URL Parser & Path Guard
+  -- 4. Pure Lean 4 RFC 6455 WebSocket Handshake, Chunked Decoding, URL Parser & Shared Fs Path Guard
   let rfcAccept := wsAcceptKey "dGhlIHNhbXBsZSBub25jZQ=="
   if rfcAccept != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" then
     IO.eprintln s!"self-test failed: RFC 6455 WebSocket accept mismatch: {rfcAccept}"; return 1
@@ -190,8 +186,8 @@ private def runSelfTest : IO UInt32 := do
         IO.eprintln "self-test failed: parseEndpointUrl query without slash"; return 1
   | none => IO.eprintln "self-test failed: parseEndpointUrl returned none"; return 1
   if isSafeRelPath "/etc/passwd" || isSafeRelPath "../secret" || isSafeRelPath "" ||
-     isSafeRelPath "a//b" || !isSafeRelPath "screens/a.png" then
-    IO.eprintln "self-test failed: Server.isSafeRelPath path traversal check"; return 1
+     isSafeRelPath "a//b" || !isSafeRelPath "screens/a.png" || isSafeFilename "a/b.png" || !isSafeFilename "a.png" then
+    IO.eprintln "self-test failed: Fs.isSafeRelPath / isSafeFilename check"; return 1
   if (parseAnsiScreen "hi" 0 0).rows != 1 then
     IO.eprintln "self-test failed: parseAnsiScreen zero-dimension clamp"; return 1
 
@@ -297,13 +293,14 @@ private def runSelfTest : IO UInt32 := do
      isSpaEntryPath "apps/api/src/main.ts" || isSpaEntryPath "server/src/main.ts" then
     IO.eprintln "self-test failed: SPA entry filter leaked barrel/backend"; return 1
 
-  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (65 theorems, Pathfind, RFC 6455 WS, ANSI/TUI, CLI/HTTP/MCP, 16 languages)"
+  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (65 theorems, Engine, Pathfind, RFC 6455 WS, ANSI/TUI, CLI/HTTP/MCP, 16 languages)"
   return 0
 
 private def printUsage : IO Unit := do
-  IO.println "flowshot 0.2.0 — Zero-Node Lean 4 Verified Universal Path-Finder & 16-Language Code Intelligence"
+  IO.println "flowshot 0.2.0 — Zero-Node Lean 4 Verified Universal Path-Finder & Agent MCP Server"
   IO.println ""
   IO.println "Commands:"
+  IO.println "  flowshot mcp                          Primary Agent MCP stdio JSON-RPC server (16 tools + prompts)"
   IO.println "  flowshot explore <target> [--platform web|electron|mobile|desktop|cli|tui|http|ws|mcp]"
   IO.println "                            [--source <dir>] [-o <dir>] [--max-depth N] [--max-states N] [--max-steps N]"
   IO.println "                            [--session <name>] [--cdp <ws-url>] [--rune-bin <path>] [--scene <name>]"
@@ -312,17 +309,17 @@ private def printUsage : IO Unit := do
   IO.println "  flowshot path [dir] --to <state> [--from <state>] [--all] [--must <s...>] [--avoid <s...>] [--avoid-action <kw...>] [--json]"
   IO.println "  flowshot topology [dir] [--start <state>] [--json]"
   IO.println "  flowshot tui [dir]                    Interactive ANSI TUI graph & path-finding explorer"
-  IO.println "  flowshot view [dir] [--port N] [--viewer-dir <dir>]  HTTP + WebSocket (/ws) + Streamable HTTP MCP (/mcp)"
+  IO.println "  flowshot view [dir] [--port N] [--viewer-dir <dir>]  HTTP + WebSocket (/ws) + read-only HTTP MCP (/mcp)"
   IO.println "  flowshot code <dir> [--mode code|components|data] [--level 0|1|2] [--focus <id>] [--format mermaid|ir]"
   IO.println "  flowshot link [dir] --source <dir>"
   IO.println "  flowshot impact [dir] --source <dir> --changed <path>..."
   IO.println "  flowshot audit [dir] --source <dir>"
   IO.println "  flowshot inventory <dir> [--platform web|mobile|desktop|cli|tui|http|ws|mcp]"
-  IO.println "  flowshot mcp                          Native Lean 4 MCP stdio JSON-RPC server (15 tools + prompts)"
   IO.println "  flowshot self-test                    Run pure Lean 4 verification self-test suite"
   IO.println "  flowshot version"
 
 def main (args : List String) : IO UInt32 := do
+  let ctx ← createContext
   match args with
   | [] | ["--help"] | ["-h"] | ["help"] =>
       printUsage; pure 0
@@ -339,64 +336,53 @@ def main (args : List String) : IO UInt32 := do
       runMcpServer
   | "tui" :: rest =>
       let pos := positionalArgs rest []
-      let outDir := System.FilePath.mk (pos.headD "flowshot-output")
-      runTui outDir
+      runTui (System.FilePath.mk (pos.headD "flowshot-output"))
   | "path" :: rest =>
       let valFlags := ["--from", "--to", "--must", "--avoid", "--avoid-action", "--max-depth", "--max-paths"]
       let pos := positionalArgs rest valFlags
-      let outDir := System.FilePath.mk (pos.headD "flowshot-output")
+      let outDir := pos.headD "flowshot-output"
       match parseFlagValue rest "--to" with
       | none => IO.eprintln "Missing required --to <stateId|location|title>"; pure 2
       | some toQ =>
-          let bundle ← loadGraphBundle outDir
-          let fromQ := (parseFlagValue rest "--from").getD ""
-          let startId :=
-            if fromQ.isEmpty then (bundle.states.head?.map (·.id)).getD ""
-            else (resolveStateQuery bundle.states fromQ).getD fromQ
-          let goalId := (resolveStateQuery bundle.states toQ).getD toQ
           let allMode := hasFlag rest "--all"
           let jsonOut := hasFlag rest "--json"
-          let mustIds := (parseMultiFlag rest "--must").map fun q => (resolveStateQuery bundle.states q).getD q
-          let avoidIds := (parseMultiFlag rest "--avoid").map fun q => (resolveStateQuery bundle.states q).getD q
-          let avoidActs := parseMultiFlag rest "--avoid-action"
-          let maxDepth := ((parseFlagValue rest "--max-depth").bind String.toNat?).getD (max bundle.transitions.length 32)
-          let maxPaths := ((parseFlagValue rest "--max-paths").bind String.toNat?).getD 16
-          if allMode then
-            let paths := findAllPaths bundle.transitions startId goalId (min maxDepth 12) maxPaths
-            if jsonOut then
-              IO.println (allPathsToJson startId goalId paths).pretty
-            else
-              IO.println s!"Verified Simple Paths ({paths.length}): {startId} -> {goalId}"
-              for (p, idx) in paths.zipIdx do
-                let chain := String.intercalate " -> " (startId :: p.map (·.toState))
-                IO.println s!"  #{idx + 1} ({p.length} steps): {chain}"
-            pure (if paths.isEmpty then 1 else 0)
+          let (found, payload) ← queryPath ctx {
+            outDir? := some outDir
+            fromQ := (parseFlagValue rest "--from").getD ""
+            toQ, allMode
+            mustQs := parseMultiFlag rest "--must"
+            avoidQs := parseMultiFlag rest "--avoid"
+            avoidActions := parseMultiFlag rest "--avoid-action"
+            maxDepth? := (parseFlagValue rest "--max-depth").bind String.toNat?
+            maxPaths := ((parseFlagValue rest "--max-paths").bind String.toNat?).getD 16
+          }
+          if jsonOut then
+            IO.println payload.pretty
           else
-            let p? :=
-              if !mustIds.isEmpty || !avoidIds.isEmpty || !avoidActs.isEmpty then
-                findConstrainedPath bundle.transitions startId goalId mustIds avoidIds avoidActs maxDepth
-              else
-                findShortestPath bundle.transitions startId goalId maxDepth
-            if jsonOut then
-              IO.println (pathToJson startId goalId p?).pretty
+            let fromId := (payload.getObjVal? "fromState").bind Json.getStr? |>.toOption |>.getD ""
+            let goalId := (payload.getObjVal? "toState").bind Json.getStr? |>.toOption |>.getD toQ
+            if allMode then
+              let cnt := (payload.getObjVal? "count").bind Json.getNat? |>.toOption |>.getD 0
+              IO.println s!"Verified Simple Paths ({cnt}): {fromId} -> {goalId}"
+              IO.println payload.pretty
+            else if !found then
+              IO.println s!"No valid path found from {fromId} to {goalId}."
             else
-              match p? with
-              | none => IO.println s!"No valid path found from {startId} to {goalId}."
-              | some steps =>
-                  IO.println s!"Verified Shortest Path ({steps.length} steps): {startId} -> {goalId}"
-                  for (tr, idx) in steps.zipIdx do
-                    IO.println s!"  {idx + 1}. {tr.fromState} --[{tr.action.role} \"{tr.action.name}\"]--> {tr.toState}"
-            pure (if p?.isSome then 0 else 1)
+              let len := (payload.getObjVal? "length").bind Json.getNat? |>.toOption |>.getD 0
+              IO.println s!"Verified Shortest Path ({len} steps): {fromId} -> {goalId}"
+              if let .ok steps := (payload.getObjVal? "steps").bind Json.getArr? then
+                for (st, idx) in steps.toList.zipIdx do
+                  let f := (st.getObjVal? "fromState").bind Json.getStr? |>.toOption |>.getD ""
+                  let t := (st.getObjVal? "toState").bind Json.getStr? |>.toOption |>.getD ""
+                  let role := (st.getObjVal? "action").bind (·.getObjVal? "role") |>.bind Json.getStr? |>.toOption |>.getD ""
+                  let nm := (st.getObjVal? "action").bind (·.getObjVal? "name") |>.bind Json.getStr? |>.toOption |>.getD ""
+                  IO.println s!"  {idx + 1}. {f} --[{role} \"{nm}\"]--> {t}"
+          pure (if found then 0 else 1)
   | "topology" :: rest =>
       let valFlags := ["--start"]
       let pos := positionalArgs rest valFlags
-      let outDir := System.FilePath.mk (pos.headD "flowshot-output")
-      let bundle ← loadGraphBundle outDir
-      let startQ := (parseFlagValue rest "--start").getD ""
-      let startId :=
-        if startQ.isEmpty then (bundle.states.head?.map (·.id)).getD ""
-        else (resolveStateQuery bundle.states startQ).getD startQ
-      let topo := analyzeTopology bundle.states bundle.transitions startId
+      let outDir := pos.headD "flowshot-output"
+      let topo ← queryTopology ctx (some outDir) ((parseFlagValue rest "--start").getD "")
       if hasFlag rest "--json" then
         IO.println (toJson topo).pretty
       else
@@ -415,12 +401,9 @@ def main (args : List String) : IO UInt32 := do
       let level := ((parseFlagValue rest "--level").bind String.toNat?).getD 0
       let focus? := parseFlagValue rest "--focus"
       let fmt := (parseFlagValue rest "--format").getD "mermaid"
-      let ir ← analyzeDirectory srcDir
-      if fmt == "ir" then
-        IO.println (toJson ir).compress
-      else
-        let em := emitMermaid ir level focus? mode
-        IO.println em.code
+      let ir ← getOrAnalyzeIr ctx srcDir
+      if fmt == "ir" then IO.println (toJson ir).compress
+      else IO.println (emitMermaid ir level focus? mode).code
       pure 0
   | "inventory" :: rest =>
       let valFlags := ["--platform"]
@@ -428,39 +411,27 @@ def main (args : List String) : IO UInt32 := do
       let srcDir := System.FilePath.mk (pos.headD ".")
       let plat := (parseFlagValue rest "--platform").getD "web"
       let all ← extractStaticInventory srcDir
-      let filtered := filterInventoryForPlatform all plat
-      IO.println (toJson filtered).pretty
+      IO.println (toJson (filterInventoryForPlatform all plat)).pretty
       pure 0
   | "link" :: rest =>
       let valFlags := ["--source"]
       let pos := positionalArgs rest valFlags
-      let outDir := System.FilePath.mk (pos.headD "flowshot-output")
+      let outDir := pos.headD "flowshot-output"
       match parseFlagValue rest "--source" with
       | none => IO.eprintln "Missing required --source <dir>"; pure 2
       | some srcStr =>
-          let srcDir := System.FilePath.mk srcStr
-          let discovered ← readDiscoveredStates outDir
-          let targets ← extractStaticInventory srcDir
-          let (_, linkRep) ← writeCodeGraphBundle outDir srcDir targets discovered
+          let (_, linkRep) ← queryCodeLinks ctx (some outDir) (some srcStr) true
           IO.println s!"Code links: {linkRep.mappedStateIds.length}/{linkRep.links.length} screens mapped, {linkRep.orphanComponentIds.length} orphan components, {linkRep.orphanModuleIds.length} orphan component modules (digest {linkRep.digest})."
-          for oc in linkRep.orphanComponentIds do
-            IO.println s!"- {oc}"
+          for oc in linkRep.orphanComponentIds do IO.println s!"- {oc}"
           pure 0
   | "impact" :: rest =>
       let valFlags := ["--source", "--changed"]
       let pos := positionalArgs rest valFlags
-      let outDir := System.FilePath.mk (pos.headD "flowshot-output")
-      let changed := parseMultiFlag rest "--changed"
+      let outDir := pos.headD "flowshot-output"
       match parseFlagValue rest "--source" with
       | none => IO.eprintln "Missing required --source <dir>"; pure 2
       | some srcStr =>
-          let srcDir := System.FilePath.mk srcStr
-          let discovered ← readDiscoveredStates outDir
-          let targets ← extractStaticInventory srcDir
-          let ir ← analyzeDirectory srcDir [outDir.toString]
-          let cg := irToCodeGraph ir
-          let linkRep := linkScreensToCode targets cg discovered
-          let impact := computeCodeImpact changed cg linkRep.links
+          let impact ← queryCodeImpact ctx (some outDir) (some srcStr) (parseMultiFlag rest "--changed")
           IO.println (toJson impact).pretty
           pure 0
   | "audit" :: rest =>
@@ -475,15 +446,12 @@ def main (args : List String) : IO UInt32 := do
       else
         let valFlags := ["--source", "--platform"]
         let pos := positionalArgs rest valFlags
-        let outDir := System.FilePath.mk (pos.headD "flowshot-output")
+        let outDir := pos.headD "flowshot-output"
         let plat := (parseFlagValue rest "--platform").getD "web"
         match parseFlagValue rest "--source" with
         | none => IO.eprintln "Missing required --source <dir>"; pure 2
         | some srcStr =>
-            let discovered ← readDiscoveredStates outDir
-            let allTargets ← extractStaticInventory (System.FilePath.mk srcStr)
-            let targets := filterInventoryForPlatform allTargets plat
-            let report := auditCoverage targets discovered [] false
+            let report ← queryCoverage ctx (some outDir) (some srcStr) plat
             IO.println (toJson report).pretty
             pure (if report.complete then 0 else 1)
   | "view" :: rest =>
@@ -502,54 +470,23 @@ def main (args : List String) : IO UInt32 := do
       match pos.head? with
       | none => IO.eprintln "Missing required target URL, WS endpoint, command, or scene name"; pure 2
       | some target =>
-          let outDir := System.FilePath.mk ((parseFlagValue rest "-o").orElse (fun _ => parseFlagValue rest "--output") |>.getD "flowshot-output")
-          let sourceDir := (parseFlagValue rest "--source").map System.FilePath.mk
-          let platform := (parseFlagValue rest "--platform").getD "web"
-          let maxDepth := ((parseFlagValue rest "--max-depth").bind String.toNat?).getD 2
-          let maxStates := ((parseFlagValue rest "--max-states").bind String.toNat?).getD 45
-          let maxSteps := ((parseFlagValue rest "--max-steps").bind String.toNat?).getD 80
-          let samples := ((parseFlagValue rest "--samples").bind String.toNat?).getD 2
-          let extraArgs := (parseMultiFlag rest "--arg").toArray
-          let wsMsgs := parseMultiFlag rest "--ws-msg"
-          let seed? ← match parseFlagValue rest "--seed" with
-            | some sp => some <$> readSeedConfig (System.FilePath.mk sp)
-            | none => pure none
-          let driver ←
-            match parseFlagValue rest "--rune-bin", parseFlagValue rest "--driver-cmd" with
-            | some rbin, _ =>
-                let scene := (parseFlagValue rest "--scene").getD target
-                let theme := (parseFlagValue rest "--theme").getD "dark"
-                let size := (parseFlagValue rest "--size").getD "1280x800"
-                createRuneDesktopDriver rbin scene theme size
-            | none, some dcmd =>
-                let dargs := (parseMultiFlag rest "--driver-arg").toArray
-                createExternalCmdDriver dcmd dargs platform target
-            | none, none =>
-                if platform == "cli" then
-                  createCliDriver target extraArgs
-                else if platform == "tui" then
-                  createTuiDriver target extraArgs
-                else if platform == "http" then
-                  let staticRoutes ← match sourceDir with
-                    | some sd => do
-                        let inv ← extractStaticInventory sd
-                        pure ((filterInventoryForPlatform inv "http").filterMap fun t =>
-                          if t.pattern.startsWith "GET " then some ((t.pattern.drop 4).toString) else none)
-                    | none => pure []
-                  createHttpDriver target seed? staticRoutes
-                else if platform == "ws" then
-                  createWsDriver target wsMsgs
-                else if platform == "mcp" then
-                  createMcpDriver target extraArgs
-                else
-                  let sess? := parseFlagValue rest "--session"
-                  let cdp? := parseFlagValue rest "--cdp"
-                  let keep := hasFlag rest "--keep-session" || sess?.isSome
-                  createAgentBrowserDriver target platform sess? cdp? seed? keep
-          let kw := (seed?.bind (·.destructiveKeywords)).getD ({} : ExplorerConfig).destructiveKeywords
-          let summary ← exploreApp driver {
-            outDir, sourceDir, maxDepth, maxStates, maxSteps,
-            samplesPerPattern := samples, templateDedup := false, destructiveKeywords := kw
+          let summary ← runExplore ctx {
+            target
+            outDir := System.FilePath.mk ((parseFlagValue rest "-o").orElse (fun _ => parseFlagValue rest "--output") |>.getD "flowshot-output")
+            sourceDir? := (parseFlagValue rest "--source").map System.FilePath.mk
+            platform := (parseFlagValue rest "--platform").getD "web"
+            maxDepth := ((parseFlagValue rest "--max-depth").bind String.toNat?).getD 2
+            maxStates := ((parseFlagValue rest "--max-states").bind String.toNat?).getD 45
+            maxSteps := ((parseFlagValue rest "--max-steps").bind String.toNat?).getD 80
+            samples := ((parseFlagValue rest "--samples").bind String.toNat?).getD 2
+            templateDedup := false, quiet := false
+            session? := parseFlagValue rest "--session", cdp? := parseFlagValue rest "--cdp"
+            keepSession := hasFlag rest "--keep-session"
+            runeBin? := parseFlagValue rest "--rune-bin", scene? := parseFlagValue rest "--scene"
+            theme := (parseFlagValue rest "--theme").getD "dark", size := (parseFlagValue rest "--size").getD "1280x800"
+            driverCmd? := parseFlagValue rest "--driver-cmd", driverArgs := (parseMultiFlag rest "--driver-arg").toArray
+            extraArgs := (parseMultiFlag rest "--arg").toArray, wsMessages := parseMultiFlag rest "--ws-msg"
+            seedFile? := (parseFlagValue rest "--seed").map System.FilePath.mk
           }
           let statusStr := if summary.complete then "COMPLETE" else if summary.budgetExhausted then "INCOMPLETE (budget exhausted)" else "INCOMPLETE"
           IO.println s!"[flowshot 0.2.0 Lean 4 Zero-Node] {summary.platform} · {statusStr}"
@@ -565,28 +502,23 @@ def main (args : List String) : IO UInt32 := do
       match pos.head? with
       | none => IO.eprintln "Missing required target URL"; pure 2
       | some target =>
-          let outDir := System.FilePath.mk ((parseFlagValue rest "-o").orElse (fun _ => parseFlagValue rest "--output") |>.getD "flowshot-output")
-          let sourceDir := (parseFlagValue rest "--source").map System.FilePath.mk
-          let maxDepth := ((parseFlagValue rest "--max-depth").bind String.toNat?).getD 3
-          let maxStates := ((parseFlagValue rest "--max-pages").bind String.toNat?).getD 50
-          let maxSteps := ((parseFlagValue rest "--max-steps").bind String.toNat?).getD 120
-          let samples := ((parseFlagValue rest "--samples").bind String.toNat?).getD 2
-          let seed? ← match parseFlagValue rest "--seed" with
-            | some sp => some <$> readSeedConfig (System.FilePath.mk sp)
-            | none => pure none
-          let sess? := parseFlagValue rest "--session"
-          let cdp? := parseFlagValue rest "--cdp"
-          let keep := hasFlag rest "--keep-session" || sess?.isSome
-          let driver ← createAgentBrowserDriver target "web" sess? cdp? seed? keep
-          let kw := (seed?.bind (·.destructiveKeywords)).getD ({} : ExplorerConfig).destructiveKeywords
-          let summary ← exploreApp driver {
-            outDir, sourceDir, maxDepth, maxStates, maxSteps,
-            samplesPerPattern := samples, templateDedup := true, destructiveKeywords := kw
+          let summary ← runExplore ctx {
+            target
+            outDir := System.FilePath.mk ((parseFlagValue rest "-o").orElse (fun _ => parseFlagValue rest "--output") |>.getD "flowshot-output")
+            sourceDir? := (parseFlagValue rest "--source").map System.FilePath.mk
+            platform := "web"
+            maxDepth := ((parseFlagValue rest "--max-depth").bind String.toNat?).getD 3
+            maxStates := ((parseFlagValue rest "--max-pages").bind String.toNat?).getD 50
+            maxSteps := ((parseFlagValue rest "--max-steps").bind String.toNat?).getD 120
+            samples := ((parseFlagValue rest "--samples").bind String.toNat?).getD 2
+            templateDedup := true, quiet := false
+            session? := parseFlagValue rest "--session", cdp? := parseFlagValue rest "--cdp"
+            keepSession := hasFlag rest "--keep-session"
+            seedFile? := (parseFlagValue rest "--seed").map System.FilePath.mk
           }
           IO.println s!"[flowshot 0.2.0 Lean 4 Zero-Node] crawl · {summary.discoveredCount} screens, {summary.stepsExecuted} steps, {summary.errorCount} errors."
           IO.println s!"Wrote {summary.outDir}"
           pure 0
-  -- Low-level JSON protocol subcommands (backward compatible)
   | ["fingerprint"] =>
       let input ← readAllStdin
       match Json.parse input.trimAscii.toString with

@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
@@ -216,7 +216,7 @@ try {
       "WebSocket surface exploration",
     );
 
-    // Streamable HTTP MCP endpoint (`POST /mcp`)
+    // Streamable HTTP MCP endpoint (`POST /mcp`) + CSRF/Origin/read-only security guards
     const httpMcpResp = await fetch(`${baseUrl}/mcp`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -231,6 +231,48 @@ try {
     assert(httpMcpResp.status === 200, `Expected 200 on POST /mcp, got ${httpMcpResp.status}`);
     const httpMcpCall = McpToolCall.parse(await httpMcpResp.json());
     assert(!httpMcpCall.result.isError, "HTTP POST /mcp find_path isError");
+
+    // Block zero-preflight text/plain CSRF on POST /mcp
+    const badCtypeResp = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+    });
+
+    assert(
+      badCtypeResp.status === 415,
+      `Expected 415 on text/plain /mcp, got ${badCtypeResp.status}`,
+    );
+
+    // Block cross-origin browser requests on POST /mcp
+    const badOriginResp = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://evil.example" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+    });
+
+    assert(
+      badOriginResp.status === 403,
+      `Expected 403 on cross-origin /mcp, got ${badOriginResp.status}`,
+    );
+
+    // Block command-spawning explore_app over HTTP /mcp (read-only over HTTP)
+    const blockedExecResp = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "explore_app", arguments: { target: bin, platform: "cli" } },
+      }),
+    });
+
+    const blockedExecJson = z
+      .object({ error: z.object({ code: z.number() }) })
+      .parse(await blockedExecResp.json());
+
+    assert(blockedExecJson.error.code === -32601, "Expected -32601 for explore_app over HTTP /mcp");
   } finally {
     srv.kill("SIGTERM");
   }
@@ -257,22 +299,29 @@ try {
   const mcpInput =
     [
       JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }),
       JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
       JSON.stringify({
         jsonrpc: "2.0",
         id: 3,
         method: "tools/call",
-        params: { name: "find_path", arguments: { outputDir: cliOut, to: goalId } },
+        params: { name: "open_workspace", arguments: { outputDir: cliOut, sourceDir: "." } },
       }),
       JSON.stringify({
         jsonrpc: "2.0",
         id: 4,
         method: "tools/call",
-        params: { name: "get_screen", arguments: { outputDir: cliOut, stateId: goalId } },
+        params: { name: "find_path", arguments: { to: goalId } },
       }),
       JSON.stringify({
         jsonrpc: "2.0",
         id: 5,
+        method: "tools/call",
+        params: { name: "get_screen", arguments: { stateId: goalId } },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 6,
         method: "tools/call",
         params: {
           name: "explore_app",
@@ -285,15 +334,28 @@ try {
           },
         },
       }),
-      JSON.stringify({ jsonrpc: "2.0", id: 6, method: "prompts/list", params: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 7, method: "prompts/list", params: {} }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 8,
+        method: "prompts/get",
+        params: {
+          name: "qa_audit_app",
+          arguments: { target: bin, sourceDir: ".", platform: "cli" },
+        },
+      }),
     ].join("\n") + "\n";
 
   const mcpLines = runBin(["mcp"], mcpInput).trim().split("\n");
-  assert(mcpLines.length === 6, `Expected 6 pure JSON-RPC lines on stdout, got ${mcpLines.length}`);
+  assert(
+    mcpLines.length === 8,
+    `Expected 8 pure JSON-RPC lines (excluding notification), got ${mcpLines.length}`,
+  );
   const toolsList = McpToolsList.parse(JSON.parse(mcpLines[1] ?? "{}"));
   const toolNames = new Set(toolsList.result.tools.map((t) => t.name));
 
   for (const required of [
+    "open_workspace",
     "explore_app",
     "crawl_site",
     "find_path",
@@ -308,13 +370,17 @@ try {
     assert(toolNames.has(required), `MCP missing tool ${required}`);
   }
 
-  const mcpPathCall = McpToolCall.parse(JSON.parse(mcpLines[2] ?? "{}"));
-  assert(!mcpPathCall.result.isError, "MCP find_path isError");
+  const wsOpenCall = McpToolCall.parse(JSON.parse(mcpLines[2] ?? "{}"));
+  assert(!wsOpenCall.result.isError, "MCP open_workspace isError");
+
+  // find_path & get_screen omit outputDir and inherit the active session workspace
+  const mcpPathCall = McpToolCall.parse(JSON.parse(mcpLines[3] ?? "{}"));
+  assert(!mcpPathCall.result.isError, "MCP find_path (session workspace) isError");
   const firstText = mcpPathCall.result.content.find((c) => c.type === "text");
   const mcpPath = PathResponse.parse(JSON.parse(firstText?.text ?? "{}"));
   assert(mcpPath.found && mcpPath.length >= 1, "MCP find_path result");
 
-  const screenCall = McpToolCall.parse(JSON.parse(mcpLines[3] ?? "{}"));
+  const screenCall = McpToolCall.parse(JSON.parse(mcpLines[4] ?? "{}"));
   assert(!screenCall.result.isError, "MCP get_screen isError");
   const imgBlock = screenCall.result.content.find((c) => c.type === "image");
   assert(
@@ -324,11 +390,37 @@ try {
     "MCP get_screen inline PNG base64 image block",
   );
 
-  const exploreCall = McpToolCall.parse(JSON.parse(mcpLines[4] ?? "{}"));
+  const exploreCall = McpToolCall.parse(JSON.parse(mcpLines[5] ?? "{}"));
   assert(!exploreCall.result.isError, "MCP explore_app stdio purity");
 
-  const promptsList = McpPromptsList.parse(JSON.parse(mcpLines[5] ?? "{}"));
+  const promptsList = McpPromptsList.parse(JSON.parse(mcpLines[6] ?? "{}"));
   assert(promptsList.result.prompts.length >= 2, "MCP prompts/list");
+
+  const promptGet = z
+    .object({ result: z.object({ messages: z.array(z.object({ role: z.string() })).min(1) }) })
+    .parse(JSON.parse(mcpLines[7] ?? "{}"));
+
+  assert(promptGet.result.messages[0]?.role === "user", "MCP prompts/get qa_audit_app");
+
+  // Symlink containment test in `get_screen`: symlink escaping outDir/screens must NOT be read
+  const symlinkStateId = qaCli.discovered[0]?.id ?? "";
+  const escapedPng = join(cliOut, "screens", `${symlinkStateId}.png`);
+  rmSync(escapedPng, { force: true });
+  symlinkSync("/etc/hosts", escapedPng);
+
+  const symReq =
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: { name: "get_screen", arguments: { outputDir: cliOut, stateId: symlinkStateId } },
+    }) + "\n";
+
+  const symResp = McpToolCall.parse(JSON.parse(runBin(["mcp"], symReq).trim()));
+  assert(
+    symResp.result.content.every((c) => c.type !== "image"),
+    "get_screen leaked symlink escaping outDir/screens",
+  );
 
   process.stdout.write(
     `5-surface live E2E PASS: CLI (${qaCli.discovered.length} states), TUI (${qaTui.discovered.length} states), HTTP, WebSocket, MCP (${toolsList.result.tools.length} tools + ${promptsList.result.prompts.length} prompts + HTTP /mcp).\n`,

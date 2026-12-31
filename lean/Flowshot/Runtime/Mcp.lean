@@ -1,34 +1,16 @@
 import Lean.Data.Json
-import Flowshot.Coverage
-import Flowshot.Pathfind
 import Flowshot.Inventory
-import Flowshot.Codeflow
-import Flowshot.Codeflow.Types
-import Flowshot.Codeflow.Analyze
 import Flowshot.Codeflow.Zoom
-import Flowshot.Protocol
-import Flowshot.Runtime.Net
-import Flowshot.Runtime.Driver
-import Flowshot.Runtime.SurfaceDrivers
-import Flowshot.Runtime.Explore
-import Flowshot.Runtime.Tui
+import Flowshot.Runtime.Fs
+import Flowshot.Runtime.Engine
 
 namespace Flowshot.Runtime.Mcp
 
-open Lean (Json ToJson toJson FromJson fromJson?)
-open Flowshot.Coverage
-open Flowshot.Pathfind
+open Lean (Json ToJson toJson)
 open Flowshot.Inventory
-open Flowshot.Codeflow
-open Flowshot.Codeflow.Types
-open Flowshot.Codeflow.Analyze
 open Flowshot.Codeflow.Zoom
-open Flowshot.Protocol
-open Flowshot.Runtime.Net
-open Flowshot.Runtime.Driver
-open Flowshot.Runtime.SurfaceDrivers
-open Flowshot.Runtime.Explore
-open Flowshot.Runtime.Tui
+open Flowshot.Runtime.Fs
+open Flowshot.Runtime.Engine
 
 private def okToolResult (text : String) : Json :=
   Json.mkObj [
@@ -48,9 +30,10 @@ private def errToolResult (msg : String) : Json :=
     ("isError", toJson true)
   ]
 
-private def isSafeScreenId (sid : String) : Bool :=
-  !sid.isEmpty && !sid.contains '/' && !sid.contains '\\' && !sid.contains '\x00' &&
-  sid != "." && sid != ".." && (sid.splitOn "..").length == 1
+private def readOnlyHttpTools : List String :=
+  [ "find_path", "find_all_paths", "find_constrained_path", "analyze_topology"
+  , "list_screens", "get_screen", "get_qa_checklist", "audit_coverage"
+  , "get_inventory", "analyze_code", "get_screen_code", "get_code_impact" ]
 
 private def toolsManifest : Json :=
   let mkTool (name desc : String) (props : List (String × Json)) (req : List String) : Json :=
@@ -70,7 +53,10 @@ private def toolsManifest : Json :=
     ("type", toJson "array"), ("items", Json.mkObj [("type", toJson "string")]), ("description", toJson d)
   ]
   Json.arr #[
-    mkTool "explore_app" "Run the Lean 4 verified BFS state-graph explorer across web, electron, desktop (Rune/driver-cmd), mobile, cli, tui, http, ws, or mcp apps."
+    mkTool "open_workspace" "Bind an active crawl output directory (and optional source directory) for this MCP session so subsequent path/screen/code tools omit repeated paths and share cached IR."
+      [("outputDir", strProp "Crawl/explore output directory"),
+       ("sourceDir", strProp "Optional source repository directory")] ["outputDir"],
+    mkTool "explore_app" "Run the Lean 4 verified BFS state-graph explorer across web, electron, desktop (Rune/driver-cmd), mobile, cli, tui, http, ws, or mcp apps, and set the active workspace."
       [("target", strProp "Start URL, WS URL, CLI/TUI/MCP command, or Rune scene name"),
        ("outputDir", strProp "Output directory (default: flowshot-output)"),
        ("sourceDir", strProp "Optional source directory for static coverage diff & 16-language code linking"),
@@ -99,59 +85,59 @@ private def toolsManifest : Json :=
        ("samples", numProp "Samples loaded per URL pattern before matching without visit (default 2)"),
        ("session", strProp "Optional agent-browser session name"),
        ("cdp", strProp "Optional Chrome DevTools WebSocket URL")] ["url"],
-    mkTool "find_path" "Compute the Lean 4 verified shortest transition path between two states (by state ID, location, or title)."
-      [("outputDir", strProp "Crawl/explore output directory"),
+    mkTool "find_path" "Compute the Lean 4 verified shortest transition path between two states (by state ID, location, or title). Uses active workspace if outputDir is omitted."
+      [("outputDir", strProp "Optional crawl/explore output directory (defaults to active workspace)"),
        ("from", strProp "Start state ID, location, or title (defaults to initial state)"),
        ("to", strProp "Goal state ID, location, or title"),
-       ("maxDepth", numProp "Optional max hops")] ["outputDir", "to"],
+       ("maxDepth", numProp "Optional max hops")] ["to"],
     mkTool "find_all_paths" "Enumerate all Lean 4 verified acyclic simple transition paths between two states."
-      [("outputDir", strProp "Crawl/explore output directory"),
+      [("outputDir", strProp "Optional crawl/explore output directory (defaults to active workspace)"),
        ("from", strProp "Start state ID, location, or title (defaults to initial state)"),
        ("to", strProp "Goal state ID, location, or title"),
        ("maxDepth", numProp "Optional max hops (default 8)"),
-       ("maxPaths", numProp "Optional max paths returned (default 16)")] ["outputDir", "to"],
+       ("maxPaths", numProp "Optional max paths returned (default 16)")] ["to"],
     mkTool "find_constrained_path" "Find a Lean 4 verified path passing through required waypoints while avoiding forbidden states or actions."
-      [("outputDir", strProp "Crawl/explore output directory"),
+      [("outputDir", strProp "Optional crawl/explore output directory (defaults to active workspace)"),
        ("from", strProp "Start state ID, location, or title"),
        ("to", strProp "Goal state ID, location, or title"),
        ("mustVisit", arrStrProp "Ordered checkpoint states to visit"),
        ("avoidStates", arrStrProp "States to avoid"),
-       ("avoidActions", arrStrProp "Action substrings to avoid")] ["outputDir", "to"],
+       ("avoidActions", arrStrProp "Action substrings to avoid")] ["to"],
     mkTool "analyze_topology" "Compute Lean 4 verified graph topology: reachability partition, dead-ends, cycle witnesses, eccentricity, and terminal journeys."
-      [("outputDir", strProp "Crawl/explore output directory"),
-       ("start", strProp "Optional start state ID/location (defaults to initial state)")] ["outputDir"],
+      [("outputDir", strProp "Optional crawl/explore output directory (defaults to active workspace)"),
+       ("start", strProp "Optional start state ID/location (defaults to initial state)")] [],
     mkTool "list_screens" "List all discovered screens from manifest.json in an output directory."
-      [("outputDir", strProp "Crawl/explore output directory")] ["outputDir"],
-    mkTool "get_screen" "Fetch a specific screen/state by ID, location, or title — returns metadata, replay path, optional text capture, and inline PNG screenshot."
-      [("outputDir", strProp "Crawl/explore output directory"),
+      [("outputDir", strProp "Optional crawl/explore output directory (defaults to active workspace)")] [],
+    mkTool "get_screen" "Fetch a specific screen/state by ID, location, or title — returns metadata, transitions, optional text capture, and inline PNG screenshot."
+      [("outputDir", strProp "Optional crawl/explore output directory (defaults to active workspace)"),
        ("stateId", strProp "Screen/state ID, location, or title query"),
-       ("includeImage", boolProp "Include inline base64 PNG image content block (default true)")] ["outputDir", "stateId"],
+       ("includeImage", boolProp "Include inline base64 PNG image content block (default true)")] ["stateId"],
     mkTool "get_qa_checklist" "Read the Lean 4 verified QA checklist, transitions, errors, and coverage report from qa-report.json."
-      [("outputDir", strProp "Crawl/explore output directory")] ["outputDir"],
+      [("outputDir", strProp "Optional crawl/explore output directory (defaults to active workspace)")] [],
     mkTool "audit_coverage" "Run an offline Lean 4 static-vs-dynamic coverage audit comparing discovered states against source routes/scenes/endpoints."
-      [("outputDir", strProp "Crawl/explore output directory"),
-       ("sourceDir", strProp "Source code directory"),
-       ("platform", strProp "web | electron | mobile | desktop | cli | tui | http | ws | mcp")] ["outputDir", "sourceDir"],
+      [("outputDir", strProp "Optional crawl/explore output directory (defaults to active workspace)"),
+       ("sourceDir", strProp "Optional source code directory (defaults to active workspace)"),
+       ("platform", strProp "web | electron | mobile | desktop | cli | tui | http | ws | mcp")] [],
     mkTool "get_inventory" "Extract static routes, screens, scenes, CLI commands, HTTP/WS endpoints, and MCP tools from a local repository."
-      [("sourceDir", strProp "Source code directory"),
-       ("platform", strProp "web | electron | mobile | desktop | cli | tui | http | ws | mcp")] ["sourceDir"],
-    mkTool "analyze_code" "Deterministically analyze source code across 16 languages and return Mermaid diagram or Codeflow IR."
-      [("sourceDir", strProp "Directory to analyze"),
+      [("sourceDir", strProp "Optional source code directory (defaults to active workspace)"),
+       ("platform", strProp "web | electron | mobile | desktop | cli | tui | http | ws | mcp")] [],
+    mkTool "analyze_code" "Deterministically analyze source code across 16 languages (cached per session) and return Mermaid diagram or Codeflow IR."
+      [("sourceDir", strProp "Optional directory to analyze (defaults to active workspace)"),
        ("mode", strProp "code | components | data"),
        ("level", numProp "0 | 1 | 2"),
        ("focusId", strProp "Optional focus node ID"),
-       ("format", strProp "mermaid | ir")] ["sourceDir"],
-    mkTool "link_code" "Link discovered screens/states to source modules & components across 16 languages and write code-graph.json."
-      [("outputDir", strProp "Crawl/explore output directory"),
-       ("sourceDir", strProp "Source code directory")] ["outputDir", "sourceDir"],
+       ("format", strProp "mermaid | ir")] [],
+    mkTool "link_code" "Link discovered screens/states to source modules & components across 16 languages and persist code-graph.json."
+      [("outputDir", strProp "Optional crawl/explore output directory (defaults to active workspace)"),
+       ("sourceDir", strProp "Optional source code directory (defaults to active workspace)")] [],
     mkTool "get_screen_code" "Compute Lean 4 verified screen-to-code links (entry modules, reachable components, orphan components)."
-      [("outputDir", strProp "Crawl/explore output directory"),
-       ("sourceDir", strProp "Source code directory"),
-       ("stateId", strProp "Optional specific screen/state ID")] ["outputDir", "sourceDir"],
+      [("outputDir", strProp "Optional crawl/explore output directory (defaults to active workspace)"),
+       ("sourceDir", strProp "Optional source code directory (defaults to active workspace)"),
+       ("stateId", strProp "Optional specific screen/state ID")] [],
     mkTool "get_code_impact" "Compute Lean 4 verified UI/API/CLI/TUI/WS/MCP states and deterministic replay paths impacted by changed source files."
-      [("outputDir", strProp "Crawl/explore output directory"),
-       ("sourceDir", strProp "Source code directory"),
-       ("changedPaths", arrStrProp "Changed file paths")] ["outputDir", "sourceDir", "changedPaths"]
+      [("outputDir", strProp "Optional crawl/explore output directory (defaults to active workspace)"),
+       ("sourceDir", strProp "Optional source code directory (defaults to active workspace)"),
+       ("changedPaths", arrStrProp "Changed file paths")] ["changedPaths"]
   ]
 
 private def promptsManifest : Json :=
@@ -185,7 +171,7 @@ private def getPromptMessages (name : String) (args : Json) : Except (Int × Str
       let plat := getArg "platform" "web"
       let text :=
         s!"Perform a deterministic Lean 4 QA audit of `{target}` (platform `{plat}`, source `{src}`):\n" ++
-        "1. Call `explore_app` with `target`, `sourceDir`, and `platform` into a fresh `outputDir`.\n" ++
+        "1. Call `explore_app` with `target`, `sourceDir`, and `platform` (this binds the active session workspace).\n" ++
         "2. Call `get_qa_checklist` and `analyze_topology` to verify zero errors, zero uncovered static targets, and check dead-end states.\n" ++
         "3. Call `get_screen` on key discovered states to visually inspect screenshots and replay paths.\n" ++
         "4. Report any uncovered routes, runtime errors, orphan components, or dead-end states with exact replay paths."
@@ -202,9 +188,10 @@ private def getPromptMessages (name : String) (args : Json) : Except (Int × Str
       let changed := getArg "changedPaths" ""
       let text :=
         s!"Run change-impact QA for `{changed}` in `{src}` against `{outDir}`:\n" ++
-        "1. Call `get_code_impact` with `outputDir`, `sourceDir`, and `changedPaths`.\n" ++
-        "2. For each impacted state, call `find_path` (from start to state) and `get_screen` to inspect the affected state and exact replay sequence.\n" ++
-        "3. Summarize the minimal regression verification plan."
+        "1. Call `open_workspace` with `outputDir` and `sourceDir`.\n" ++
+        "2. Call `get_code_impact` with `changedPaths`.\n" ++
+        "3. For each impacted state, call `find_path` and `get_screen` to inspect the affected state and exact replay sequence.\n" ++
+        "4. Summarize the minimal regression verification plan."
       .ok (Json.mkObj [
         ("description", toJson "Verified code change-impact QA workflow"),
         ("messages", Json.arr #[Json.mkObj [
@@ -214,322 +201,237 @@ private def getPromptMessages (name : String) (args : Json) : Except (Int × Str
       ])
   | other => .error (-32602, s!"Unknown prompt: {other}")
 
-private def resolveOrKeep (states : List Flowshot.Graph.DiscoveredState) (q : String) : String :=
-  (resolveStateQuery states q).getD q
+private def getOptStr (args : Json) (key : String) : Option String :=
+  (args.getObjVal? key).bind Json.getStr? |>.toOption
 
 private def getStrArray (args : Json) (key : String) : List String :=
   match (args.getObjVal? key).bind Json.getArr? with
   | .ok arr => arr.toList.filterMap (fun v => v.getStr?.toOption)
   | .error _ => []
 
-private def dispatchToolCall (name : String) (args : Json) : IO Json := do
+private def dispatchToolCall (ctx : EngineContext) (name : String) (args : Json) : IO Json := do
   try
+    let outDir? := getOptStr args "outputDir"
+    let srcDir? := getOptStr args "sourceDir"
     match name with
+    | "open_workspace" =>
+        let outDir ← match outDir? with
+          | some s => pure s | none => throw (IO.userError "Missing required `outputDir`")
+        let summary ← openWorkspace ctx outDir srcDir?
+        pure (okToolResult summary.pretty)
     | "find_path" =>
-        let outDir ← match (args.getObjVal? "outputDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let toQ ← match (args.getObjVal? "to").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let fromQ := (args.getObjVal? "from").bind Json.getStr? |>.toOption |>.getD ""
-        let bundle ← loadGraphBundle outDir
-        let startId := if fromQ.isEmpty then (bundle.states.head?.map (·.id)).getD "" else resolveOrKeep bundle.states fromQ
-        let goalId := resolveOrKeep bundle.states toQ
-        let maxD := (args.getObjVal? "maxDepth").bind Json.getNat? |>.toOption |>.getD (max bundle.transitions.length 32)
-        let p? := findShortestPath bundle.transitions startId goalId maxD
-        pure (okToolResult (pathToJson startId goalId p?).pretty)
+        let toQ ← match getOptStr args "to" with
+          | some s => pure s | none => throw (IO.userError "Missing required `to`")
+        let (_, payload) ← queryPath ctx {
+          outDir?, fromQ := (getOptStr args "from").getD "", toQ,
+          maxDepth? := (args.getObjVal? "maxDepth").bind Json.getNat? |>.toOption
+        }
+        pure (okToolResult payload.pretty)
     | "find_all_paths" =>
-        let outDir ← match (args.getObjVal? "outputDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let toQ ← match (args.getObjVal? "to").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let fromQ := (args.getObjVal? "from").bind Json.getStr? |>.toOption |>.getD ""
-        let bundle ← loadGraphBundle outDir
-        let startId := if fromQ.isEmpty then (bundle.states.head?.map (·.id)).getD "" else resolveOrKeep bundle.states fromQ
-        let goalId := resolveOrKeep bundle.states toQ
-        let maxD := (args.getObjVal? "maxDepth").bind Json.getNat? |>.toOption |>.getD 8
-        let maxP := (args.getObjVal? "maxPaths").bind Json.getNat? |>.toOption |>.getD 16
-        let ps := findAllPaths bundle.transitions startId goalId maxD maxP
-        pure (okToolResult (allPathsToJson startId goalId ps).pretty)
+        let toQ ← match getOptStr args "to" with
+          | some s => pure s | none => throw (IO.userError "Missing required `to`")
+        let (_, payload) ← queryPath ctx {
+          outDir?, fromQ := (getOptStr args "from").getD "", toQ, allMode := true,
+          maxDepth? := some ((args.getObjVal? "maxDepth").bind Json.getNat? |>.toOption |>.getD 8),
+          maxPaths := (args.getObjVal? "maxPaths").bind Json.getNat? |>.toOption |>.getD 16
+        }
+        pure (okToolResult payload.pretty)
     | "find_constrained_path" =>
-        let outDir ← match (args.getObjVal? "outputDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let toQ ← match (args.getObjVal? "to").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let fromQ := (args.getObjVal? "from").bind Json.getStr? |>.toOption |>.getD ""
-        let mustQs := getStrArray args "mustVisit"
-        let avoidQs := getStrArray args "avoidStates"
-        let avoidActs := getStrArray args "avoidActions"
-        let bundle ← loadGraphBundle outDir
-        let startId := if fromQ.isEmpty then (bundle.states.head?.map (·.id)).getD "" else resolveOrKeep bundle.states fromQ
-        let goalId := resolveOrKeep bundle.states toQ
-        let p? := findConstrainedPath bundle.transitions startId goalId
-          (mustQs.map (resolveOrKeep bundle.states))
-          (avoidQs.map (resolveOrKeep bundle.states))
-          avoidActs (max bundle.transitions.length 32)
-        pure (okToolResult (pathToJson startId goalId p?).pretty)
+        let toQ ← match getOptStr args "to" with
+          | some s => pure s | none => throw (IO.userError "Missing required `to`")
+        let (_, payload) ← queryPath ctx {
+          outDir?, fromQ := (getOptStr args "from").getD "", toQ,
+          mustQs := getStrArray args "mustVisit",
+          avoidQs := getStrArray args "avoidStates",
+          avoidActions := getStrArray args "avoidActions"
+        }
+        pure (okToolResult payload.pretty)
     | "analyze_topology" =>
-        let outDir ← match (args.getObjVal? "outputDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let startQ := (args.getObjVal? "start").bind Json.getStr? |>.toOption |>.getD ""
-        let bundle ← loadGraphBundle outDir
-        let startId := if startQ.isEmpty then (bundle.states.head?.map (·.id)).getD "" else resolveOrKeep bundle.states startQ
-        let topo := analyzeTopology bundle.states bundle.transitions startId
+        let topo ← queryTopology ctx outDir? ((getOptStr args "start").getD "")
         pure (okToolResult (toJson topo).pretty)
     | "get_screen" =>
-        let outDirStr ← match (args.getObjVal? "outputDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let query ← match (args.getObjVal? "stateId").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
+        let query ← match getOptStr args "stateId" with
+          | some s => pure s | none => throw (IO.userError "Missing required `stateId`")
         let includeImg := (args.getObjVal? "includeImage").bind Json.getBool? |>.toOption |>.getD true
-        let outDir := System.FilePath.mk outDirStr
-        let bundle ← loadGraphBundle outDir
-        let targetId := resolveOrKeep bundle.states query
-        if !isSafeScreenId targetId then
-          return errToolResult s!"Invalid screen ID: {targetId}"
-        match bundle.states.find? (fun s => s.id == targetId) with
-        | none => pure (errToolResult s!"Screen `{query}` not found in {outDirStr}")
-        | some st =>
-            let outs := bundle.transitions.filter (fun tr => tr.fromState == st.id)
-            let ins := bundle.transitions.filter (fun tr => tr.toState == st.id)
-            let imgPath := outDir / "screens" / (st.id ++ ".png")
-            let txtPath := outDir / "screens" / (st.id ++ ".png.txt")
-            let textCapture? ←
-              if ← txtPath.pathExists then
-                some <$> IO.FS.readFile txtPath
-              else pure none
-            let metaObj := Json.mkObj [
-              ("state", toJson st),
-              ("incomingTransitions", toJson ins),
-              ("outgoingTransitions", toJson outs),
-              ("screenshotPath", toJson imgPath.toString),
-              ("textCapture", match textCapture? with | some t => toJson t | none => Json.null)
-            ]
-            let mut items : Array Json := #[
-              Json.mkObj [("type", toJson "text"), ("text", toJson metaObj.pretty)]
-            ]
-            if includeImg && (← imgPath.pathExists) then
-              let pngBytes ← IO.FS.readBinFile imgPath
-              items := items.push (Json.mkObj [
-                ("type", toJson "image"),
-                ("data", toJson (base64Encode pngBytes)),
-                ("mimeType", toJson "image/png")
-              ])
-            pure (okToolContent items)
+        let det ← queryScreen ctx outDir? query includeImg
+        let metaObj := Json.mkObj [
+          ("state", toJson det.state),
+          ("incomingTransitions", toJson det.incoming),
+          ("outgoingTransitions", toJson det.outgoing),
+          ("screenshotPath", match det.screenshotPath with | some p => toJson p | none => Json.null),
+          ("textCapture", match det.textCapture with | some t => toJson t | none => Json.null)
+        ]
+        let mut items : Array Json := #[Json.mkObj [("type", toJson "text"), ("text", toJson metaObj.pretty)]]
+        if let some b64 := det.screenshotBase64 then
+          items := items.push (Json.mkObj [
+            ("type", toJson "image"), ("data", toJson b64), ("mimeType", toJson "image/png")
+          ])
+        pure (okToolContent items)
     | "audit_coverage" =>
-        let outDir ← match (args.getObjVal? "outputDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let srcDir ← match (args.getObjVal? "sourceDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let plat := (args.getObjVal? "platform").bind Json.getStr? |>.toOption |>.getD "web"
-        let bundle ← loadGraphBundle outDir
-        let allTargets ← extractStaticInventory srcDir
-        let targets := filterInventoryForPlatform allTargets plat
-        let report := auditCoverage targets bundle.states bundle.transitions false
+        let report ← queryCoverage ctx outDir? srcDir? ((getOptStr args "platform").getD "web")
         pure (okToolResult (toJson report).pretty)
     | "link_code" =>
-        let outDir ← match (args.getObjVal? "outputDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let srcDir ← match (args.getObjVal? "sourceDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let bundle ← loadGraphBundle outDir
-        let targets ← extractStaticInventory srcDir
-        let (_, linkRep) ← writeCodeGraphBundle outDir srcDir targets bundle.states
+        let (_, linkRep) ← queryCodeLinks ctx outDir? srcDir? true
         pure (okToolResult (toJson linkRep).pretty)
     | "analyze_code" =>
-        let src ← match (args.getObjVal? "sourceDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let mode := (args.getObjVal? "mode").bind Json.getStr? |>.toOption |>.getD "code"
+        let srcDir ← resolveSourceDir ctx srcDir?
+        let mode := (getOptStr args "mode").getD "code"
         let level := (args.getObjVal? "level").bind Json.getNat? |>.toOption |>.getD 0
-        let focus? := (args.getObjVal? "focusId").bind Json.getStr? |>.toOption
-        let fmt := (args.getObjVal? "format").bind Json.getStr? |>.toOption |>.getD "mermaid"
-        let ir ← analyzeDirectory src
+        let focus? := getOptStr args "focusId"
+        let fmt := (getOptStr args "format").getD "mermaid"
+        let ir ← getOrAnalyzeIr ctx srcDir
         if fmt == "ir" then pure (okToolResult (toJson ir).pretty)
-        else
-          let em := emitMermaid ir level focus? mode
-          pure (okToolResult em.code)
+        else pure (okToolResult (emitMermaid ir level focus? mode).code)
     | "get_screen_code" =>
-        let outDir ← match (args.getObjVal? "outputDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let srcDir ← match (args.getObjVal? "sourceDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let stateId? := (args.getObjVal? "stateId").bind Json.getStr? |>.toOption
-        let bundle ← loadGraphBundle outDir
-        let targets ← extractStaticInventory srcDir
-        let ir ← analyzeDirectory srcDir [outDir]
-        let linkRep := linkScreensToCode targets (irToCodeGraph ir) bundle.states
-        match stateId? with
+        let outDir ← resolveOutDir ctx outDir?
+        let (_, linkRep) ← queryCodeLinks ctx outDir? srcDir? false
+        match getOptStr args "stateId" with
         | some sid =>
+            let bundle ← loadGraphBundle outDir
             let resolved := resolveOrKeep bundle.states sid
             match linkRep.links.find? (fun l => l.stateId == resolved) with
             | some lnk => pure (okToolResult (toJson lnk).pretty)
             | none => pure (errToolResult s!"Screen {sid} not found")
         | none => pure (okToolResult (toJson linkRep).pretty)
     | "get_code_impact" =>
-        let outDir ← match (args.getObjVal? "outputDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let srcDir ← match (args.getObjVal? "sourceDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let changed := getStrArray args "changedPaths"
-        let bundle ← loadGraphBundle outDir
-        let targets ← extractStaticInventory srcDir
-        let ir ← analyzeDirectory srcDir [outDir]
-        let cg := irToCodeGraph ir
-        let linkRep := linkScreensToCode targets cg bundle.states
-        let impact := computeCodeImpact changed cg linkRep.links
+        let impact ← queryCodeImpact ctx outDir? srcDir? (getStrArray args "changedPaths")
         pure (okToolResult (toJson impact).pretty)
     | "get_qa_checklist" =>
-        let outDir ← match (args.getObjVal? "outputDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let raw ← IO.FS.readFile (System.FilePath.mk outDir / "qa-report.json")
+        let outDir ← resolveOutDir ctx outDir?
+        let raw ← IO.FS.readFile (outDir / "qa-report.json")
         pure (okToolResult raw)
     | "list_screens" =>
-        let outDir ← match (args.getObjVal? "outputDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let raw ← IO.FS.readFile (System.FilePath.mk outDir / "manifest.json")
+        let outDir ← resolveOutDir ctx outDir?
+        let raw ← IO.FS.readFile (outDir / "manifest.json")
         pure (okToolResult raw)
     | "get_inventory" =>
-        let srcDir ← match (args.getObjVal? "sourceDir").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let plat := (args.getObjVal? "platform").bind Json.getStr? |>.toOption |>.getD "web"
+        let srcDir ← resolveSourceDir ctx srcDir?
+        let plat := (getOptStr args "platform").getD "web"
         let all ← extractStaticInventory srcDir
-        let filtered := filterInventoryForPlatform all plat
-        pure (okToolResult (toJson filtered).pretty)
+        pure (okToolResult (toJson (filterInventoryForPlatform all plat)).pretty)
     | "crawl_site" =>
-        let url ← match (args.getObjVal? "url").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let outDir := (args.getObjVal? "outputDir").bind Json.getStr? |>.toOption |>.getD "flowshot-output"
-        let srcDir := (args.getObjVal? "sourceDir").bind Json.getStr? |>.toOption |>.map System.FilePath.mk
-        let maxDepth := (args.getObjVal? "maxDepth").bind Json.getNat? |>.toOption |>.getD 3
-        let maxPages := (args.getObjVal? "maxPages").bind Json.getNat? |>.toOption |>.getD 50
-        let maxSteps := (args.getObjVal? "maxSteps").bind Json.getNat? |>.toOption |>.getD 120
-        let samples := (args.getObjVal? "samples").bind Json.getNat? |>.toOption |>.getD 2
-        let sess? := (args.getObjVal? "session").bind Json.getStr? |>.toOption
-        let cdp? := (args.getObjVal? "cdp").bind Json.getStr? |>.toOption
-        let driver ← createAgentBrowserDriver url "web" sess? cdp? none sess?.isSome
-        let summary ← exploreApp driver {
-          outDir, sourceDir := srcDir, maxDepth, maxStates := maxPages, maxSteps,
-          samplesPerPattern := samples, templateDedup := true, quiet := true
+        let url ← match getOptStr args "url" with
+          | some s => pure s | none => throw (IO.userError "Missing required `url`")
+        let outDir ← resolveOutDir ctx outDir?
+        let summary ← runExplore ctx {
+          target := url, outDir, sourceDir? := srcDir?.map System.FilePath.mk, platform := "web",
+          maxDepth := (args.getObjVal? "maxDepth").bind Json.getNat? |>.toOption |>.getD 3,
+          maxStates := (args.getObjVal? "maxPages").bind Json.getNat? |>.toOption |>.getD 50,
+          maxSteps := (args.getObjVal? "maxSteps").bind Json.getNat? |>.toOption |>.getD 120,
+          samples := (args.getObjVal? "samples").bind Json.getNat? |>.toOption |>.getD 2,
+          templateDedup := true, quiet := true,
+          session? := getOptStr args "session", cdp? := getOptStr args "cdp"
         }
         pure (okToolResult (Json.mkObj [
-          ("outDir", toJson summary.outDir.toString),
-          ("platform", toJson "web"),
-          ("discoveredCount", toJson summary.discoveredCount),
-          ("transitionCount", toJson summary.transitionCount),
-          ("stepsExecuted", toJson summary.stepsExecuted),
-          ("errorCount", toJson summary.errorCount),
+          ("outDir", toJson summary.outDir.toString), ("platform", toJson "web"),
+          ("discoveredCount", toJson summary.discoveredCount), ("transitionCount", toJson summary.transitionCount),
+          ("stepsExecuted", toJson summary.stepsExecuted), ("errorCount", toJson summary.errorCount),
           ("budgetExhausted", toJson summary.budgetExhausted),
-          ("mappedScreens", toJson summary.mappedScreens),
-          ("orphanComponents", toJson summary.orphanComponents)
+          ("mappedScreens", toJson summary.mappedScreens), ("orphanComponents", toJson summary.orphanComponents)
         ]).pretty)
     | "explore_app" =>
-        let target ← match (args.getObjVal? "target").bind Json.getStr? with
-          | .ok s => pure s | .error e => throw (IO.userError e)
-        let outDir := (args.getObjVal? "outputDir").bind Json.getStr? |>.toOption |>.getD "flowshot-output"
-        let srcDir := (args.getObjVal? "sourceDir").bind Json.getStr? |>.toOption |>.map System.FilePath.mk
-        let platform := (args.getObjVal? "platform").bind Json.getStr? |>.toOption |>.getD "web"
-        let maxDepth := (args.getObjVal? "maxDepth").bind Json.getNat? |>.toOption |>.getD 2
-        let maxStates := (args.getObjVal? "maxStates").bind Json.getNat? |>.toOption |>.getD 45
-        let maxSteps := (args.getObjVal? "maxSteps").bind Json.getNat? |>.toOption |>.getD 80
-        let extraArgs := (getStrArray args "extraArgs").toArray
-        let wsMsgs := getStrArray args "wsMessages"
-        let seed? ← match (args.getObjVal? "seedFile").bind Json.getStr? |>.toOption with
-          | some sp => some <$> readSeedConfig (System.FilePath.mk sp)
-          | none => pure none
-        let runeBin? := (args.getObjVal? "runeBin").bind Json.getStr? |>.toOption
-        let driverCmd? := (args.getObjVal? "driverCmd").bind Json.getStr? |>.toOption
-        let driver ←
-          match runeBin?, driverCmd? with
-          | some rbin, _ =>
-              let scene := (args.getObjVal? "scene").bind Json.getStr? |>.toOption |>.getD target
-              let theme := (args.getObjVal? "theme").bind Json.getStr? |>.toOption |>.getD "dark"
-              let size := (args.getObjVal? "size").bind Json.getStr? |>.toOption |>.getD "1280x800"
-              createRuneDesktopDriver rbin scene theme size
-          | none, some dcmd =>
-              let dargs := (getStrArray args "driverArgs").toArray
-              createExternalCmdDriver dcmd dargs platform target
-          | none, none =>
-              if platform == "cli" then createCliDriver target extraArgs
-              else if platform == "tui" then createTuiDriver target extraArgs
-              else if platform == "http" then
-                let staticRoutes ← match srcDir with
-                  | some sd => do
-                      let inv ← extractStaticInventory sd
-                      pure ((filterInventoryForPlatform inv "http").filterMap fun t =>
-                        if t.pattern.startsWith "GET " then some ((t.pattern.drop 4).toString) else none)
-                  | none => pure []
-                createHttpDriver target seed? staticRoutes
-              else if platform == "ws" then createWsDriver target wsMsgs
-              else if platform == "mcp" then createMcpDriver target extraArgs
-              else
-                let sess? := (args.getObjVal? "session").bind Json.getStr? |>.toOption
-                let cdp? := (args.getObjVal? "cdp").bind Json.getStr? |>.toOption
-                createAgentBrowserDriver target platform sess? cdp? seed? sess?.isSome
-        let kw := (seed?.bind (·.destructiveKeywords)).getD ({} : Flowshot.Graph.ExplorerConfig).destructiveKeywords
-        -- IMPORTANT: `quiet := true` keeps MCP stdio stdout 100% pure JSON-RPC 2.0!
-        let summary ← exploreApp driver {
-          outDir, sourceDir := srcDir, maxDepth, maxStates, maxSteps,
-          quiet := true, destructiveKeywords := kw
+        let target ← match getOptStr args "target" with
+          | some s => pure s | none => throw (IO.userError "Missing required `target`")
+        let outDir ← resolveOutDir ctx outDir?
+        let summary ← runExplore ctx {
+          target, outDir, sourceDir? := srcDir?.map System.FilePath.mk,
+          platform := (getOptStr args "platform").getD "web",
+          maxDepth := (args.getObjVal? "maxDepth").bind Json.getNat? |>.toOption |>.getD 2,
+          maxStates := (args.getObjVal? "maxStates").bind Json.getNat? |>.toOption |>.getD 45,
+          maxSteps := (args.getObjVal? "maxSteps").bind Json.getNat? |>.toOption |>.getD 80,
+          quiet := true,
+          session? := getOptStr args "session", cdp? := getOptStr args "cdp",
+          runeBin? := getOptStr args "runeBin", scene? := getOptStr args "scene",
+          theme := (getOptStr args "theme").getD "dark", size := (getOptStr args "size").getD "1280x800",
+          driverCmd? := getOptStr args "driverCmd", driverArgs := (getStrArray args "driverArgs").toArray,
+          extraArgs := (getStrArray args "extraArgs").toArray, wsMessages := getStrArray args "wsMessages",
+          seedFile? := (getOptStr args "seedFile").map System.FilePath.mk
         }
         pure (okToolResult (Json.mkObj [
-          ("outDir", toJson summary.outDir.toString),
-          ("platform", toJson summary.platform),
-          ("discoveredCount", toJson summary.discoveredCount),
-          ("transitionCount", toJson summary.transitionCount),
-          ("stepsExecuted", toJson summary.stepsExecuted),
-          ("errorCount", toJson summary.errorCount),
-          ("complete", toJson summary.complete),
-          ("budgetExhausted", toJson summary.budgetExhausted),
-          ("mappedScreens", toJson summary.mappedScreens),
-          ("orphanComponents", toJson summary.orphanComponents)
+          ("outDir", toJson summary.outDir.toString), ("platform", toJson summary.platform),
+          ("discoveredCount", toJson summary.discoveredCount), ("transitionCount", toJson summary.transitionCount),
+          ("stepsExecuted", toJson summary.stepsExecuted), ("errorCount", toJson summary.errorCount),
+          ("complete", toJson summary.complete), ("budgetExhausted", toJson summary.budgetExhausted),
+          ("mappedScreens", toJson summary.mappedScreens), ("orphanComponents", toJson summary.orphanComponents)
         ]).pretty)
     | other => pure (errToolResult s!"Unknown tool: {other}")
   catch err =>
     pure (errToolResult (toString err))
 
-/-- Handle a single MCP JSON-RPC 2.0 message (shared by stdio `flowshot mcp` and Streamable HTTP `POST /mcp`). -/
-def handleJsonRpcMessage (req : Json) : IO (Option Json) := do
+/-- Handle a single MCP JSON-RPC 2.0 message against `ctx` (shared by stdio `flowshot mcp`
+    and Streamable HTTP `POST /mcp`). When `readOnlyMode := true`, command-spawning and
+    filesystem-writing tools are disabled to eliminate local-HTTP CSRF/RCE exposure. -/
+def handleJsonRpcMessage (ctx : EngineContext) (req : Json) (readOnlyMode : Bool := false) : IO (Option Json) := do
+  match req with
+  | .obj _ => pure ()
+  | _ =>
+      return some (Json.mkObj [
+        ("jsonrpc", toJson "2.0"), ("id", Json.null),
+        ("error", Json.mkObj [("code", toJson (-32600 : Int)), ("message", toJson "Invalid Request: expected JSON object")])
+      ])
   let id? := (req.getObjVal? "id").toOption
-  let method := (req.getObjVal? "method").bind Json.getStr? |>.toOption |>.getD ""
-  if method.startsWith "notifications/" then
-    return none
-  let respBody : Except (Int × String) Json ←
-    match method with
-    | "initialize" =>
-        pure (.ok (Json.mkObj [
-          ("protocolVersion", toJson "2024-11-05"),
-          ("serverInfo", Json.mkObj [("name", toJson "flowshot"), ("version", toJson "0.2.0")]),
-          ("capabilities", Json.mkObj [
-            ("tools", Json.mkObj []),
-            ("prompts", Json.mkObj [])
-          ])
-        ]))
-    | "ping" => pure (.ok (Json.mkObj []))
-    | "tools/list" => pure (.ok (Json.mkObj [("tools", toolsManifest)]))
-    | "tools/call" =>
-        let params := (req.getObjVal? "params").toOption.getD (Json.mkObj [])
-        let tname := (params.getObjVal? "name").bind Json.getStr? |>.toOption |>.getD ""
-        let targs := (params.getObjVal? "arguments").toOption.getD (Json.mkObj [])
-        let result ← dispatchToolCall tname targs
-        pure (.ok result)
-    | "prompts/list" => pure (.ok (Json.mkObj [("prompts", promptsManifest)]))
-    | "prompts/get" =>
-        let params := (req.getObjVal? "params").toOption.getD (Json.mkObj [])
-        let pname := (params.getObjVal? "name").bind Json.getStr? |>.toOption |>.getD ""
-        let pargs := (params.getObjVal? "arguments").toOption.getD (Json.mkObj [])
-        pure (getPromptMessages pname pargs)
-    | other => pure (.error (-32601, s!"Method not found: {other}"))
-  let idVal := id?.getD Json.null
-  match respBody with
-  | .ok res =>
-      pure (some (Json.mkObj [("jsonrpc", toJson "2.0"), ("id", idVal), ("result", res)]))
-  | .error (code, msg) =>
-      pure (some (Json.mkObj [
-        ("jsonrpc", toJson "2.0"), ("id", idVal),
-        ("error", Json.mkObj [("code", toJson code), ("message", toJson msg)])
-      ]))
+  let method? := (req.getObjVal? "method").bind Json.getStr? |>.toOption
+  match method? with
+  | none =>
+      return some (Json.mkObj [
+        ("jsonrpc", toJson "2.0"), ("id", id?.getD Json.null),
+        ("error", Json.mkObj [("code", toJson (-32600 : Int)), ("message", toJson "Invalid Request: missing string method")])
+      ])
+  | some method =>
+      if method.startsWith "notifications/" || id?.isNone then
+        return none
+      let respBody : Except (Int × String) Json ←
+        match method with
+        | "initialize" =>
+            pure (.ok (Json.mkObj [
+              ("protocolVersion", toJson "2024-11-05"),
+              ("serverInfo", Json.mkObj [("name", toJson "flowshot"), ("version", toJson "0.2.0")]),
+              ("capabilities", Json.mkObj [
+                ("tools", Json.mkObj []),
+                ("prompts", Json.mkObj [])
+              ])
+            ]))
+        | "ping" => pure (.ok (Json.mkObj []))
+        | "tools/list" =>
+            if readOnlyMode then
+              let filtered :=
+                match toolsManifest with
+                | .arr xs => Json.arr (xs.filter fun t =>
+                    let nm := (t.getObjVal? "name").bind Json.getStr? |>.toOption |>.getD ""
+                    readOnlyHttpTools.contains nm)
+                | other => other
+              pure (.ok (Json.mkObj [("tools", filtered)]))
+            else
+              pure (.ok (Json.mkObj [("tools", toolsManifest)]))
+        | "tools/call" =>
+            let params := (req.getObjVal? "params").toOption.getD (Json.mkObj [])
+            let tname := (params.getObjVal? "name").bind Json.getStr? |>.toOption |>.getD ""
+            let targs := (params.getObjVal? "arguments").toOption.getD (Json.mkObj [])
+            if readOnlyMode && !readOnlyHttpTools.contains tname then
+              pure (.error (-32601, s!"Tool `{tname}` is disabled on HTTP /mcp (use local stdio `flowshot mcp`)"))
+            else
+              let result ← dispatchToolCall ctx tname targs
+              pure (.ok result)
+        | "prompts/list" => pure (.ok (Json.mkObj [("prompts", promptsManifest)]))
+        | "prompts/get" =>
+            let params := (req.getObjVal? "params").toOption.getD (Json.mkObj [])
+            let pname := (params.getObjVal? "name").bind Json.getStr? |>.toOption |>.getD ""
+            let pargs := (params.getObjVal? "arguments").toOption.getD (Json.mkObj [])
+            pure (getPromptMessages pname pargs)
+        | other => pure (.error (-32601, s!"Method not found: {other}"))
+      let idVal := id?.getD Json.null
+      match respBody with
+      | .ok res =>
+          pure (some (Json.mkObj [("jsonrpc", toJson "2.0"), ("id", idVal), ("result", res)]))
+      | .error (code, msg) =>
+          pure (some (Json.mkObj [
+            ("jsonrpc", toJson "2.0"), ("id", idVal),
+            ("error", Json.mkObj [("code", toJson code), ("message", toJson msg)])
+          ]))
 
 /-- Run the native Lean 4 MCP stdio JSON-RPC 2.0 server (`flowshot mcp`). -/
 partial def runMcpServer : IO UInt32 := do
+  let ctx ← createContext
   let stdin ← IO.getStdin
   let stdout ← IO.getStdout
   let rec loop : IO UInt32 := do
@@ -548,7 +450,7 @@ partial def runMcpServer : IO UInt32 := do
             stdout.putStrLn errObj.compress; stdout.flush
             loop
         | .ok j =>
-            if let some resp ← handleJsonRpcMessage j then
+            if let some resp ← handleJsonRpcMessage ctx j false then
               stdout.putStrLn resp.compress; stdout.flush
             loop
   loop
