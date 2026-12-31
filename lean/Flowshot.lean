@@ -33,5 +33,17 @@ import Flowshot.Runtime.Explore
 import Flowshot.Runtime.PersonaRunner
 import Flowshot.Runtime.Engine
 import Flowshot.Runtime.Tui
+import Flowshot.CodeMode.Catalog
+import Flowshot.CodeMode.Policy
+import Flowshot.CodeMode.Output
+import Flowshot.CodeMode.Images
+import Flowshot.CodeMode.Operations
+import Flowshot.CodeMode.JsAst
+import Flowshot.CodeMode.JsLexer
+import Flowshot.CodeMode.JsParser
+import Flowshot.CodeMode.JsValue
+import Flowshot.CodeMode.JsEval
+import Flowshot.CodeMode.Bridge
+import Flowshot.CodeMode.Proofs
 import Flowshot.Runtime.Mcp
 import Flowshot.Runtime.Server

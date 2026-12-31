@@ -90,3 +90,15 @@ import Flowshot
 #print axioms Flowshot.Persona.locationRow_partition_count
 #print axioms Flowshot.Persona.sanitizePersonaSpec_headers_safe
 #print axioms Flowshot.Persona.auditPersonaAccess_deterministic
+#print axioms Flowshot.CodeMode.operations_names_nodup
+#print axioms Flowshot.CodeMode.http_allowed_are_readOnly
+#print axioms Flowshot.CodeMode.authorizeHttp_sound
+#print axioms Flowshot.CodeMode.visibleOps_http_readOnly
+#print axioms Flowshot.CodeMode.tsDecl_covers_stdio_ops
+#print axioms Flowshot.CodeMode.tsDecl_covers_http_ops
+#print axioms Flowshot.CodeMode.truncateOutput_short_unchanged
+#print axioms Flowshot.CodeMode.truncateOutput_length_bound
+#print axioms Flowshot.CodeMode.truncateOutput_marks_overflow
+#print axioms Flowshot.CodeMode.consumeFuel_zero
+#print axioms Flowshot.CodeMode.emitHandle_rejects_unknown
+#print axioms Flowshot.CodeMode.resolveFinalImages_bounded

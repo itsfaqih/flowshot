@@ -707,6 +707,7 @@ private def synthesizeStringArg (fieldName : String) (prop : Json) : String :=
   let kl := fieldName.toLower
   if fmt == "uri" || fmt == "url" || kl == "url" || kl == "target" then "http://127.0.0.1"
   else if fmt == "email" || kl == "email" then "qa@example.test"
+  else if kl == "code" || kl == "script" then "async () => ({ ok: true })"
   else if kl.endsWith "dir" || kl == "dir" || kl == "path" || kl == "cwd" || kl == "workdir" then "."
   else "sample"
 

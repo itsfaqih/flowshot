@@ -570,14 +570,115 @@ private def runSelfTest : IO UInt32 := do
      (algMmd.code.splitOn "validateOrder").length <= 1 then
     IO.eprintln "self-test failed: Mermaid algorithm subgraph emission mismatch"; return 1
 
-  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (89 theorems, Engine, Pathfind, Codeflow Algorithm & FSM Discovery, Trace, Persona/RBAC, 9-Surface Discovery, RFC 6455 WS, ANSI/TUI, 16 languages)"
+  -- 13. Pure Lean 4 Code Mode MCP server & sandbox verification
+  let cmCtx ← createContext
+  let mkToolsList (id : Nat) := Json.mkObj [
+    ("jsonrpc", toJson "2.0"), ("id", toJson id), ("method", toJson "tools/list")
+  ]
+  let mkToolCall (id : Nat) (name : String) (args : Json) := Json.mkObj [
+    ("jsonrpc", toJson "2.0"), ("id", toJson id), ("method", toJson "tools/call"),
+    ("params", Json.mkObj [("name", toJson name), ("arguments", args)])
+  ]
+  let mkCodeCall (id : Nat) (code : String) :=
+    mkToolCall id "code" (Json.mkObj [("code", toJson code)])
+  let getFirstTool (resp? : Option Json) : Option Json := do
+    let r ← resp?
+    let tools ← (r.getObjVal? "result" >>= (·.getObjVal? "tools") >>= Json.getArr?).toOption
+    if tools.size == 1 then some tools[0]! else none
+  let getCallTextAndErr (resp? : Option Json) : Option (Bool × String) := do
+    let r ← resp?
+    let res ← (r.getObjVal? "result").toOption
+    let isErr := (res.getObjVal? "isError" >>= Json.getBool?).toOption.getD false
+    let content ← (res.getObjVal? "content" >>= Json.getArr?).toOption
+    let first ← if content.size > 0 then some content[0]! else none
+    let txt ← (first.getObjVal? "text" >>= Json.getStr?).toOption
+    some (isErr, txt)
+
+  let stdioList ← handleJsonRpcMessage cmCtx (mkToolsList 1) false
+  let some stdioTool := getFirstTool stdioList
+    | do IO.eprintln "self-test failed: stdio tools/list did not return exactly 1 tool"; return 1
+  let stdioName := (stdioTool.getObjVal? "name" >>= Json.getStr?).toOption.getD ""
+  let stdioDesc := (stdioTool.getObjVal? "description" >>= Json.getStr?).toOption.getD ""
+  if stdioName != "code" || !containsSubstring stdioDesc "open_workspace" ||
+     !containsSubstring stdioDesc "explore_app" || !containsSubstring stdioDesc "discover_code_flows" then
+    IO.eprintln "self-test failed: stdio Code Mode tool description mismatch"; return 1
+
+  let httpList ← handleJsonRpcMessage cmCtx (mkToolsList 2) true
+  let some httpTool := getFirstTool httpList
+    | do IO.eprintln "self-test failed: HTTP tools/list did not return exactly 1 tool"; return 1
+  let httpName := (httpTool.getObjVal? "name" >>= Json.getStr?).toOption.getD ""
+  let httpDesc := (httpTool.getObjVal? "description" >>= Json.getStr?).toOption.getD ""
+  if httpName != "code" || !containsSubstring httpDesc "find_path" ||
+     containsSubstring httpDesc "explore_app" || containsSubstring httpDesc "record_flow" then
+    IO.eprintln "self-test failed: HTTP read-only Code Mode tool description leak or mismatch"; return 1
+
+  let searchResp ← handleJsonRpcMessage cmCtx (mkCodeCall 3
+    "async () => { const ops = await codemode.search(\"path\"); const detail = await codemode.describe(\"find_path\"); return { count: ops.length, name: detail.name }; }") false
+  let some (searchErr, searchTxt) := getCallTextAndErr searchResp
+    | do IO.eprintln "self-test failed: Code Mode search/describe returned malformed response"; return 1
+  if searchErr then
+    IO.eprintln s!"self-test failed: Code Mode search/describe failed: {searchTxt}"; return 1
+  match Json.parse searchTxt with
+  | .error e => IO.eprintln s!"self-test failed: Code Mode search/describe returned invalid JSON: {e}"; return 1
+  | .ok sj =>
+      let cnt := (sj.getObjVal? "count" >>= Json.getNat?).toOption.getD 0
+      let nm := (sj.getObjVal? "name" >>= Json.getStr?).toOption.getD ""
+      if cnt < 3 || nm != "find_path" then
+        IO.eprintln s!"self-test failed: Code Mode search/describe unexpected payload: {searchTxt}"; return 1
+
+  let httpForbiddenOp ← handleJsonRpcMessage cmCtx (mkCodeCall 4
+    "async () => await codemode.explore_app({ target: 'x' })") true
+  let some (httpOpErr, httpOpTxt) := getCallTextAndErr httpForbiddenOp
+    | do IO.eprintln "self-test failed: HTTP explore_app returned malformed response"; return 1
+  if !httpOpErr || !containsSubstring httpOpTxt "disabled on HTTP" then
+    IO.eprintln s!"self-test failed: HTTP explore_app was not denied as expected: {httpOpTxt}"; return 1
+
+  let httpPathOv ← handleJsonRpcMessage cmCtx (mkCodeCall 5
+    "async () => await codemode.list_screens({ outputDir: '/tmp' })") true
+  let some (httpOvErr, httpOvTxt) := getCallTextAndErr httpPathOv
+    | do IO.eprintln "self-test failed: HTTP path override returned malformed response"; return 1
+  if !httpOvErr || !containsSubstring httpOvTxt "path override" then
+    IO.eprintln s!"self-test failed: HTTP path override was not denied as expected: {httpOvTxt}"; return 1
+
+  let httpDirect ← handleJsonRpcMessage cmCtx (mkToolCall 6 "explore_app" (Json.mkObj [("target", toJson "x")])) true
+  let httpDirectCode :=
+    match httpDirect with
+    | some r => (r.getObjVal? "error" >>= (·.getObjVal? "code") >>= Json.getInt?).toOption.getD 0
+    | none => 0
+  if httpDirectCode != -32601 then
+    IO.eprintln s!"self-test failed: HTTP direct tools/call explore_app expected -32601, got {httpDirectCode}"; return 1
+
+  let sbFetch ← handleJsonRpcMessage cmCtx (mkCodeCall 7 "async () => await fetch(\"http://127.0.0.1\")") false
+  match getCallTextAndErr sbFetch with
+  | some (true, _) => pure ()
+  | _ => IO.eprintln "self-test failed: Code Mode sandbox did not block fetch"; return 1
+
+  let sbProto ← handleJsonRpcMessage cmCtx (mkCodeCall 8 "async () => ({}).__proto__") false
+  match getCallTextAndErr sbProto with
+  | some (true, _) => pure ()
+  | _ => IO.eprintln "self-test failed: Code Mode sandbox did not block __proto__"; return 1
+
+  let sbLoop ← handleJsonRpcMessage cmCtx (mkCodeCall 9 "async () => { try { while (true) {} } catch (e) { return 'escaped'; } return 'escaped'; }") false
+  match getCallTextAndErr sbLoop with
+  | some (true, msg) =>
+      if !containsSubstring msg "fuel" then
+        IO.eprintln s!"self-test failed: Code Mode infinite loop did not hit fuel limit: {msg}"; return 1
+  | _ => IO.eprintln "self-test failed: Code Mode infinite loop escaped fuel limit"; return 1
+
+  let truncResp ← handleJsonRpcMessage cmCtx (mkCodeCall 10 "async () => \"x\".repeat(25000)") false
+  let some (truncErr, truncTxt) := getCallTextAndErr truncResp
+    | do IO.eprintln "self-test failed: Code Mode truncation test returned malformed response"; return 1
+  if truncErr || !truncTxt.endsWith "\n--- TRUNCATED ---" || truncTxt.length > 24000 + "\n--- TRUNCATED ---".length then
+    IO.eprintln s!"self-test failed: Code Mode output truncation mismatch (err={truncErr}, len={truncTxt.length})"; return 1
+
+  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (101 theorems, Engine, Pathfind, Codeflow Algorithm & FSM Discovery, Trace, Persona/RBAC, Code Mode MCP, 9-Surface Discovery, RFC 6455 WS, ANSI/TUI, 16 languages)"
   return 0
 
 private def printUsage : IO Unit := do
   IO.println "flowshot 0.3.0 — Zero-Node Lean 4 Verified Universal Path-Finder, Flight Recorder & Agent MCP Server"
   IO.println ""
   IO.println "Commands:"
-  IO.println "  flowshot mcp                          Primary Agent MCP stdio JSON-RPC server (27 tools + 4 prompts)"
+  IO.println "  flowshot mcp                          Primary Agent Code Mode MCP stdio JSON-RPC server (code tool over 27 ops + 4 prompts)"
   IO.println "  flowshot explore <target> [--platform web|electron|mobile|ios|android|desktop|cli|tui|http|ws|mcp|code]"
   IO.println "                            [--source <dir>] [-o <dir>] [--max-depth N] [--max-states N] [--max-steps N]"
   IO.println "                            [--focus <symbol>] [--session <name>] [--cdp <ws-url>] [--rune-bin <path>] [--scene <name>]"
