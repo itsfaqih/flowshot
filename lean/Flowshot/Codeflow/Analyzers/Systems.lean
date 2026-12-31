@@ -289,11 +289,32 @@ def analyzeGoFiles (files : List VirtualFile) : LanguageAnalysisResult :=
                       callSiteName := tk.value, isCrossFile := tmod != pf.moduleId,
                       isAsync := isGo, line := tk.line
                     }
+          let resolveGoCall : Array SourceToken → Nat → Nat → ResolvedBraceCall := fun toks s e =>
+            Id.run do
+              let bnd := min e toks.size
+              let mut best : Option SimpleCallRef := none
+              let mut isGo := false
+              for k in [s:bnd] do
+                let tk := toks[k]!
+                if tk.kind == .ident && tk.value == "go" then isGo := true
+                else if tk.kind == .ident && k + 1 < bnd && toks[k + 1]!.value == "(" then
+                  let target? : Option (String × String) :=
+                    if k >= s + 2 && toks[k - 1]!.value == "." && toks[k - 2]!.kind == .ident then
+                      let qualifier := toks[k - 2]!.value
+                      match pf.aliasToDir.get? qualifier with
+                      | some idir => pkgSyms.get? idir |>.bind (·.get? tk.value)
+                      | none =>
+                          d.receiverType.bind (fun r => pf.typeMethods.get? r |>.bind (·.get? tk.value))
+                            |>.map (fun mid => (mid, pf.moduleId))
+                    else ownPkg.get? tk.value
+                  if best.isNone then
+                    best := some { symbolId := target?.map (·.1), name := tk.value }
+              return { call := best, isAwait := isGo }
           let stmts := parseBraceStatements pf.tokens d.bodyStart d.bodyEnd {
             filePath := pf.path, switchKeywords := ["switch", "select"], loopKeywords := ["for"],
             tryKeywords := [], catchKeywords := [], throwKeywords := ["panic"],
             awaitKeywords := ["go"], allowBracelessControl := false,
-            resolveCall := fun _ _ _ => { call := none, isAwait := false }
+            resolveCall := resolveGoCall
           }
           let cfg := buildGenericCfg d.id d.qualifiedName d.parameters stmts d.span
           symbols := symbols.push {
@@ -398,18 +419,11 @@ def analyzeRustFiles (files : List VirtualFile) : LanguageAnalysisResult :=
               let (sid, s') := allocUniqueId seenIds (makeSymbolId filePath fname)
               seenIds := s'
               let sp := makeSpan filePath tokens i cb
-              let stmts := parseBraceStatements tokens (ob + 1) cb {
-                filePath, switchKeywords := ["match"], loopKeywords := ["for", "while", "loop"],
-                tryKeywords := [], catchKeywords := [], throwKeywords := ["panic"],
-                awaitKeywords := ["await"], allowBracelessControl := false,
-                resolveCall := fun _ _ _ => { call := none, isAwait := false }
-              }
-              let cfg := buildGenericCfg sid fname [] stmts sp
               symbols := symbols.push {
                 id := sid, moduleId, name := fname, qualifiedName := fname, kind := "function",
                 exported := isPub, isDefaultExport := false, isAsync,
                 parentSymbolId := none, parameters := [], returnType := none,
-                span := sp, hasControlFlow := true, cfg := some cfg
+                span := sp, hasControlFlow := true, cfg := none
               }
               symIds := symIds.push sid
               if !fnByName.contains fname then fnByName := fnByName.insert fname (sid, moduleId)
@@ -424,9 +438,12 @@ def analyzeRustFiles (files : List VirtualFile) : LanguageAnalysisResult :=
         symbolIds := symIds.toList
       }
 
+    let mut symById : Std.HashMap String SymbolNode := {}
+    for s in symbols do symById := symById.insert s.id s
     let mut callEdges : Array CallEdge := #[]
     let mut callDedup : Std.HashSet String := {}
-    for (sid, modId, _, toks, bs, be) in parsedBodies do
+    let mut symCfgUpdates : Std.HashMap String CfgGraph := {}
+    for (sid, modId, fp, toks, bs, be) in parsedBodies do
       let bound := min be toks.size
       for k in [bs:bound] do
         let tk := toks[k]!
@@ -442,12 +459,37 @@ def analyzeRustFiles (files : List VirtualFile) : LanguageAnalysisResult :=
                   callSiteName := tk.value, isCrossFile := tmod != modId,
                   isAsync := false, line := tk.line
                 }
+      let resolveRustCall : Array SourceToken → Nat → Nat → ResolvedBraceCall := fun rtoks s e =>
+        Id.run do
+          let bnd := min e rtoks.size
+          let mut best : Option SimpleCallRef := none
+          let mut hasAwait := false
+          for k in [s:bnd] do
+            let tk := rtoks[k]!
+            if tk.kind == .ident && tk.value == "await" then hasAwait := true
+            else if tk.kind == .ident && k + 1 < bnd && rtoks[k + 1]!.value == "(" then
+              let target? := fnByName.get? tk.value
+              if best.isNone then
+                best := some { symbolId := target?.map (·.1), name := tk.value }
+          return { call := best, isAwait := hasAwait }
+      if let some sym := symById.get? sid then
+        let stmts := parseBraceStatements toks bs be {
+          filePath := fp, switchKeywords := ["match"], loopKeywords := ["for", "while", "loop"],
+          tryKeywords := [], catchKeywords := [], throwKeywords := ["panic"],
+          awaitKeywords := ["await"], allowBracelessControl := false,
+          resolveCall := resolveRustCall
+        }
+        symCfgUpdates := symCfgUpdates.insert sid (buildGenericCfg sid sym.qualifiedName sym.parameters stmts sym.span)
+    let finalSymbols := symbols.toList.map fun s =>
+      match symCfgUpdates.get? s.id with
+      | some c => { s with cfg := some c, hasControlFlow := true }
+      | none => s
 
     return {
       languages := ["rust"]
       modules := modules.toList
       moduleEdges := modEdges.toList
-      symbols := symbols.toList
+      symbols := finalSymbols
       callEdges := callEdges.toList
     }
 

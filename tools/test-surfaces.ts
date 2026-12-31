@@ -1,5 +1,13 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -524,6 +532,7 @@ try {
     "get_screen",
     "audit_coverage",
     "link_code",
+    "discover_code_flows",
     "record_flow",
     "record_start",
     "record_mark",
@@ -1037,8 +1046,197 @@ try {
     });
   }
 
+  // 8. Static Codeflow Automatic Algorithm & State-Machine Discovery E2E (TS + Go + Pathfind + Topology + HTTP + MCP)
+  const cfFixtureDir = join(tmp, "codeflow-fixture");
+  mkdirSync(join(cfFixtureDir, "src"), { recursive: true });
+  mkdirSync(join(cfFixtureDir, "cmd"), { recursive: true });
+  writeFileSync(
+    join(cfFixtureDir, "src", "order.ts"),
+    [
+      'import { validateOrder } from "./validator";',
+      "export function runOrderFlow(order: unknown, phase: string) {",
+      '  let status = "idle";',
+      '  status = "validating";',
+      "  try {",
+      "    if (!validateOrder(order)) {",
+      '      status = "rejected";',
+      '      throw new Error("Invalid order");',
+      "      const deadAfterThrow = 42;",
+      "    }",
+      "  } catch (err) {",
+      '    status = "failed";',
+      "    throw err;",
+      "  } finally {",
+      '    const cleaned = "done";',
+      "  }",
+      "  switch (phase) {",
+      '    case "draft":',
+      '      status = "submitted";',
+      "      break;",
+      '    case "submitted":',
+      '      status = "approved";',
+      "      break;",
+      "    default:",
+      '      status = "archived";',
+      "  }",
+      "  for (let i = 0; i < 3; i++) {",
+      "    if (i === 2) { return status; }",
+      "  }",
+      "  return status;",
+      "}",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(cfFixtureDir, "src", "validator.ts"),
+    [
+      "export function validateOrder(order: unknown): boolean {",
+      "  if (!order) { return false; }",
+      "  return true;",
+      "}",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(cfFixtureDir, "cmd", "worker.go"),
+    [
+      "package main",
+      "type Res struct { Ok bool }",
+      "func runWorker(mode string) (*Res, error) {",
+      "  switch mode {",
+      '  case "fast":',
+      "    return &Res{Ok: true}, nil",
+      '  case "safe":',
+      "    return &Res{Ok: false}, nil",
+      "  }",
+      "  return &Res{Ok: true}, nil",
+      "}",
+    ].join("\n"),
+  );
+
+  const codeOut = join(tmp, "codeflow-out");
+  runBin(["explore", cfFixtureDir, "--platform", "code", "-o", codeOut]);
+  const qaCode = readQa(codeOut);
+  assert(
+    qaCode.discovered.length >= 15 && qaCode.transitions.length >= 15,
+    `Codeflow explore produced too few states/transitions (${qaCode.discovered.length}/${qaCode.transitions.length})`,
+  );
+
+  const AlgReport = z.object({
+    totalCallsStitched: z.number(),
+    graph: z.object({
+      nodes: z.array(z.object({ id: z.string(), qualifiedName: z.string(), kind: z.string() })),
+      edges: z.array(z.object({ fromId: z.string(), toId: z.string(), kind: z.string() })),
+    }),
+    stateMachines: z.array(
+      z.object({ kind: z.string(), name: z.string(), states: z.array(z.string()) }),
+    ),
+    executionPaths: z.array(z.object({ id: z.string(), length: z.number() })),
+    errorPaths: z.array(z.object({ id: z.string(), hasError: z.boolean() })),
+    deadBlocks: z.array(z.object({ nodeId: z.string(), label: z.string(), file: z.string() })),
+  });
+
+  const algRep = AlgReport.parse(
+    JSON.parse(readFileSync(join(codeOut, "algorithm-graph.json"), "utf8")),
+  );
+
+  assert(
+    algRep.totalCallsStitched >= 1,
+    "Expected inter-procedural call stitching into validateOrder",
+  );
+  assert(
+    algRep.stateMachines.some(
+      (m) =>
+        m.kind === "switch_fsm" && m.states.includes("draft") && m.states.includes("submitted"),
+    ),
+    "Expected switch_fsm discovery for phase switch",
+  );
+  assert(
+    algRep.stateMachines.some(
+      (m) =>
+        m.kind === "setter_fsm" && m.states.includes("idle") && m.states.includes("validating"),
+    ),
+    "Expected setter_fsm discovery for status transitions",
+  );
+  assert(
+    algRep.deadBlocks.length === 1 &&
+      (algRep.deadBlocks[0]?.label ?? "").includes("deadAfterThrow"),
+    `Expected exactly 1 dead block (deadAfterThrow, 0 false dead blocks on finally or Go struct return), got: ${JSON.stringify(algRep.deadBlocks)}`,
+  );
+  assert(algRep.executionPaths.length >= 1, "Expected non-empty executionPaths");
+  assert(algRep.errorPaths.length >= 1, "Expected non-empty errorPaths");
+
+  const codeTopo = z
+    .object({
+      unreachableStates: z.array(z.string()),
+      cycleWitnesses: z.array(z.unknown()),
+    })
+    .parse(JSON.parse(runBin(["topology", codeOut, "--json"])));
+
+  assert(
+    codeTopo.unreachableStates.length === 1 &&
+      codeTopo.unreachableStates[0] === algRep.deadBlocks[0]?.nodeId,
+    `Expected unreachableStates to match exactly the 1 deadAfterThrow block, got ${JSON.stringify(codeTopo.unreachableStates)}`,
+  );
+  assert(codeTopo.cycleWitnesses.length >= 1, "Expected loop cycle witness in algorithm topology");
+
+  const validatorDecision = algRep.graph.nodes.find(
+    (n) => n.qualifiedName === "validateOrder" && n.kind === "decision",
+  );
+
+  if (validatorDecision === undefined) {
+    throw new Error("Missing validateOrder decision node in stitched graph");
+  }
+
+  const interprocPath = z
+    .object({ found: z.boolean(), length: z.number() })
+    .parse(JSON.parse(runBin(["path", codeOut, "--to", validatorDecision.id, "--json"])));
+
+  assert(
+    interprocPath.found && interprocPath.length >= 3,
+    `Expected inter-procedural path from alg:root into validateOrder decision (found=${interprocPath.found}, len=${interprocPath.length})`,
+  );
+
+  const algMermaid = runBin(["code", cfFixtureDir, "--mode", "algorithm"]);
+  assert(
+    algMermaid.startsWith("flowchart TD") &&
+      algMermaid.includes("subgraph") &&
+      algMermaid.includes("validateOrder"),
+    "flowshot code --mode algorithm did not emit expected Mermaid subgraphs",
+  );
+
+  const mcpCfInput =
+    [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "discover_code_flows",
+          arguments: { sourceDir: cfFixtureDir, focusSymbol: "runOrderFlow", format: "both" },
+        },
+      }),
+    ].join("\n") + "\n";
+
+  const mcpCfLines = runBin(["mcp"], mcpCfInput).trim().split("\n");
+  const mcpCfCall = McpToolCall.parse(JSON.parse(mcpCfLines[1] ?? "{}"));
+  assert(!mcpCfCall.result.isError, "MCP discover_code_flows returned error");
+  const firstCfBlock = mcpCfCall.result.content[0];
+
+  if (firstCfBlock === undefined || firstCfBlock.type !== "text") {
+    throw new Error("MCP discover_code_flows did not return a text block");
+  }
+
+  const mcpCfPayload = z
+    .object({ report: AlgReport, mermaid: z.string() })
+    .parse(JSON.parse(firstCfBlock.text));
+
+  assert(
+    mcpCfPayload.report.totalCallsStitched >= 1 && mcpCfPayload.mermaid.startsWith("flowchart TD"),
+    "MCP discover_code_flows missing stitched calls or Mermaid output",
+  );
+
   process.stdout.write(
-    `5-surface + Flight Recorder + Multi-Persona + Exhaustive UI Discovery E2E PASS: CLI (${qaCli.discovered.length} states), TUI (${qaTui.discovered.length} states), HTTP, WebSocket, MCP (${toolsList.result.tools.length} tools + ${promptsList.result.prompts.length} prompts + video/slow-mo/filmstrip/HAR/console/motion/bug-bundles/RBAC + dropdown/sidebar/accordion/scroll-reveal/form/hermetic-reset).\n`,
+    `6-surface + Codeflow Algorithm/FSM + Flight Recorder + Multi-Persona + Exhaustive UI Discovery E2E PASS: CLI (${qaCli.discovered.length} states), TUI (${qaTui.discovered.length} states), HTTP, WebSocket, MCP (${toolsList.result.tools.length} tools + ${promptsList.result.prompts.length} prompts), Codeflow (${qaCode.discovered.length} algorithm nodes, ${algRep.stateMachines.length} FSMs, ${algRep.totalCallsStitched} stitched calls).\n`,
   );
 } finally {
   rmSync(tmp, { recursive: true, force: true });

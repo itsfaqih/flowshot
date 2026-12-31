@@ -12,6 +12,7 @@ open Flowshot.Inventory
 open Flowshot.Codeflow
 open Flowshot.Codeflow.Types
 open Flowshot.Codeflow.Analyze
+open Flowshot.Codeflow.FlowDiscovery
 open Flowshot.Codeflow.Zoom
 open Flowshot.Protocol
 open Flowshot.Trace
@@ -23,6 +24,7 @@ open Flowshot.Runtime.Media
 open Flowshot.Runtime.NativeRecorder
 open Flowshot.Runtime.SurfaceDrivers
 open Flowshot.Runtime.Record
+open Flowshot.Runtime.Explore
 open Flowshot.Runtime.PersonaRunner
 open Flowshot.Runtime.Engine
 open Flowshot.Runtime.Tui
@@ -514,18 +516,73 @@ private def runSelfTest : IO UInt32 := do
         IO.eprintln "self-test failed: Mobile parser disclosure, scroll, or ref map mismatch"; return 1
   | _, _ => IO.eprintln "self-test failed: parseAgentDeviceSnapshotJson failed"; return 1
 
-  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (82 theorems, Engine, Pathfind, Trace, Persona/RBAC, 8-Surface Discovery, RFC 6455 WS, ANSI/TUI, CLI/HTTP/MCP/Desktop/Mobile, 16 languages)"
+  -- 12. Verified Static Codeflow Algorithm & State-Machine Discovery
+  let algFiles : List VirtualFile :=
+    [ { path := "src/engine.ts", content :=
+          "import { validateOrder } from \"./validator\";\n" ++
+          "export function runOrderFlow(order: any, phase: string) {\n" ++
+          "  let status = \"idle\";\n" ++
+          "  status = \"validating\";\n" ++
+          "  if (!validateOrder(order)) {\n" ++
+          "    status = \"rejected\";\n" ++
+          "    throw new Error(\"Invalid order\");\n" ++
+          "    const unreachableAfterThrow = 1;\n" ++
+          "  }\n" ++
+          "  switch (phase) {\n" ++
+          "    case \"draft\":\n" ++
+          "      status = \"submitted\";\n" ++
+          "      break;\n" ++
+          "    case \"submitted\":\n" ++
+          "      status = \"approved\";\n" ++
+          "      break;\n" ++
+          "    default:\n" ++
+          "      status = \"archived\";\n" ++
+          "  }\n" ++
+          "  for (let i = 0; i < 3; i++) {\n" ++
+          "    if (i === 2) { return status; }\n" ++
+          "  }\n" ++
+          "  return status;\n" ++
+          "}\n" }
+    , { path := "src/validator.ts", content :=
+          "export function validateOrder(order: any): boolean {\n" ++
+          "  if (!order) { return false; }\n" ++
+          "  return true;\n" ++
+          "}\n" } ]
+  let algIr := analyzeFiles algFiles "order-demo"
+  let algRepA := discoverCodeFlows algIr
+  let algRepB := discoverCodeFlows algIr
+  if algRepA != algRepB || algRepA.digest != algRepB.digest then
+    IO.eprintln "self-test failed: discoverCodeFlows not deterministic"; return 1
+  if algRepA.totalCallsStitched < 1 then
+    IO.eprintln "self-test failed: inter-procedural call stitching missed runOrderFlow -> validateOrder"; return 1
+  if !algRepA.graph.nodes.any (fun n => n.qualifiedName == "validateOrder" && n.kind == "decision") then
+    IO.eprintln "self-test failed: callee CFG decision node missing from stitched algorithm graph"; return 1
+  if algRepA.stateMachines.isEmpty ||
+     !algRepA.stateMachines.any (fun m => m.kind == "switch_fsm" && m.states.contains "draft" && m.states.contains "submitted") ||
+     !algRepA.stateMachines.any (fun m => m.kind == "setter_fsm" && m.states.contains "idle" && m.states.contains "validating") then
+    IO.eprintln "self-test failed: static state machine discovery missed switch_fsm or setter_fsm"; return 1
+  if algRepA.deadBlocks.isEmpty || !algRepA.deadBlocks.any (fun d => containsSubstring d.label "unreachableAfterThrow") then
+    IO.eprintln "self-test failed: static dead-code detector missed unreachableAfterThrow"; return 1
+  if algRepA.executionPaths.isEmpty || algRepA.errorPaths.isEmpty then
+    IO.eprintln "self-test failed: executionPaths or errorPaths empty on branching/throwing algorithm"; return 1
+  let algMmd := emitMermaid algIr 1 none "algorithm"
+  if !(algMmd.code.startsWith "flowchart TD") || (algMmd.code.splitOn "subgraph").length < 3 ||
+     (algMmd.code.splitOn "validateOrder").length <= 1 then
+    IO.eprintln "self-test failed: Mermaid algorithm subgraph emission mismatch"; return 1
+
+  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (89 theorems, Engine, Pathfind, Codeflow Algorithm & FSM Discovery, Trace, Persona/RBAC, 9-Surface Discovery, RFC 6455 WS, ANSI/TUI, 16 languages)"
   return 0
 
 private def printUsage : IO Unit := do
   IO.println "flowshot 0.3.0 — Zero-Node Lean 4 Verified Universal Path-Finder, Flight Recorder & Agent MCP Server"
   IO.println ""
   IO.println "Commands:"
-  IO.println "  flowshot mcp                          Primary Agent MCP stdio JSON-RPC server (26 tools + 4 prompts)"
-  IO.println "  flowshot explore <target> [--platform web|electron|mobile|ios|android|desktop|cli|tui|http|ws|mcp]"
+  IO.println "  flowshot mcp                          Primary Agent MCP stdio JSON-RPC server (27 tools + 4 prompts)"
+  IO.println "  flowshot explore <target> [--platform web|electron|mobile|ios|android|desktop|cli|tui|http|ws|mcp|code]"
   IO.println "                            [--source <dir>] [-o <dir>] [--max-depth N] [--max-states N] [--max-steps N]"
-  IO.println "                            [--session <name>] [--cdp <ws-url>] [--rune-bin <path>] [--scene <name>]"
+  IO.println "                            [--focus <symbol>] [--session <name>] [--cdp <ws-url>] [--rune-bin <path>] [--scene <name>]"
   IO.println "                            [--agent-device <path>] [--driver-cmd <bin>] [--arg <arg>] [--ws-msg <json>] [--seed <file>]"
+  IO.println "  flowshot flows <dir> [--focus <symbol>] [--depth N] [--max-nodes N] [--format json|mermaid] [-o <dir>]"
   IO.println "  flowshot crawl <url> [options]        Template-deduplicated web crawl"
   IO.println "  flowshot record <target> [-o <dir>] [--platform web|electron|ios|android|desktop] [--fps N] [--slow-mo 0.25|0.5]"
   IO.println "                           [--workspace <dir> --from <id> --to <id>] [--playback-rate R] [--reduced-motion]"
@@ -539,7 +596,7 @@ private def printUsage : IO Unit := do
   IO.println "  flowshot topology [dir] [--start <state>] [--json]"
   IO.println "  flowshot tui [dir]                    Interactive ANSI TUI graph & path-finding explorer"
   IO.println "  flowshot view [dir] [--port N] [--viewer-dir <dir>]  HTTP + WebSocket (/ws) + read-only HTTP MCP (/mcp)"
-  IO.println "  flowshot code <dir> [--mode code|components|data] [--level 0|1|2] [--focus <id>] [--format mermaid|ir]"
+  IO.println "  flowshot code <dir> [--mode code|components|data|algorithm] [--level 0|1|2] [--focus <id>] [--format mermaid|ir]"
   IO.println "  flowshot link [dir] --source <dir>"
   IO.println "  flowshot impact [dir] --source <dir> --changed <path>..."
   IO.println "  flowshot audit [dir] --source <dir>"
@@ -634,6 +691,30 @@ def main (args : List String) : IO UInt32 := do
       if fmt == "ir" then IO.println (toJson ir).compress
       else IO.println (emitMermaid ir level focus? mode).code
       pure 0
+  | "flows" :: rest =>
+      let valFlags := ["--focus", "--depth", "--max-nodes", "--max-paths", "--format", "-o", "--output"]
+      let pos := positionalArgs rest valFlags
+      let srcDir := System.FilePath.mk (pos.headD ".")
+      let opts : FlowDiscoveryOptions := {
+        focusSymbol? := parseFlagValue rest "--focus"
+        maxCallDepth := ((parseFlagValue rest "--depth").bind String.toNat?).getD 6
+        maxNodes := ((parseFlagValue rest "--max-nodes").bind String.toNat?).getD 300
+        maxPaths := ((parseFlagValue rest "--max-paths").bind String.toNat?).getD 24
+      }
+      let outDir? := (parseFlagValue rest "-o").orElse (fun _ => parseFlagValue rest "--output")
+      match outDir? with
+      | some outStr =>
+          let (summary, _, report) ← exploreCodeRepository srcDir (System.FilePath.mk outStr) opts false
+          IO.println s!"Algorithm graph: {summary.discoveredCount} nodes, {summary.transitionCount} edges, {report.stateMachines.length} state machines, {report.executionPaths.length} execution paths, {report.errorPaths.length} error paths, {report.deadBlocks.length} dead blocks."
+          IO.println s!"Wrote {summary.outDir}"
+          pure 0
+      | none =>
+          let ir ← getOrAnalyzeIr ctx srcDir
+          let report := discoverCodeFlows ir opts
+          let fmt := (parseFlagValue rest "--format").getD "json"
+          if fmt == "mermaid" then IO.println (emitAlgorithmMermaid report opts.maxNodes)
+          else IO.println (toJson report).pretty
+          pure 0
   | "inventory" :: rest =>
       let valFlags := ["--platform"]
       let pos := positionalArgs rest valFlags
@@ -694,7 +775,7 @@ def main (args : List String) : IO UInt32 := do
   | "explore" :: rest =>
       let valFlags := ["-o", "--output", "--source", "--platform", "--max-depth", "--max-states", "--max-steps",
         "--samples", "--session", "--cdp", "--rune-bin", "--scene", "--theme", "--size",
-        "--agent-device", "--driver-cmd", "--driver-arg", "--arg", "--ws-msg", "--seed"]
+        "--agent-device", "--driver-cmd", "--driver-arg", "--arg", "--ws-msg", "--seed", "--focus"]
       let pos := positionalArgs rest valFlags
       match pos.head? with
       | none => IO.eprintln "Missing required target URL, WS endpoint, command, or scene name"; pure 2
@@ -717,6 +798,7 @@ def main (args : List String) : IO UInt32 := do
             driverCmd? := parseFlagValue rest "--driver-cmd", driverArgs := (parseMultiFlag rest "--driver-arg").toArray
             extraArgs := (parseMultiFlag rest "--arg").toArray, wsMessages := parseMultiFlag rest "--ws-msg"
             seedFile? := (parseFlagValue rest "--seed").map System.FilePath.mk
+            focusSymbol? := parseFlagValue rest "--focus"
           }
           let statusStr := if summary.complete then "COMPLETE" else if summary.budgetExhausted then "INCOMPLETE (budget exhausted)" else "INCOMPLETE"
           IO.println s!"[flowshot 0.3.0 Lean 4 Zero-Node] {summary.platform} · {statusStr}"

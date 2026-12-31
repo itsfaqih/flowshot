@@ -5,6 +5,7 @@ import Flowshot.Runtime.Fs
 import Flowshot.Runtime.Net
 import Flowshot.Runtime.Engine
 import Flowshot.Runtime.Mcp
+import Flowshot.Codeflow.FlowDiscovery
 
 namespace Flowshot.Runtime.Server
 
@@ -15,6 +16,7 @@ open Flowshot.Runtime.Fs
 open Flowshot.Runtime.Net
 open Flowshot.Runtime.Engine
 open Flowshot.Runtime.Mcp
+open Flowshot.Codeflow.FlowDiscovery
 
 private def contentTypeFor (path : String) : String :=
   let l := path.toLower
@@ -96,8 +98,15 @@ private def handleWsCommand (ctx : EngineContext) (outDir : System.FilePath) (ra
         | "ping" =>
             pure (Json.mkObj [
               ("ok", toJson true), ("op", toJson "pong"),
-              ("commands", toJson (["ping", "states", "path", "all_paths", "constrained_path", "topology", "trace", "network", "console", "motion", "bugs", "personas"] : List String))
+              ("commands", toJson (["ping", "states", "path", "all_paths", "constrained_path", "topology", "code_flows", "trace", "network", "console", "motion", "bugs", "personas"] : List String))
             ])
+        | "code_flows" =>
+            let focus? := (j.getObjVal? "focusSymbol").bind Json.getStr? |>.toOption
+            let maxDepth := (j.getObjVal? "maxCallDepth").bind Json.getNat? |>.toOption |>.getD 6
+            let maxNodes := (j.getObjVal? "maxNodes").bind Json.getNat? |>.toOption |>.getD 300
+            match ← queryCodeFlowsFromOutDir ctx outDir { focusSymbol? := focus?, maxCallDepth := maxDepth, maxNodes } with
+            | some rep => pure (Json.mkObj [("ok", toJson true), ("op", toJson "code_flows"), ("result", toJson rep)])
+            | none => pure (Json.mkObj [("ok", toJson false), ("error", toJson "No code graph or algorithm graph available in output directory")])
         | "trace" | "network" | "console" | "motion" | "bugs" =>
             let sec := if op == "trace" then "summary" else op
             let res ← queryTrace ctx {
@@ -280,6 +289,19 @@ private def handleHttpRequest (ctx : EngineContext) (outDir viewerDir : System.F
     match ← queryCodeZoomFromOutDir ctx outDir mode level focus? with
     | none => pure (jsonResponse 404 "Not Found" (Json.mkObj [("error", toJson "No code graph available for zoom")]))
     | some emitted => pure (jsonResponse 200 "OK" (toJson emitted))
+  else if pathname == "/api/code-flows" then
+    let params := parseQueryParams query
+    let focus? := (params.lookup "focus").map urlDecodeBasic |>.bind fun s => if s.isEmpty then none else some s
+    let maxDepth := ((params.lookup "depth").bind String.toNat?).getD 6
+    let maxNodes := ((params.lookup "maxNodes").bind String.toNat?).getD 300
+    let fmt := (params.lookup "format").getD "json"
+    match ← queryCodeFlowsFromOutDir ctx outDir { focusSymbol? := focus?, maxCallDepth := maxDepth, maxNodes } with
+    | none => pure (jsonResponse 404 "Not Found" (Json.mkObj [("error", toJson "No code graph available for algorithm discovery")]))
+    | some rep =>
+        if fmt == "mermaid" then
+          pure (httpResponse 200 "OK" "text/plain; charset=utf-8" (emitAlgorithmMermaid rep maxNodes).toUTF8)
+        else
+          pure (jsonResponse 200 "OK" (toJson rep))
   else if pathname == "/api/trace" || pathname == "/api/trace/network" ||
           pathname == "/api/trace/console" || pathname == "/api/trace/motion" ||
           pathname == "/api/trace/bugs" then

@@ -7,6 +7,7 @@ import Flowshot.Inventory
 import Flowshot.Codeflow
 import Flowshot.Codeflow.Types
 import Flowshot.Codeflow.Analyze
+import Flowshot.Codeflow.FlowDiscovery
 import Flowshot.Codeflow.Zoom
 import Flowshot.Protocol
 import Flowshot.Trace
@@ -21,7 +22,7 @@ import Flowshot.Runtime.PersonaRunner
 
 namespace Flowshot.Runtime.Engine
 
-open Lean (Json ToJson toJson)
+open Lean (Json ToJson FromJson toJson fromJson?)
 open Flowshot.Graph
 open Flowshot.Pathfind
 open Flowshot.Coverage
@@ -29,6 +30,7 @@ open Flowshot.Inventory
 open Flowshot.Codeflow
 open Flowshot.Codeflow.Types
 open Flowshot.Codeflow.Analyze
+open Flowshot.Codeflow.FlowDiscovery
 open Flowshot.Codeflow.Zoom
 open Flowshot.Protocol
 open Flowshot.Trace
@@ -293,6 +295,29 @@ def queryCodeZoomFromOutDir (ctx : EngineContext) (outDir : System.FilePath)
       | .error _ => pure none
   | .error _ => pure none
 
+/-- Run static automatic algorithm & state-machine flow discovery on a source directory (cached IR). -/
+def queryCodeFlows (ctx : EngineContext) (sourceDir? : Option String)
+    (opts : FlowDiscoveryOptions := {}) : IO CodeFlowDiscoveryReport := do
+  let srcDir ← resolveSourceDir ctx sourceDir?
+  let ir ← getOrAnalyzeIr ctx srcDir
+  pure (discoverCodeFlows ir opts)
+
+/-- Load or compute algorithm flow discovery for an explored output directory (used by HTTP `/api/code-flows` & WS). -/
+def queryCodeFlowsFromOutDir (ctx : EngineContext) (outDir : System.FilePath)
+    (opts : FlowDiscoveryOptions := {}) : IO (Option CodeFlowDiscoveryReport) := do
+  let cgPath := outDir / "code-graph.json"
+  if ← cgPath.pathExists then
+    let raw ← IO.FS.readFile cgPath
+    match Json.parse raw with
+    | .ok j =>
+        match (j.getObjVal? "sourceDir").bind Json.getStr? with
+        | .ok sd =>
+            let ir ← getOrAnalyzeIr ctx (System.FilePath.mk sd) [outDir.toString]
+            return some (discoverCodeFlows ir opts)
+        | .error _ => pure ()
+    | .error _ => pure ()
+  pure none
+
 -- ============================================================================
 -- Unified Surface Driver Factory & Execution
 -- ============================================================================
@@ -321,11 +346,24 @@ structure ExploreRequest where
   extraArgs : Array String := #[]
   wsMessages : List String := []
   seedFile? : Option System.FilePath := none
+  focusSymbol? : Option String := none
   deriving Repr, Inhabited
 
 /-- Instantiate the appropriate surface driver and run `exploreApp` through one unified entry point,
     updating `ctx.activeOutDir` and `ctx.activeSourceDir` on completion. -/
 def runExplore (ctx : EngineContext) (req : ExploreRequest) : IO ExploreSummary := do
+  if req.platform == "code" || req.platform == "codeflow" then
+    let srcDir := req.sourceDir?.getD (System.FilePath.mk req.target)
+    let (summary, ir, _) ← exploreCodeRepository srcDir req.outDir {
+      focusSymbol? := req.focusSymbol?
+      maxCallDepth := max req.maxDepth 4
+      maxNodes := max req.maxStates 120
+      maxPaths := 24
+    } req.quiet
+    ctx.irCache.modify (fun m => m.insert srcDir.toString ir)
+    ctx.activeOutDir.set (some req.outDir)
+    ctx.activeSourceDir.set (some srcDir)
+    return summary
   let seed? ← match req.seedFile? with
     | some sp => some <$> readSeedConfig sp
     | none => pure none

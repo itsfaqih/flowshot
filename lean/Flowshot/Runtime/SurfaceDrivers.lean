@@ -646,6 +646,7 @@ def createWsDriver (wsUrl : String) (seedMessages : List String := []) : IO AppD
             lastText := w
         | none =>
             wsSendText client "{\"op\":\"ping\"}"
+            lastOp := "ping"
             lastText := (← wsRecvText? client 1500).getD ""
       else
         for act in seq do

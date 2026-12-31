@@ -354,7 +354,12 @@ def locationMatchesModulePath (location modPath : String) : Bool :=
   let base := stripQuery location
   let normPath := normalizeRelPath modPath
   let lowerMod := normPath.toLower
-  if base == "/" then
+  -- Direct `<file>:<line>#<kind>` match for static Codeflow (`--platform code`) algorithm states
+  if (location.splitOn "#").length >= 2 && (location.splitOn ":").length >= 2 then
+    let filePart := (location.splitOn ":").headD ""
+    let normFile := normalizeRelPath filePart
+    !normFile.isEmpty && (normFile.toLower == lowerMod || lowerMod.endsWith ("/" ++ normFile.toLower))
+  else if base == "/" then
     isSpaEntryPath normPath ||
     lowerMod.endsWith "/routes/index.tsx" || lowerMod.endsWith "/routes/index.ts" ||
     lowerMod.endsWith "/routes/index.jsx" || lowerMod.endsWith "/routes/index.js" ||

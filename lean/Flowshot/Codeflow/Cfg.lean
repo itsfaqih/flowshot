@@ -79,6 +79,12 @@ private def findNextBrace (tokens : Array SourceToken) (startIdx endIdx : Nat)
         return none
     return none
 
+private def isExprContinuationNext (v : String) : Bool :=
+  v == "." || v == "{" || v == ")" || v == "," || v == "?" || v == ":" ||
+  v == "&&" || v == "||" || v == "|" || v == "else" || v == "->" || v == "=>" ||
+  v == "/" || v == ">" || v == "+" || v == "-" || v == "??" ||
+  v == "as" || v == "satisfies" || v == "["
+
 private def findStatementEnd (tokens : Array SourceToken) (startIdx endIdx : Nat) : Nat :=
   Id.run do
     let bound := min endIdx tokens.size
@@ -97,7 +103,11 @@ private def findStatementEnd (tokens : Array SourceToken) (startIdx endIdx : Nat
         else if tok.value == "}" then
           if braceDepth == 0 then return i
           braceDepth := braceDepth - 1
-          if braceDepth == 0 && parenDepth == 0 && bracketDepth == 0 then return i + 1
+          if braceDepth == 0 && parenDepth == 0 && bracketDepth == 0 then
+            let continuesAfterBrace :=
+              i + 1 < bound && isExprContinuationNext tokens[i + 1]!.value
+            if !continuesAfterBrace then
+              return i + 1
         else if tok.value == ";" && parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 then
           return i + 1
       if i + 1 < bound && parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 then
@@ -105,8 +115,8 @@ private def findStatementEnd (tokens : Array SourceToken) (startIdx endIdx : Nat
         if next.line > tok.line && tok.line >= startLine &&
            tok.value != "." && tok.value != "," && tok.value != "+" && tok.value != "-" &&
            tok.value != "=" && tok.value != ":=" && tok.value != "&&" && tok.value != "||" &&
-           tok.value != "?" && tok.value != ":" &&
-           next.value != "." && next.value != "{" && next.value != ")" then
+           tok.value != "?" && tok.value != ":" && tok.value != "??" && tok.value != "<" &&
+           !isExprContinuationNext next.value then
           return i + 1
     return bound
 
@@ -378,83 +388,105 @@ private def addEdge (st : CfgBuilderState) (fromId toId : String)
   let edge : CfgEdge := { id, fromId, toId, label := label.map (fun l => compactText l 24), style }
   { st with edges := st.edges.push edge }
 
-private def connectAll (st : CfgBuilderState) (fromIds : List String) (toId : String)
-    (label : Option String := none) (style : String := "solid") : CfgBuilderState :=
-  fromIds.foldl (fun acc fid => addEdge acc fid toId label style) st
+private def connectLabeled (st : CfgBuilderState) (fromIds : List (String × Option String × String))
+    (toId : String) : CfgBuilderState :=
+  fromIds.foldl (fun acc (fid, lbl, sty) => addEdge acc fid toId lbl sty) st
 
 private partial def lowerStmts (st : CfgBuilderState) (stmts : List GenericStmt)
-    (incoming : List String) (loopHead? : Option String) : List String × CfgBuilderState :=
+    (incoming : List (String × Option String × String)) (loopHead? : Option String) :
+    List (String × Option String × String) × CfgBuilderState :=
   stmts.foldl (fun (curIn, s) stmt =>
-    if curIn.isEmpty then ([], s)
-    else match stmt with
+    match stmt with
       | .simple text sp call isAwait =>
           let kind := if isAwait then "await" else if call.isSome then "call" else "process"
           let (nid, s1) := addNode s kind text (some sp) (some text) call
-          ([nid], connectAll s1 curIn nid)
+          let s2 := connectLabeled s1 curIn nid
+          (if curIn.isEmpty then [] else [(nid, none, "solid")], s2)
       | .ret text sp call =>
           let (nid, s1) := addNode s "return" text (some sp) (some text) call
-          let s2 := connectAll s1 curIn nid
-          let s3 := addEdge s2 nid s2.exitId
+          let s2 := connectLabeled s1 curIn nid
+          let s3 := if curIn.isEmpty then s2 else addEdge s2 nid s2.exitId
           ([], s3)
       | .thrw text sp =>
           let (nid, s1) := addNode s "throw" text (some sp) (some text)
-          let s2 := connectAll s1 curIn nid
-          let s3 := addEdge s2 nid s2.exitId (some "throw") "dashed"
+          let s2 := connectLabeled s1 curIn nid
+          let s3 := if curIn.isEmpty then s2 else addEdge s2 nid s2.exitId (some "throw") "dashed"
           ([], s3)
       | .brk text sp =>
           let (nid, s1) := addNode s "process" text (some sp) (some text)
-          ([nid], connectAll s1 curIn nid)
+          let s2 := connectLabeled s1 curIn nid
+          (if curIn.isEmpty then [] else [(nid, some "break", "solid")], s2)
       | .cont text sp =>
           let (nid, s1) := addNode s "process" text (some sp) (some text)
-          let s2 := connectAll s1 curIn nid
-          match loopHead? with
-          | some lh => ([], addEdge s2 nid lh (some "continue") "dashed")
-          | none => ([nid], s2)
+          let s2 := connectLabeled s1 curIn nid
+          if curIn.isEmpty then ([], s2)
+          else match loopHead? with
+            | some lh => ([], addEdge s2 nid lh (some "continue") "dashed")
+            | none => ([(nid, none, "solid")], s2)
       | .ifStmt cond sp thenB elseB =>
           let (cid, s1) := addNode s "decision" (cond ++ "?") (some sp) (some cond)
-          let s2 := connectAll s1 curIn cid
-          let (tExits, s3) :=
-            if thenB.isEmpty then ([cid], s2)
-            else
-              let (te, st') := lowerStmts s2 thenB [cid] loopHead?
-              -- label first edge from cid as true if added
-              (te, st')
-          let (eExits, s4) :=
-            if elseB.isEmpty then ([cid], s3)
-            else lowerStmts s3 elseB [cid] loopHead?
-          (tExits ++ eExits, s4)
+          let s2 := connectLabeled s1 curIn cid
+          if curIn.isEmpty then
+            let (_, s3) := lowerStmts s2 thenB [] loopHead?
+            let (_, s4) := lowerStmts s3 elseB [] loopHead?
+            ([], s4)
+          else
+            let (tExits, s3) :=
+              if thenB.isEmpty then ([(cid, some "true", "solid")], s2)
+              else lowerStmts s2 thenB [(cid, some "true", "solid")] loopHead?
+            let (eExits, s4) :=
+              if elseB.isEmpty then ([(cid, some "false", "solid")], s3)
+              else lowerStmts s3 elseB [(cid, some "false", "solid")] loopHead?
+            (tExits ++ eExits, s4)
       | .switchStmt expr sp cases =>
           let (sid, s1) := addNode s "switch" ("switch " ++ expr) (some sp) (some expr)
-          let s2 := connectAll s1 curIn sid
-          let (allExits, hasDef, s3) := cases.foldl (fun (exAcc, seenDef, st') (lbl, isDef, body) =>
-            let (ce, st'') :=
-              if body.isEmpty then ([sid], st')
-              else lowerStmts st' body [sid] loopHead?
-            let _ := lbl
-            (exAcc ++ ce, seenDef || isDef, st'')) ([], false, s2)
-          (if hasDef then allExits else sid :: allExits, s3)
+          let s2 := connectLabeled s1 curIn sid
+          if curIn.isEmpty then
+            let s3 := cases.foldl (fun st' (_, _, body) => (lowerStmts st' body [] loopHead?).2) s2
+            ([], s3)
+          else
+            let (allExits, hasDef, s3) := cases.foldl (fun (exAcc, seenDef, st') (lbl, isDef, body) =>
+              let caseLbl := if isDef then "default" else lbl
+              let (ce, st'') :=
+                if body.isEmpty then ([(sid, some caseLbl, "solid")], st')
+                else lowerStmts st' body [(sid, some caseLbl, "solid")] loopHead?
+              (exAcc ++ ce, seenDef || isDef, st'')) ([], false, s2)
+            (if hasDef then allExits else (sid, some "default", "solid") :: allExits, s3)
       | .loopStmt header sp body =>
           let (lid, s1) := addNode s "loop" header (some sp) (some header)
-          let s2 := connectAll s1 curIn lid
-          let (bExits, s3) := lowerStmts s2 body [lid] (some lid)
-          let s4 := connectAll s3 bExits lid (some "next") "dashed"
-          ([lid], s4)
+          let s2 := connectLabeled s1 curIn lid
+          if curIn.isEmpty then
+            let (_, s3) := lowerStmts s2 body [] (some lid)
+            ([], s3)
+          else
+            let (bExits, s3) := lowerStmts s2 body [(lid, some "loop", "solid")] (some lid)
+            let s4 := bExits.foldl (fun acc (fid, _, _) => addEdge acc fid lid (some "next") "dashed") s3
+            ([(lid, some "done", "solid")], s4)
       | .tryStmt sp tryB catchLbl catchSp catchB finSp finB =>
           let (tid, s1) := addNode s "try" "try" (some sp)
-          let s2 := connectAll s1 curIn tid
-          let (tryExits, s3) := lowerStmts s2 tryB [tid] loopHead?
-          let (catchExits, s4) :=
-            if catchB.isEmpty && catchLbl.isNone then ([], s3)
-            else
-              let (cid, st1) := addNode s3 "catch" (catchLbl.getD "catch") catchSp
-              let st2 := addEdge st1 tid cid (some "error") "dashed"
-              lowerStmts st2 catchB [cid] loopHead?
-          let combined := tryExits ++ catchExits
-          if finB.isEmpty then (combined, s4)
+          let s2 := connectLabeled s1 curIn tid
+          if curIn.isEmpty then
+            let (_, s3) := lowerStmts s2 tryB [] loopHead?
+            let (_, s4) := lowerStmts s3 catchB [] loopHead?
+            let (_, s5) := lowerStmts s4 finB [] loopHead?
+            ([], s5)
           else
-            let (fid, st1) := addNode s4 "finally" "finally" finSp
-            let st2 := connectAll st1 combined fid
-            lowerStmts st2 finB [fid] loopHead?) (incoming, st)
+            let (tryExits, s3) := lowerStmts s2 tryB [(tid, none, "solid")] loopHead?
+            let (catchExits, s4) :=
+              if catchB.isEmpty && catchLbl.isNone then ([], s3)
+              else
+                let (cid, st1) := addNode s3 "catch" (catchLbl.getD "catch") catchSp
+                let st2 := addEdge st1 tid cid (some "error") "dashed"
+                lowerStmts st2 catchB [(cid, none, "solid")] loopHead?
+            let combined := tryExits ++ catchExits
+            if finB.isEmpty then (combined, s4)
+            else
+              let (fid, st1) := addNode s4 "finally" "finally" finSp
+              -- `finally` always executes even when all `try`/`catch` branches return or throw
+              let finIncoming := if combined.isEmpty then [(tid, some "finally", "dashed")] else combined
+              let st2 := connectLabeled st1 finIncoming fid
+              let (finExits, st3) := lowerStmts st2 finB [(fid, none, "solid")] loopHead?
+              (if combined.isEmpty then [] else finExits, st3)) (incoming, st)
 
 /-- Build a complete deterministic `CfgGraph` from parsed `GenericStmt`s. -/
 def buildGenericCfg (symbolId qualifiedName : String) (parameters : List String)
@@ -463,10 +495,10 @@ def buildGenericCfg (symbolId qualifiedName : String) (parameters : List String)
   let exitId := "cfg:" ++ fnv1a64Hex (symbolId ++ ":exit")
   let initSt : CfgBuilderState := { symbolId, exitId }
   let (entryId, st1) := addNode initSt "entry" ("Start " ++ qualifiedName ++ paramSig) (some span)
-  let (dangling, st2) := lowerStmts st1 statements [entryId] none
+  let (dangling, st2) := lowerStmts st1 statements [(entryId, none, "solid")] none
   let exitNode : CfgNode := { id := exitId, kind := "exit", label := "End", span := some span }
   let st3 := { st2 with nodes := st2.nodes.push exitNode }
-  let st4 := connectAll st3 dangling exitId
+  let st4 := connectLabeled st3 dangling exitId
   { entryNodeId := entryId, exitNodeId := exitId, nodes := st4.nodes.toList, edges := st4.edges.toList }
 
 end Flowshot.Codeflow.Cfg

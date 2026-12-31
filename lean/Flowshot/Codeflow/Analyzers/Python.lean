@@ -15,8 +15,32 @@ private def lineIndent (ln : String) : Nat :=
 private def stripPyComment (ln : String) : String :=
   (ln.splitOn "#").headD ln |>.trimAscii.toString
 
+private def pyControlKeywords : List String :=
+  ["if", "elif", "else", "for", "while", "try", "except", "finally", "match", "case", "return", "raise", "with", "async", "def", "class", "assert", "yield", "pass", "break", "continue"]
+
+private def extractPyCall (line : String) (symMap : Std.HashMap String (String × String)) : Option SimpleCallRef :=
+  Id.run do
+    let chars := line.toList.toArray
+    let n := chars.size
+    let mut i : Nat := 0
+    while i < n do
+      let c := chars[i]!
+      if c.isAlpha || c == '_' then
+        let start := i
+        while i < n && (chars[i]!.isAlpha || chars[i]!.isDigit || chars[i]! == '_') do i := i + 1
+        let name := String.ofList ((chars.extract start i).toList)
+        let mut j := i
+        while j < n && chars[j]! == ' ' do j := j + 1
+        if j < n && chars[j]! == '(' && !pyControlKeywords.contains name then
+          let sid := (symMap.get? name).map (·.1)
+          return some { symbolId := sid, name }
+      else
+        i := i + 1
+    return none
+
 private def parsePyIndentBlock (filePath : String) (lines : Array String)
-    (startIdx endIdx : Nat) (baseIndent : Nat) (fuel : Nat := 32) : List GenericStmt :=
+    (startIdx endIdx : Nat) (baseIndent : Nat) (symMap : Std.HashMap String (String × String))
+    (fuel : Nat := 32) : List GenericStmt :=
   match fuel with
   | 0 => []
   | fuel' + 1 => Id.run do
@@ -37,34 +61,103 @@ private def parsePyIndentBlock (filePath : String) (lines : Array String)
             if !tr.isEmpty && lineIndent lines[j]! <= hdrInd then break
             j := j + 1
           return j
-      if trimmed.startsWith "if " || trimmed.startsWith "elif " then
+      if trimmed.startsWith "if " then
         let bEnd := findBlockEnd i ind
-        let cond := ((trimmed.drop (if trimmed.startsWith "elif " then 5 else 3)).toString.splitOn ":").headD "" |>.trimAscii.toString
-        let thenB := parsePyIndentBlock filePath lines (i + 1) bEnd (ind + 1) fuel'
-        stmts := stmts.push (.ifStmt (if cond.isEmpty then "cond" else cond) sp thenB [])
+        let cond := ((trimmed.drop 3).toString.splitOn ":").headD "" |>.trimAscii.toString
+        let thenB := parsePyIndentBlock filePath lines (i + 1) bEnd (ind + 1) symMap fuel'
+        let mut cur := bEnd
+        let mut elseB : List GenericStmt := []
+        while cur < endIdx do
+          let nt := stripPyComment lines[cur]!
+          if nt.isEmpty then cur := cur + 1; continue
+          if lineIndent lines[cur]! != ind then break
+          if nt.startsWith "elif " then
+            let ebEnd := findBlockEnd cur ind
+            let eCond := ((nt.drop 5).toString.splitOn ":").headD "" |>.trimAscii.toString
+            let eSp : SourceSpan := { file := filePath, startLine := cur + 1, startCol := ind + 1, endLine := ebEnd, endCol := 1 }
+            let eBody := parsePyIndentBlock filePath lines (cur + 1) ebEnd (ind + 1) symMap fuel'
+            elseB := elseB ++ [.ifStmt (if eCond.isEmpty then "elif" else eCond) eSp eBody []]
+            cur := max (cur + 1) ebEnd
+          else if nt.startsWith "else:" then
+            let ebEnd := findBlockEnd cur ind
+            elseB := elseB ++ parsePyIndentBlock filePath lines (cur + 1) ebEnd (ind + 1) symMap fuel'
+            cur := max (cur + 1) ebEnd
+            break
+          else break
+        stmts := stmts.push (.ifStmt (if cond.isEmpty then "cond" else cond) sp thenB elseB)
+        i := max (i + 1) cur
+      else if trimmed.startsWith "match " then
+        let bEnd := findBlockEnd i ind
+        let expr := ((trimmed.drop 6).toString.splitOn ":").headD "" |>.trimAscii.toString
+        let mut cases : Array (String × Bool × List GenericStmt) := #[]
+        let mut cur := i + 1
+        while cur < bEnd do
+          let ct := stripPyComment lines[cur]!
+          if ct.isEmpty then cur := cur + 1; continue
+          let cInd := lineIndent lines[cur]!
+          if ct.startsWith "case " then
+            let cbEnd := findBlockEnd cur cInd
+            let lbl := ((ct.drop 5).toString.splitOn ":").headD "" |>.trimAscii.toString
+            let isDef := lbl == "_"
+            let cBody := parsePyIndentBlock filePath lines (cur + 1) cbEnd (cInd + 1) symMap fuel'
+            cases := cases.push (if lbl.isEmpty then "case" else lbl, isDef, cBody)
+            cur := max (cur + 1) cbEnd
+          else cur := cur + 1
+        stmts := stmts.push (.switchStmt (if expr.isEmpty then "match" else expr) sp cases.toList)
         i := max (i + 1) bEnd
       else if trimmed.startsWith "for " || trimmed.startsWith "async for " || trimmed.startsWith "while " then
         let bEnd := findBlockEnd i ind
         let hdr := (trimmed.splitOn ":").headD trimmed |>.trimAscii.toString
-        let body := parsePyIndentBlock filePath lines (i + 1) bEnd (ind + 1) fuel'
+        let body := parsePyIndentBlock filePath lines (i + 1) bEnd (ind + 1) symMap fuel'
         stmts := stmts.push (.loopStmt hdr sp body)
         i := max (i + 1) bEnd
       else if trimmed.startsWith "try:" then
         let bEnd := findBlockEnd i ind
-        let body := parsePyIndentBlock filePath lines (i + 1) bEnd (ind + 1) fuel'
-        stmts := stmts.push (.tryStmt sp body none none [] none [])
-        i := max (i + 1) bEnd
+        let body := parsePyIndentBlock filePath lines (i + 1) bEnd (ind + 1) symMap fuel'
+        let mut cur := bEnd
+        let mut catchLbl : Option String := none
+        let mut catchSp : Option SourceSpan := none
+        let mut catchBody : List GenericStmt := []
+        let mut finSp : Option SourceSpan := none
+        let mut finBody : List GenericStmt := []
+        while cur < endIdx do
+          let nt := stripPyComment lines[cur]!
+          if nt.isEmpty then cur := cur + 1; continue
+          if lineIndent lines[cur]! != ind then break
+          if nt.startsWith "except" then
+            let cbEnd := findBlockEnd cur ind
+            catchLbl := some ((nt.splitOn ":").headD "except" |>.trimAscii.toString)
+            catchSp := some { file := filePath, startLine := cur + 1, startCol := ind + 1, endLine := cbEnd, endCol := 1 }
+            catchBody := catchBody ++ parsePyIndentBlock filePath lines (cur + 1) cbEnd (ind + 1) symMap fuel'
+            cur := max (cur + 1) cbEnd
+          else if nt.startsWith "finally:" then
+            let fbEnd := findBlockEnd cur ind
+            finSp := some { file := filePath, startLine := cur + 1, startCol := ind + 1, endLine := fbEnd, endCol := 1 }
+            finBody := parsePyIndentBlock filePath lines (cur + 1) fbEnd (ind + 1) symMap fuel'
+            cur := max (cur + 1) fbEnd
+            break
+          else break
+        stmts := stmts.push (.tryStmt sp body catchLbl catchSp catchBody finSp finBody)
+        i := max (i + 1) cur
       else if trimmed.startsWith "return" then
-        stmts := stmts.push (.ret trimmed sp none)
+        stmts := stmts.push (.ret trimmed sp (extractPyCall ((trimmed.drop 6).toString) symMap))
         i := i + 1
       else if trimmed.startsWith "raise" then
         stmts := stmts.push (.thrw trimmed sp)
         i := i + 1
       else
         let isAw := (trimmed.splitOn "await ").length > 1
-        stmts := stmts.push (.simple trimmed sp none isAw)
+        stmts := stmts.push (.simple trimmed sp (extractPyCall trimmed symMap) isAw)
         i := i + 1
     return stmts.toList
+
+private structure PyFnDraft where
+  sym : SymbolNode
+  filePath : String
+  lines : Array String
+  bodyStart : Nat
+  bodyEnd : Nat
+  bodyIndent : Nat
 
 /-- Deterministic Lean 4 analyzer for Python (`.py`). -/
 def analyzePythonFiles (files : List VirtualFile) : LanguageAnalysisResult :=
@@ -81,7 +174,9 @@ def analyzePythonFiles (files : List VirtualFile) : LanguageAnalysisResult :=
     let mut modules : Array ModuleNode := #[]
     let mut modEdges : Array ModuleEdge := #[]
     let mut edgeDedup : Std.HashSet String := {}
-    let mut symbols : Array SymbolNode := #[]
+    let mut staticSymbols : Array SymbolNode := #[]
+    let mut fnDrafts : Array PyFnDraft := #[]
+    let mut fnByName : Std.HashMap String (String × String) := {}
 
     for f in sorted do
       let filePath := f.path
@@ -128,7 +223,7 @@ def analyzePythonFiles (files : List VirtualFile) : LanguageAnalysisResult :=
             let (cid, s') := allocUniqueId seenIds (makeSymbolId filePath cname)
             seenIds := s'
             let exp := !cname.startsWith "_"
-            symbols := symbols.push {
+            staticSymbols := staticSymbols.push {
               id := cid, moduleId, name := cname, qualifiedName := cname, kind := "class",
               exported := exp, isDefaultExport := false, isAsync := false,
               parentSymbolId := none, parameters := [], returnType := none,
@@ -161,14 +256,14 @@ def analyzePythonFiles (files : List VirtualFile) : LanguageAnalysisResult :=
             seenIds := s'
             let exp := !fname.startsWith "_"
             let fnSpan : SourceSpan := { file := filePath, startLine := i + 1, startCol := ind + 1, endLine := max (i + 1) bEnd, endCol := 1 }
-            let stmts := parsePyIndentBlock filePath lines (i + 1) bEnd (ind + 1)
-            let cfg := buildGenericCfg sid qual params stmts fnSpan
-            symbols := symbols.push {
+            let baseSym : SymbolNode := {
               id := sid, moduleId, name := fname, qualifiedName := qual, kind,
               exported := exp, isDefaultExport := false, isAsync,
               parentSymbolId := parentId, parameters := params, returnType := none,
-              span := fnSpan, hasControlFlow := true, cfg := some cfg
+              span := fnSpan, hasControlFlow := true, cfg := none
             }
+            if !fnByName.contains fname then fnByName := fnByName.insert fname (sid, moduleId)
+            fnDrafts := fnDrafts.push { sym := baseSym, filePath, lines, bodyStart := i + 1, bodyEnd := bEnd, bodyIndent := ind + 1 }
             symIds := symIds.push sid
             if exp && parentId.isNone then
               exports := exports.push { name := fname, localName := qual, symbolId := some sid, kind := "named", fromSpecifier := none, span := fnSpan }
@@ -182,11 +277,34 @@ def analyzePythonFiles (files : List VirtualFile) : LanguageAnalysisResult :=
         symbolIds := symIds.toList
       }
 
+    let mut symbols := staticSymbols
+    let mut callEdges : Array CallEdge := #[]
+    let mut callDedup : Std.HashSet String := {}
+    for d in fnDrafts do
+      let stmts := parsePyIndentBlock d.filePath d.lines d.bodyStart d.bodyEnd d.bodyIndent fnByName
+      let cfg := buildGenericCfg d.sym.id d.sym.qualifiedName d.sym.parameters stmts d.sym.span
+      for lnIdx in [d.bodyStart:min d.bodyEnd d.lines.size] do
+        let trimmed := stripPyComment d.lines[lnIdx]!
+        if let some cref := extractPyCall trimmed fnByName then
+          if let some (tid, tmod) := fnByName.get? cref.name then
+            if tid != d.sym.id then
+              let eid := makeCallEdgeId d.sym.id tid (lnIdx + 1) cref.name
+              if !callDedup.contains eid then
+                callDedup := callDedup.insert eid
+                callEdges := callEdges.push {
+                  id := eid, fromSymbolId := d.sym.id, toSymbolId := tid,
+                  fromModuleId := d.sym.moduleId, toModuleId := tmod,
+                  callSiteName := cref.name, isCrossFile := tmod != d.sym.moduleId,
+                  isAsync := (trimmed.splitOn "await ").length > 1, line := lnIdx + 1
+                }
+      symbols := symbols.push { d.sym with cfg := some cfg }
+
     return {
       languages := ["python"]
       modules := modules.toList
       moduleEdges := modEdges.toList
       symbols := symbols.toList
+      callEdges := callEdges.toList
     }
 
 end Flowshot.Codeflow.Analyzers.Python

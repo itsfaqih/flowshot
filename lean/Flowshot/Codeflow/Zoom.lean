@@ -3,12 +3,14 @@ import Std.Data.HashMap
 import Std.Data.HashSet
 import Flowshot.Codeflow
 import Flowshot.Codeflow.Types
+import Flowshot.Codeflow.FlowDiscovery
 
 namespace Flowshot.Codeflow.Zoom
 
 open Lean (Json ToJson toJson)
 open Flowshot.Codeflow (fnv1a64Hex)
 open Flowshot.Codeflow.Types
+open Flowshot.Codeflow.FlowDiscovery
 
 structure ZoomTarget where
   level : Nat
@@ -391,9 +393,52 @@ private def renderDataAtLevel (ir : CodeflowIR) (level : Nat) (rawFocus : Option
       defaultZoomInTarget := nodes.head?.bind (·.drillTarget), focusSpan := none,
       digest := computeViewDigest "data" level rawFocus nodes edges }
 
+private def renderAlgorithmAtLevel (ir : CodeflowIR) (level : Nat) (rawFocus : Option String) : ZoomView :=
+  let maxDepth := if level == 0 then 2 else if level == 1 then 4 else 6
+  let maxNodes := if level == 0 then 80 else if level == 1 then 160 else 260
+  let report := discoverCodeFlows ir { focusSymbol? := rawFocus, maxCallDepth := maxDepth, maxNodes }
+  let glyphOf (k : String) : String :=
+    match k with
+    | "entry" | "exit" | "return" => "stadium"
+    | "decision" | "switch" => "diamond"
+    | "loop" => "hexagon"
+    | "call" | "await" => "subroutine"
+    | _ => "rectangle"
+  let nodes := report.graph.nodes.map fun n =>
+    let mid := toMermaidNodeId "alg" n.id
+    { id := n.id, mermaidId := mid, label := n.label,
+      subtitle := s!"{n.qualifiedName} · {n.file}:{n.line} · {n.kind}",
+      kind := n.kind, glyph := glyphOf n.kind,
+      styleClass := if n.kind == "decision" || n.kind == "switch" then "cfgDecision"
+                    else if n.kind == "throw" || n.kind == "catch" then "cfgError"
+                    else if n.kind == "entry" || n.kind == "exit" || n.kind == "return" then "cfgTerminal"
+                    else "cfgNode",
+      groupId := some n.symbolId,
+      drillTarget := n.calleeSymbolId.map fun cid => { level := 2, focusId := some cid, label := n.label },
+      span := some { file := n.file, startLine := n.line, startCol := 1, endLine := n.line, endCol := 1 },
+      detail := n.detail }
+  let midById : Std.HashMap String String := nodes.foldl (fun acc n => acc.insert n.id n.mermaidId) {}
+  let edges := report.graph.edges.filterMap fun e =>
+    match midById.get? e.fromId, midById.get? e.toId with
+    | some fm, some tm =>
+        some { id := e.id, fromId := e.fromId, toId := e.toId,
+               fromMermaidId := fm, toMermaidId := tm,
+               label := if e.label.isEmpty || (e.label == "next" && e.kind == "step") then none else some e.label,
+               style := e.style }
+    | _, _ => none
+  { level, focusId := rawFocus,
+    title := ir.projectName ++ " — Algorithm Flow Graph" ++ (match rawFocus with | some f => " (" ++ f ++ ")" | none => ""),
+    subtitle := s!"{nodes.length} nodes · {edges.length} edges · {report.stateMachines.length} state machines · {report.deadBlocks.length} dead blocks",
+    groups := [], nodes, edges,
+    breadcrumbs := [{ level := 0, focusId := none, label := ir.projectName ++ " (Algorithm)" }],
+    parentTarget := if rawFocus.isSome then some { level := 0, focusId := none, label := ir.projectName ++ " (Algorithm)" } else none,
+    defaultZoomInTarget := nodes.findSome? (·.drillTarget), focusSpan := none,
+    digest := computeViewDigest "algorithm" level rawFocus nodes edges }
+
 def renderAtLevel (ir : CodeflowIR) (level : Nat) (focusId : Option String) (mode : String := "code") : ZoomView :=
   if mode == "components" then renderComponentsAtLevel ir level focusId
   else if mode == "data" then renderDataAtLevel ir level focusId
+  else if mode == "algorithm" || mode == "flows" then renderAlgorithmAtLevel ir level focusId
   else renderCodeAtLevel ir level focusId
 
 private def escapeMermaidLabel (raw : String) : String :=
@@ -420,14 +465,20 @@ private def formatMermaidEdge (e : ZoomViewEdge) : String :=
 def emitMermaid (ir : CodeflowIR) (level : Nat) (focusId : Option String) (mode : String := "code") :
     EmittedMermaid :=
   let view := renderAtLevel ir level focusId mode
-  let dir := if mode == "code" && level == 2 then "TD" else "LR"
-  let header := s!"flowchart {dir}"
-  let nodeLines :=
-    if view.nodes.isEmpty then ["  empty[\"No nodes at this level\"]"]
-    else view.nodes.map formatMermaidNode
-  let edgeLines := view.edges.map formatMermaidEdge
-  let code := String.intercalate "\n" ([header] ++ nodeLines ++ edgeLines)
-  { code, view }
+  if mode == "algorithm" || mode == "flows" then
+    let maxDepth := if level == 0 then 2 else if level == 1 then 4 else 6
+    let maxNodes := if level == 0 then 80 else if level == 1 then 160 else 260
+    let report := discoverCodeFlows ir { focusSymbol? := focusId, maxCallDepth := maxDepth, maxNodes }
+    { code := emitAlgorithmMermaid report maxNodes, view }
+  else
+    let dir := if mode == "code" && level == 2 then "TD" else "LR"
+    let header := s!"flowchart {dir}"
+    let nodeLines :=
+      if view.nodes.isEmpty then ["  empty[\"No nodes at this level\"]"]
+      else view.nodes.map formatMermaidNode
+    let edgeLines := view.edges.map formatMermaidEdge
+    let code := String.intercalate "\n" ([header] ++ nodeLines ++ edgeLines)
+    { code, view }
 
 theorem emitMermaid_deterministic {ir₁ ir₂ : CodeflowIR} {l₁ l₂ : Nat} {f₁ f₂ : Option String} {m₁ m₂ : String}
     (hir : ir₁ = ir₂) (hl : l₁ = l₂) (hf : f₁ = f₂) (hm : m₁ = m₂) :

@@ -9,6 +9,7 @@ import Flowshot.Inventory
 import Flowshot.Codeflow
 import Flowshot.Codeflow.Types
 import Flowshot.Codeflow.Analyze
+import Flowshot.Codeflow.FlowDiscovery
 import Flowshot.Protocol
 import Flowshot.Trace
 import Flowshot.Runtime.Driver
@@ -25,6 +26,7 @@ open Flowshot.Inventory
 open Flowshot.Codeflow
 open Flowshot.Codeflow.Types
 open Flowshot.Codeflow.Analyze
+open Flowshot.Codeflow.FlowDiscovery
 open Flowshot.Protocol
 open Flowshot.Trace
 open Flowshot.Runtime.Driver
@@ -596,5 +598,128 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
     orphanComponents
     codeDigest
   }
+
+/-- Explore a source repository statically (`--platform code`) using `Flowshot.Codeflow.FlowDiscovery`:
+    automatically discovers the stitched inter-procedural algorithm graph, finite state machines,
+    execution paths, error paths, and dead blocks, and persists standard `manifest.json`,
+    `qa-report.json`, `code-graph.json`, `algorithm-graph.json`, `algorithm.mmd`, and
+    per-node `screens/<id>.png.txt` cards so `flowshot path`, `flowshot topology`, `flowshot tui`,
+    `flowshot view`, and MCP work seamlessly on static code graphs! -/
+def exploreCodeRepository (sourceDir outDir : System.FilePath) (opts : FlowDiscoveryOptions := {})
+    (quiet : Bool := false) : IO (ExploreSummary × CodeflowIR × CodeFlowDiscoveryReport) := do
+  let screensDir := outDir / "screens"
+  IO.FS.createDirAll screensDir
+  let createdAt ← nowIsoUtc
+  let startMonoMs ← IO.monoMsNow
+  let ir ← analyzeDirectory sourceDir [outDir.toString]
+  let (report, states, transitions) := discoverCodeStateGraph ir opts
+  let durationMs := (← IO.monoMsNow) - startMonoMs
+
+  let mut examplesByState : Std.HashMap String (List ExampleRecord) := {}
+  let mut kindByState : Std.HashMap String String := {}
+  let mut patternByState : Std.HashMap String String := {}
+  let mut structByState : Std.HashMap String String := {}
+  let nodeById : Std.HashMap String AlgorithmNode :=
+    report.graph.nodes.foldl (fun m n => m.insert n.id n) {}
+
+  for st in states do
+    let nd? := nodeById.get? st.id
+    let ndKind := (nd?.map (·.kind)).getD "state"
+    examplesByState := addExample examplesByState st.id st.location true
+    kindByState := kindByState.insert st.id (if ndKind == "entry" then "page" else "state")
+    patternByState := patternByState.insert st.id st.location
+    structByState := structByState.insert st.id (fnv1a64Hex (st.id ++ "|" ++ st.location))
+    if let some nd := nd? then
+      let card :=
+        s!"# {nd.qualifiedName} ({nd.kind})\n" ++
+        s!"File: {nd.file}:{nd.line}\n" ++
+        s!"Label: {nd.label}\n" ++
+        (match nd.detail with | some d => s!"Code: {d}\n" | none => "") ++
+        (match nd.calleeSymbolId with | some cid => s!"Callee: {cid}\n" | none => "")
+      IO.FS.writeFile (screensDir / (st.id ++ ".png.txt")) card
+
+  let coverage := auditCoverage [] states transitions (report.graph.nodes.length >= opts.maxNodes)
+  let manifestJson := buildManifestJson sourceDir.toString 1280 800
+    states.length 0 transitions.length createdAt durationMs states transitions
+    examplesByState kindByState patternByState structByState []
+  let deadErrors := report.deadBlocks.map fun d =>
+    s!"dead-block {d.file}:{d.line} ({d.qualifiedName}): unreachable `{d.label}`"
+  let qaJson := buildQaReportJson "code" sourceDir.toString transitions.length
+    states transitions deadErrors coverage
+  IO.FS.writeFile (outDir / "manifest.json") manifestJson.pretty
+  IO.FS.writeFile (outDir / "qa-report.json") qaJson.pretty
+  let algSerialized := if report.graph.nodes.length > 200 then (toJson report).compress else (toJson report).pretty
+  IO.FS.writeFile (outDir / "algorithm-graph.json") algSerialized
+  IO.FS.writeFile (outDir / "algorithm.mmd") (emitAlgorithmMermaid report)
+
+  -- Fast O(V+E) code-graph.json serialization reusing the already-analyzed `ir` and direct
+  -- `AlgorithmNode -> (moduleId, symbolId)` links (avoids duplicate analysis & O(V*E^2) closure).
+  let mut compByMod : Std.HashMap String (List String) := {}
+  for c in ir.components do
+    compByMod := compByMod.insert c.moduleId ((compByMod.getD c.moduleId []) ++ [c.id])
+  let mut linksJson : Array Json := #[]
+  let mut mappedIds : Array String := #[]
+  let mut unmappedIds : Array String := #[]
+  let mut reachedComps : Std.HashSet String := {}
+  for st in states do
+    match nodeById.get? st.id with
+    | some nd =>
+        if nd.moduleId == "mod:root" then
+          unmappedIds := unmappedIds.push st.id
+        else
+          mappedIds := mappedIds.push st.id
+          let cids := compByMod.getD nd.moduleId []
+          for cid in cids do reachedComps := reachedComps.insert cid
+          linksJson := linksJson.push (Json.mkObj [
+            ("stateId", toJson st.id), ("title", toJson st.title), ("location", toJson st.location),
+            ("depth", toJson st.depth), ("matchedTargetIds", toJson ([] : List String)),
+            ("entryModules", toJson [nd.moduleId]), ("reachableModules", toJson [nd.moduleId]),
+            ("entryComponents", toJson cids), ("reachableComponents", toJson cids),
+            ("handlerSymbols", toJson [nd.symbolId]), ("reachableSymbols", toJson [nd.symbolId])
+          ])
+    | none =>
+        unmappedIds := unmappedIds.push st.id
+  let orphanComps := ir.components.filter (fun c => !reachedComps.contains c.id) |>.map (·.id)
+  let codeGraphBundle := Json.mkObj [
+    ("version", toJson (1 : Nat)),
+    ("sourceDir", toJson sourceDir.toString),
+    ("ir", Json.mkObj [
+      ("projectName", toJson ir.projectName),
+      ("languages", toJson ir.languages),
+      ("digest", toJson ir.digest),
+      ("moduleCount", toJson ir.modules.length),
+      ("symbolCount", toJson ir.symbols.length),
+      ("componentCount", toJson ir.components.length),
+      ("callEdgeCount", toJson ir.callEdges.length)
+    ]),
+    ("linkReport", Json.mkObj [
+      ("links", Json.arr linksJson),
+      ("mappedStateIds", toJson mappedIds.toList),
+      ("unmappedStateIds", toJson unmappedIds.toList),
+      ("orphanComponentIds", toJson orphanComps),
+      ("orphanModuleIds", toJson ([] : List String)),
+      ("digest", toJson report.digest)
+    ])
+  ]
+  let cgSerialized := if states.length > 100 then codeGraphBundle.compress else codeGraphBundle.pretty
+  IO.FS.writeFile (outDir / "code-graph.json") cgSerialized
+
+  if !quiet then
+    IO.println s!"codeflow {sourceDir}: {states.length} algorithm nodes, {transitions.length} edges, {report.stateMachines.length} state machines, {report.deadBlocks.length} dead blocks"
+
+  pure ({
+    outDir
+    platform := "code"
+    startTarget := sourceDir.toString
+    discoveredCount := states.length
+    transitionCount := transitions.length
+    stepsExecuted := transitions.length
+    errorCount := report.deadBlocks.length
+    complete := report.deadBlocks.isEmpty && report.graph.nodes.length < opts.maxNodes
+    budgetExhausted := report.graph.nodes.length >= opts.maxNodes
+    mappedScreens := mappedIds.size
+    orphanComponents := orphanComps.length
+    codeDigest := some report.digest
+  }, ir, report)
 
 end Flowshot.Runtime.Explore

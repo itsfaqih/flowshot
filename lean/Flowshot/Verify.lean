@@ -66,6 +66,13 @@ import Flowshot
 #print axioms Flowshot.Codeflow.Types.irToCodeGraph_preserves_component_count
 #print axioms Flowshot.Codeflow.Lexer.lexBraceLanguage_deterministic
 #print axioms Flowshot.Codeflow.Analyze.analyzeFiles_deterministic
+#print axioms Flowshot.Codeflow.FlowDiscovery.deadBlocks_disjoint_reachable
+#print axioms Flowshot.Codeflow.FlowDiscovery.deadBlocks_exact_partition
+#print axioms Flowshot.Codeflow.FlowDiscovery.algorithmToStateGraph_preserves_node_count
+#print axioms Flowshot.Codeflow.FlowDiscovery.algorithmToStateGraph_transitions_sound
+#print axioms Flowshot.Codeflow.FlowDiscovery.discoverStateMachines_deterministic
+#print axioms Flowshot.Codeflow.FlowDiscovery.discoverCodeFlows_deterministic
+#print axioms Flowshot.Codeflow.FlowDiscovery.emitAlgorithmMermaid_deterministic
 #print axioms Flowshot.Codeflow.Zoom.emitMermaid_deterministic
 #print axioms Flowshot.Runtime.Net.wsAcceptKey_deterministic
 #print axioms Flowshot.Runtime.Ansi.parseAnsiScreen_deterministic

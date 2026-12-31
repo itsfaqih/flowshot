@@ -247,11 +247,23 @@ def analyzeJavaFiles (files : List VirtualFile) : LanguageAnalysisResult :=
                       callSiteName := tk.value, isCrossFile := tmod != pf.moduleId,
                       isAsync := false, line := tk.line
                     }
+          let resolveJavaCall : Array SourceToken → Nat → Nat → ResolvedBraceCall := fun toks s e =>
+            Id.run do
+              let bnd := min e toks.size
+              let mut best : Option SimpleCallRef := none
+              for k in [s:bnd] do
+                let tk := toks[k]!
+                if tk.kind == .ident && !javaControlKeywords.contains tk.value && k + 1 < bnd && toks[k + 1]!.value == "(" then
+                  let ownHit := d.ownerType.bind (fun ot => pf.typeMethods.get? ot |>.bind (·.get? tk.value))
+                  let target? := match ownHit with | some mid => some (mid, pf.moduleId) | none => methodGlobal.get? tk.value
+                  if best.isNone then
+                    best := some { symbolId := target?.map (·.1), name := tk.value }
+              return { call := best, isAwait := false }
           let stmts := parseBraceStatements pf.tokens d.bodyStart d.bodyEnd {
             filePath := pf.path, switchKeywords := ["switch"], loopKeywords := ["for", "while"],
             tryKeywords := ["try"], catchKeywords := ["catch"], throwKeywords := ["throw"],
             awaitKeywords := [], allowBracelessControl := true,
-            resolveCall := fun _ _ _ => { call := none, isAwait := false }
+            resolveCall := resolveJavaCall
           }
           let cfg := buildGenericCfg d.id d.qualifiedName d.parameters stmts d.span
           symbols := symbols.push {
@@ -580,11 +592,25 @@ def analyzeKotlinFiles (files : List VirtualFile) : LanguageAnalysisResult :=
                       callSiteName := tk.value, isCrossFile := tmod != pf.moduleId,
                       isAsync := d.isAsync, line := tk.line
                     }
+          let resolveKotlinCall : Array SourceToken → Nat → Nat → ResolvedBraceCall := fun toks s e =>
+            Id.run do
+              let bnd := min e toks.size
+              let mut best : Option SimpleCallRef := none
+              let mut hasAwait := false
+              for k in [s:bnd] do
+                let tk := toks[k]!
+                if tk.kind == .ident && tk.value == "await" then hasAwait := true
+                else if tk.kind == .ident && k + 1 < bnd && toks[k + 1]!.value == "(" then
+                  let ownHit := d.ownerType.bind (fun ot => pf.typeMethods.get? ot |>.bind (·.get? tk.value))
+                  let target? := match ownHit with | some mid => some (mid, pf.moduleId) | none => fnGlobal.get? tk.value
+                  if best.isNone then
+                    best := some { symbolId := target?.map (·.1), name := tk.value }
+              return { call := best, isAwait := hasAwait }
           let stmts := parseBraceStatements pf.tokens d.bodyStart d.bodyEnd {
             filePath := pf.path, switchKeywords := ["when"], loopKeywords := ["for", "while"],
             tryKeywords := ["try"], catchKeywords := ["catch"], throwKeywords := ["throw"],
             awaitKeywords := ["await"], allowBracelessControl := true,
-            resolveCall := fun _ _ _ => { call := none, isAwait := false }
+            resolveCall := resolveKotlinCall
           }
           let cfg := buildGenericCfg d.id d.qualifiedName d.parameters stmts d.span
           symbols := symbols.push {
@@ -936,11 +962,25 @@ def analyzeSwiftFiles (files : List VirtualFile) : LanguageAnalysisResult :=
                       callSiteName := tk.value, isCrossFile := tmod != pf.moduleId,
                       isAsync := isAw, line := tk.line
                     }
+          let resolveSwiftCall : Array SourceToken → Nat → Nat → ResolvedBraceCall := fun toks s e =>
+            Id.run do
+              let bnd := min e toks.size
+              let mut best : Option SimpleCallRef := none
+              let mut hasAwait := false
+              for k in [s:bnd] do
+                let tk := toks[k]!
+                if tk.kind == .ident && tk.value == "await" then hasAwait := true
+                else if tk.kind == .ident && k + 1 < bnd && toks[k + 1]!.value == "(" then
+                  let ownHit := d.ownerType.bind (fun ot => pf.typeMethods.get? ot |>.bind (·.get? tk.value))
+                  let target? := match ownHit with | some mid => some (mid, pf.moduleId) | none => symGlobal.get? tk.value
+                  if best.isNone then
+                    best := some { symbolId := target?.map (·.1), name := tk.value }
+              return { call := best, isAwait := hasAwait }
           let stmts := parseBraceStatements pf.tokens d.bodyStart d.bodyEnd {
             filePath := pf.path, switchKeywords := ["switch"], loopKeywords := ["for", "while", "repeat"],
             tryKeywords := ["do"], catchKeywords := ["catch"], throwKeywords := ["throw"],
             awaitKeywords := ["await"], guardKeyword := some "guard", allowBracelessControl := false,
-            resolveCall := fun _ _ _ => { call := none, isAwait := false }
+            resolveCall := resolveSwiftCall
           }
           let cfg := buildGenericCfg d.id d.qualifiedName d.parameters stmts d.span
           symbols := symbols.push {

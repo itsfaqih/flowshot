@@ -3,6 +3,7 @@ import Flowshot.Graph
 import Flowshot.Inventory
 import Flowshot.Trace
 import Flowshot.Persona
+import Flowshot.Codeflow.FlowDiscovery
 import Flowshot.Codeflow.Zoom
 import Flowshot.Runtime.Fs
 import Flowshot.Runtime.Record
@@ -16,6 +17,7 @@ open Flowshot.Graph
 open Flowshot.Inventory
 open Flowshot.Trace
 open Flowshot.Persona
+open Flowshot.Codeflow.FlowDiscovery
 open Flowshot.Codeflow.Zoom
 open Flowshot.Runtime.Fs
 open Flowshot.Runtime.Record
@@ -42,7 +44,7 @@ private def errToolResult (msg : String) : Json :=
 
 private def readOnlyHttpTools : List String :=
   [ "find_path", "find_all_paths", "find_constrained_path", "analyze_topology"
-  , "list_screens", "get_screen", "get_qa_checklist", "inspect_trace" ]
+  , "list_screens", "get_screen", "get_qa_checklist", "inspect_trace", "discover_code_flows" ]
 
 private def httpForbiddenPathArgs : List String :=
   [ "outputDir", "sourceDir", "traceDir", "baselineTraceDir", "currentTraceDir", "workspaceDir" ]
@@ -74,11 +76,12 @@ private def toolsManifest : Json :=
     mkTool "open_workspace" "Bind an active crawl output directory (and optional source directory) for this MCP session so subsequent path/screen/code tools omit repeated paths and share cached IR."
       [("outputDir", strProp "Crawl/explore output directory"),
        ("sourceDir", strProp "Optional source repository directory")] ["outputDir"],
-    mkTool "explore_app" "Run the Lean 4 verified BFS state-graph explorer across web, electron, desktop (Rune/driver-cmd), mobile, cli, tui, http, ws, or mcp apps, and set the active workspace."
-      [("target", strProp "Start URL, WS URL, CLI/TUI/MCP command, or Rune scene name"),
+    mkTool "explore_app" "Run the Lean 4 verified BFS state-graph explorer across web, electron, desktop (Rune/driver-cmd), mobile, cli, tui, http, ws, mcp, or static code (codeflow algorithm discovery) apps, and set the active workspace."
+      [("target", strProp "Start URL, WS URL, CLI/TUI/MCP command, Rune scene name, or source directory (for platform: code)"),
        ("outputDir", strProp "Output directory (default: flowshot-output)"),
        ("sourceDir", strProp "Optional source directory for static coverage diff & 16-language code linking"),
-       ("platform", strProp "web | electron | desktop | mobile | ios | android | cli | tui | http | ws | mcp"),
+       ("platform", strProp "web | electron | desktop | mobile | ios | android | cli | tui | http | ws | mcp | code"),
+       ("focusSymbol", strProp "Optional focus symbol/function name when platform is code"),
        ("maxDepth", numProp "Max BFS depth (default 2)"),
        ("maxStates", numProp "Max states (default 45)"),
        ("maxSteps", numProp "Max steps (default 80)"),
@@ -140,12 +143,19 @@ private def toolsManifest : Json :=
     mkTool "get_inventory" "Extract static routes, screens, scenes, CLI commands, HTTP/WS endpoints, and MCP tools from a local repository."
       [("sourceDir", strProp "Optional source code directory (defaults to active workspace)"),
        ("platform", strProp "web | electron | mobile | desktop | cli | tui | http | ws | mcp")] [],
-    mkTool "analyze_code" "Deterministically analyze source code across 16 languages (cached per session) and return Mermaid diagram or Codeflow IR."
+    mkTool "analyze_code" "Deterministically analyze source code across 16 languages (cached per session) and return Mermaid diagram (including inter-procedural algorithm mode) or Codeflow IR."
       [("sourceDir", strProp "Optional directory to analyze (defaults to active workspace)"),
-       ("mode", strProp "code | components | data"),
+       ("mode", strProp "code | components | data | algorithm | flows"),
        ("level", numProp "0 | 1 | 2"),
-       ("focusId", strProp "Optional focus node ID"),
+       ("focusId", strProp "Optional focus node ID or symbol name"),
        ("format", strProp "mermaid | ir")] [],
+    mkTool "discover_code_flows" "Automatically discover the complete inter-procedural algorithm graph, static finite state machines (switch/match/reducer/state-setter transitions), end-to-end execution paths, error/throw paths, dead/unreachable CFG blocks, cycle witnesses, and cyclomatic complexity across all 16 languages."
+      [("sourceDir", strProp "Optional source directory to analyze (defaults to active workspace)"),
+       ("focusSymbol", strProp "Optional function/method/class name or file substring to start discovery from"),
+       ("maxCallDepth", numProp "Max inter-procedural call stitching depth (default 6)"),
+       ("maxNodes", numProp "Max algorithm CFG nodes to include (default 300)"),
+       ("maxPaths", numProp "Max execution/error paths to enumerate (default 24)"),
+       ("format", strProp "json | mermaid | both (default json)")] [],
     mkTool "link_code" "Link discovered screens/states to source modules & components across 16 languages and persist code-graph.json."
       [("outputDir", strProp "Optional crawl/explore output directory (defaults to active workspace)"),
        ("sourceDir", strProp "Optional source code directory (defaults to active workspace)")] [],
@@ -447,6 +457,35 @@ private def dispatchToolCall (ctx : EngineContext) (name : String) (args : Json)
         let ir ← getOrAnalyzeIr ctx srcDir
         if fmt == "ir" then pure (okToolResult (toJson ir).pretty)
         else pure (okToolResult (emitMermaid ir level focus? mode).code)
+    | "discover_code_flows" =>
+        let opts : FlowDiscoveryOptions := {
+          focusSymbol? := getOptStr args "focusSymbol"
+          maxCallDepth := (args.getObjVal? "maxCallDepth").bind Json.getNat? |>.toOption |>.getD 6
+          maxNodes := (args.getObjVal? "maxNodes").bind Json.getNat? |>.toOption |>.getD 300
+          maxPaths := (args.getObjVal? "maxPaths").bind Json.getNat? |>.toOption |>.getD 24
+        }
+        let report ←
+          match srcDir? with
+          | some _ => queryCodeFlows ctx srcDir? opts
+          | none =>
+              match ← ctx.activeSourceDir.get with
+              | some _ => queryCodeFlows ctx none opts
+              | none =>
+                  let outDir ← resolveOutDir ctx outDir?
+                  match ← queryCodeFlowsFromOutDir ctx outDir opts with
+                  | some r => pure r
+                  | none => throw (IO.userError "Missing required `sourceDir` (or explore with `--platform code` / `--source` first)")
+        let fmt := (getOptStr args "format").getD "json"
+        if fmt == "mermaid" then
+          pure (okToolResult (emitAlgorithmMermaid report opts.maxNodes))
+        else if fmt == "both" then
+          let combined := Json.mkObj [
+            ("report", toJson report),
+            ("mermaid", toJson (emitAlgorithmMermaid report opts.maxNodes))
+          ]
+          pure (okToolResult combined.pretty)
+        else
+          pure (okToolResult (toJson report).pretty)
     | "get_screen_code" =>
         let outDir ← resolveOutDir ctx outDir?
         let (_, linkRep) ← queryCodeLinks ctx outDir? srcDir? false
@@ -693,7 +732,8 @@ private def dispatchToolCall (ctx : EngineContext) (name : String) (args : Json)
           agentDeviceBin? := getOptStr args "agentDeviceBin",
           driverCmd? := getOptStr args "driverCmd", driverArgs := (getStrArray args "driverArgs").toArray,
           extraArgs := (getStrArray args "extraArgs").toArray, wsMessages := getStrArray args "wsMessages",
-          seedFile? := (getOptStr args "seedFile").map System.FilePath.mk
+          seedFile? := (getOptStr args "seedFile").map System.FilePath.mk,
+          focusSymbol? := getOptStr args "focusSymbol"
         }
         pure (okToolResult (Json.mkObj [
           ("outDir", toJson summary.outDir.toString), ("platform", toJson summary.platform),
