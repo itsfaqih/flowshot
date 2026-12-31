@@ -264,7 +264,7 @@ private def webTargetKinds : List String := ["route", "page", "modal", "state"]
 private def nativeTargetKinds : List String := ["scene", "screen", "modal", "state"]
 private def cliTargetKinds : List String := ["command", "subcommand", "state"]
 private def tuiTargetKinds : List String := ["tui_view", "screen", "state"]
-private def httpTargetKinds : List String := ["endpoint", "route"]
+private def httpTargetKinds : List String := ["endpoint"]
 private def wsTargetKinds : List String := ["ws_event", "endpoint"]
 private def mcpTargetKinds : List String := ["mcp_tool", "mcp_resource", "mcp_prompt"]
 
@@ -274,14 +274,83 @@ private def extractQuotedAfterMarker (content marker : String) : List String :=
     let val := (chunk.splitOn "\"").headD "" |>.trimAscii.toString
     if val.isEmpty || val.length > 80 || val.contains '\n' then none else some val
 
+/-- Extract HTTP endpoints from OpenAPI YAML/JSON specs (`paths:` section). -/
+private def extractOpenApiTargets (rel content : String) : List StaticTarget :=
+  let lowerRel := rel.toLower
+  if !(lowerRel.endsWith "openapi.yaml" || lowerRel.endsWith "openapi.yml" || lowerRel.endsWith "openapi.json" ||
+       hasSubstr lowerRel "openapi") then []
+  else if lowerRel.endsWith ".json" then
+    match Json.parse content with
+    | .ok j =>
+        match j.getObjVal? "paths" with
+        | .ok (.obj pathsObj) =>
+            pathsObj.toList.flatMap fun (pathStr, methodsVal) =>
+              if !pathStr.startsWith "/" then []
+              else match methodsVal with
+                | .obj mObj =>
+                    mObj.toList.filterMap fun (meth, _) =>
+                      let ml := meth.toLower
+                      if ["get", "post", "put", "patch", "delete"].contains ml then
+                        let mu := ml.toUpper
+                        some { id := s!"endpoint:{mu} {pathStr}", kind := "endpoint", pattern := s!"{mu} {pathStr}", sourceFile := rel }
+                      else none
+                | _ => [{ id := s!"endpoint:GET {pathStr}", kind := "endpoint", pattern := s!"GET {pathStr}", sourceFile := rel }]
+        | _ => []
+    | .error _ => []
+  else
+    -- Pure Lean YAML `paths:` scanner (handles standard 2-space indented OpenAPI 3.x YAML)
+    let lines := content.splitOn "\n"
+    let rec walk (inPaths : Bool) (curPath : Option String) (acc : List StaticTarget) : List String → List StaticTarget
+      | [] => acc.reverse
+      | ln :: rest =>
+          let trimmed := ln.trimAscii.toString
+          let indent := (ln.toList.takeWhile (· == ' ')).length
+          if trimmed.isEmpty || trimmed.startsWith "#" then walk inPaths curPath acc rest
+          else if indent == 0 then
+            if trimmed == "paths:" then walk true none acc rest
+            else walk false none acc rest
+          else if !inPaths then walk false none acc rest
+          else if trimmed.startsWith "/" && trimmed.endsWith ":" then
+            let p := (trimmed.dropEnd 1).toString.trimAscii.toString
+            walk true (some p) acc rest
+          else if trimmed.startsWith "\"/" && trimmed.endsWith "\":" then
+            let p := ((trimmed.drop 1).toString.dropEnd 2).toString
+            walk true (some p) acc rest
+          else
+            match curPath with
+            | some p =>
+                let mRaw := (trimmed.splitOn ":").headD "" |>.trimAscii.toString.toLower
+                if ["get", "post", "put", "patch", "delete"].contains mRaw then
+                  let mu := mRaw.toUpper
+                  let t : StaticTarget := { id := s!"endpoint:{mu} {p}", kind := "endpoint", pattern := s!"{mu} {p}", sourceFile := rel }
+                  walk true (some p) (t :: acc) rest
+                else walk true curPath acc rest
+            | none => walk true none acc rest
+    walk false none [] lines
+
 private def extractProtocolTargets (rel content : String) : List StaticTarget :=
-  let httpMarkers := [".get(\"", ".post(\"", ".put(\"", "HandleFunc(\"", "@GetMapping(\"", "#[get(\"", "pathname == \"/api/"]
-  let httpRoutes := httpMarkers.flatMap fun m =>
+  let httpMethodMarkers : List (String × String) := [
+    (".get(\"", "GET"), (".post(\"", "POST"), (".put(\"", "PUT"), (".patch(\"", "PATCH"), (".delete(\"", "DELETE"),
+    (".Get(\"", "GET"), (".Post(\"", "POST"), (".Put(\"", "PUT"), (".Patch(\"", "PATCH"), (".Delete(\"", "DELETE"),
+    ("HandleFunc(\"", "GET"), ("Handle(\"", "GET"),
+    ("@GetMapping(\"", "GET"), ("@PostMapping(\"", "POST"), ("#[get(\"", "GET"), ("#[post(\"", "POST"),
+    ("pathname == \"/api/", "GET")
+  ]
+  let httpRoutes := httpMethodMarkers.flatMap fun (m, defaultMethod) =>
     (extractQuotedAfterMarker content m).filterMap fun r =>
-      let full := if m.endsWith "/api/" then "/api/" ++ r else r
-      if full.startsWith "/" then
-        some { id := "endpoint:GET " ++ full, kind := "endpoint", pattern := "GET " ++ full, sourceFile := rel }
+      let raw := if m.endsWith "/api/" then "/api/" ++ r else r
+      -- Handle Go 1.22+ ServeMux `"GET /path"` or `"POST /path"` patterns
+      let (meth, pathPart) :=
+        match raw.splitOn " " with
+        | [mStr, pStr] =>
+            let mu := mStr.toUpper
+            if ["GET", "POST", "PUT", "PATCH", "DELETE"].contains mu && pStr.startsWith "/" then (mu, pStr)
+            else (defaultMethod, raw)
+        | _ => (defaultMethod, raw)
+      if pathPart.startsWith "/" then
+        some { id := s!"endpoint:{meth} {pathPart}", kind := "endpoint", pattern := s!"{meth} {pathPart}", sourceFile := rel }
       else none
+  let openApiRoutes := extractOpenApiTargets rel content
   let wsMarkers := ["ws.on(\"", "socket.on(\"", "| \"ping\" =>", "| \"topology\" =>"]
   let wsEvents := wsMarkers.take 2 |>.flatMap fun m =>
     (extractQuotedAfterMarker content m).map fun ev =>
@@ -290,7 +359,7 @@ private def extractProtocolTargets (rel content : String) : List StaticTarget :=
   let mcpTools := mcpMarkers.flatMap fun m =>
     (extractQuotedAfterMarker content m).map fun t =>
       { id := "mcp_tool:" ++ t, kind := "mcp_tool", pattern := "mcp:/tool/" ++ t, sourceFile := rel }
-  httpRoutes ++ wsEvents ++ mcpTools
+  httpRoutes ++ openApiRoutes ++ wsEvents ++ mcpTools
 
 /-- Filter auto-extracted static targets to those relevant for the active platform. -/
 def filterInventoryForPlatform (targets : List StaticTarget) (platform : String) : List StaticTarget :=
@@ -427,10 +496,13 @@ def extractStaticInventory (sourceDir : System.FilePath) : IO (List StaticTarget
     | .error _ => pure ()
   let mut filesWithContent : List (String × String) := []
   for rel in relPaths do
+    let lowerRel := rel.toLower
     let needsRead :=
       rel.endsWith "/router.tsx" || rel.endsWith "/router.ts" || rel == "router.tsx" || rel == "router.ts" ||
       rel.endsWith "/scenes.rs" || rel == "scenes.rs" ||
       rel.endsWith "Screen.tsx" || rel.endsWith "Screen.jsx" ||
+      rel.endsWith ".go" ||
+      lowerRel.endsWith "openapi.yaml" || lowerRel.endsWith "openapi.yml" || lowerRel.endsWith "openapi.json" ||
       rel.endsWith "/Mcp.lean" || rel.endsWith "/Server.lean" || rel.endsWith "/mcp.ts" || rel.endsWith "/server.ts" ||
       rel == "index.html" || rel == "landing/index.html"
     let content ←

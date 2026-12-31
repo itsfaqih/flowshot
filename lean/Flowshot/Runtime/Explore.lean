@@ -10,7 +10,9 @@ import Flowshot.Codeflow
 import Flowshot.Codeflow.Types
 import Flowshot.Codeflow.Analyze
 import Flowshot.Protocol
+import Flowshot.Trace
 import Flowshot.Runtime.Driver
+import Flowshot.Runtime.Record
 
 namespace Flowshot.Runtime.Explore
 
@@ -24,7 +26,9 @@ open Flowshot.Codeflow
 open Flowshot.Codeflow.Types
 open Flowshot.Codeflow.Analyze
 open Flowshot.Protocol
+open Flowshot.Trace
 open Flowshot.Runtime.Driver
+open Flowshot.Runtime.Record
 
 structure ExploreOptions where
   outDir : System.FilePath := "flowshot-output"
@@ -72,6 +76,7 @@ private def addExample (mp : Std.HashMap String (List ExampleRecord)) (stateId u
   else mp.insert stateId (existing ++ [ExampleRecord.mk url visited])
 
 private def buildManifestJson (startTarget : String) (viewportW viewportH pagesVisited urlsMatched statesExplored : Nat)
+    (createdAt : String) (durationMs : Nat)
     (discovered : List DiscoveredState) (transitions : List Transition)
     (examplesByState : Std.HashMap String (List ExampleRecord))
     (kindByState : Std.HashMap String String)
@@ -111,13 +116,13 @@ private def buildManifestJson (startTarget : String) (viewportW viewportH pagesV
   Json.mkObj [
     ("version", toJson (2 : Nat)),
     ("startUrl", toJson startTarget),
-    ("createdAt", toJson "1970-01-01T00:00:00.000Z"),
+    ("createdAt", toJson createdAt),
     ("viewport", Json.mkObj [("width", toJson viewportW), ("height", toJson viewportH)]),
     ("stats", Json.mkObj [
       ("pagesVisited", toJson pagesVisited),
       ("urlsMatchedWithoutVisit", toJson urlsMatched),
       ("statesExplored", toJson statesExplored),
-      ("durationMs", toJson (0 : Nat))
+      ("durationMs", toJson durationMs)
     ]),
     ("screens", Json.arr screens.toArray),
     ("errors", Json.arr errObjs.toArray)
@@ -177,6 +182,8 @@ private def slugPrefixPattern (url : String) : Option String :=
 private def runTemplateCrawl (driver : AppDriver) (opts : ExploreOptions) : IO ExploreSummary := do
   let screensDir := opts.outDir / "screens"
   IO.FS.createDirAll screensDir
+  let createdAt ← nowIsoUtc
+  let startMonoMs ← IO.monoMsNow
 
   let mut discovered : Array DiscoveredState := #[]
   let mut transitions : Array Transition := #[]
@@ -338,8 +345,9 @@ private def runTemplateCrawl (driver : AppDriver) (opts : ExploreOptions) : IO E
     | none => pure []
   let budgetExhausted := !queue.isEmpty
   let coverage := auditCoverage targets discList transList budgetExhausted
+  let durationMs := (← IO.monoMsNow) - startMonoMs
   let manifestJson := buildManifestJson driver.startTarget driver.viewportWidth driver.viewportHeight
-    pagesVisited urlsMatched statesExplored discList transList
+    pagesVisited urlsMatched statesExplored createdAt durationMs discList transList
     examplesByState kindByState patternByState structByState errors.toList
   let qaJson := buildQaReportJson driver.platform driver.startTarget stepsExecuted
     discList transList (errors.toList.map fun e => s!"{e.url}: {e.message}") coverage
@@ -392,11 +400,21 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
   let mut structByState : Std.HashMap String String := {}
   let mut titleByState : Std.HashMap String String := {}
   let mut capturedScreens : Std.HashMap String Bool := {}
+  let mut traceSteps : Array StepMarker := #[]
+  let mut traceConsole : Array ConsoleEntry := #[]
+  let mut traceNetwork : Array NetworkEntry := #[]
+  let mut traceMotion : Array MotionSample := #[]
+
+  let createdAt ← nowIsoUtc
+  let startMonoMs ← IO.monoMsNow
 
   try
     driver.reset
     let startSnap ← driver.snapshot
     for e in startSnap.errors do errors := errors.push { url := startSnap.url, message := e }
+    for c in startSnap.consoleEntries do traceConsole := traceConsole.push c
+    for n in startSnap.networkEntries do traceNetwork := traceNetwork.push n
+    for m in startSnap.motionSamples do traceMotion := traceMotion.push m
     let startLoc :=
       if startSnap.httpStatus >= 400 then
         s!"error:http_{startSnap.httpStatus}:{startSnap.location}"
@@ -427,6 +445,8 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
       match cmd with
       | .done _ => break
       | .execute work =>
+          let stepIdx := traceSteps.size
+          let tStepStart := (← IO.monoMsNow) - startMonoMs
           let stepResult? : Except String DriverSnapshot ←
             try
               match driver.runPath with
@@ -443,19 +463,37 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
                     Except.ok <$> driver.snapshot
             catch err =>
               pure (Except.error (toString err))
+          let tStepEnd := (← IO.monoMsNow) - startMonoMs
           match stepResult? with
           | .error msg =>
+              traceSteps := traceSteps.push {
+                stepIndex := stepIdx, action := work.action, label := work.action.name,
+                fromState := work.fromState, toState := "", tStartMs := tStepStart, tEndMs := tStepEnd
+              }
+              traceConsole := traceConsole.push { tMs := tStepEnd, level := "error", text := msg, stepIndex := some stepIdx }
               errors := errors.push { url := driver.startTarget, message := s!"step {work.fromState} --[{work.action.name}]--> {msg}" }
               sess := recordError sess work msg
           | .ok nextSnap =>
+              for c in nextSnap.consoleEntries do traceConsole := traceConsole.push { c with stepIndex := some stepIdx }
+              for n in nextSnap.networkEntries do traceNetwork := traceNetwork.push { n with stepIndex := some stepIdx }
+              for m in nextSnap.motionSamples do traceMotion := traceMotion.push { m with stepIndex := some stepIdx }
               if nextSnap.httpStatus >= 400 then
                 let msg := s!"HTTP {nextSnap.httpStatus}"
+                traceSteps := traceSteps.push {
+                  stepIndex := stepIdx, action := work.action, label := work.action.name,
+                  fromState := work.fromState, toState := s!"error:http_{nextSnap.httpStatus}",
+                  tStartMs := tStepStart, tEndMs := tStepEnd
+                }
                 errors := errors.push { url := nextSnap.url, message := msg }
                 sess := recordError sess work msg
                 continue
               for e in nextSnap.errors do errors := errors.push { url := nextSnap.url, message := e }
               let nextStruct := structureOf nextSnap.tree
               let toId := makeStateId nextSnap.location nextStruct false
+              traceSteps := traceSteps.push {
+                stepIndex := stepIdx, action := work.action, label := work.action.name,
+                fromState := work.fromState, toState := toId, tStartMs := tStepStart, tEndMs := tStepEnd
+              }
               let isNew := !sessionHasState sess toId
               let fromTitle := titleByState.getD work.fromState startSnap.title
               let displayTitle :=
@@ -482,6 +520,7 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
   finally
     driver.close
 
+  let durationMs := (← IO.monoMsNow) - startMonoMs
   let budgetExhausted := sess.budgetExhausted || !sess.queue.isEmpty
   let targets ← match opts.sourceDir with
     | some sd => do
@@ -490,12 +529,28 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
     | none => pure []
   let coverage := auditCoverage targets sess.discovered sess.transitions budgetExhausted
   let manifestJson := buildManifestJson driver.startTarget driver.viewportWidth driver.viewportHeight
-    sess.discovered.length 0 sess.stepsExecuted sess.discovered sess.transitions
+    sess.discovered.length 0 sess.stepsExecuted createdAt durationMs sess.discovered sess.transitions
     examplesByState kindByState patternByState structByState errors.toList
   let qaJson := buildQaReportJson driver.platform driver.startTarget sess.stepsExecuted
     sess.discovered sess.transitions (errors.toList.map fun e => s!"{e.url}: {e.message}") coverage
   IO.FS.writeFile (opts.outDir / "manifest.json") manifestJson.pretty
   IO.FS.writeFile (opts.outDir / "qa-report.json") qaJson.pretty
+
+  -- Passive Causal Trace persisted on every explore_app run (`outDir/trace/`)
+  let passiveId := (fnv1a64Hex (driver.startTarget ++ ":" ++ createdAt) |>.take 10).toString
+  let passiveBase : TraceBundle := {
+    id := passiveId, platform := driver.platform, target := driver.startTarget,
+    createdAt, durationMs, fps := 0,
+    steps := traceSteps.toList,
+    console := attributeConsole traceSteps.toList traceConsole.toList,
+    network := attributeNetwork traceSteps.toList traceNetwork.toList,
+    motion := attributeMotion traceSteps.toList traceMotion.toList
+  }
+  let passiveAnoms := detectTraceAnomalies passiveBase 1500 []
+  let passiveBundle := { passiveBase with anomalies := passiveAnoms }
+  let passiveAudit := auditMotion passiveBundle.motion none
+  let passiveBugs := buildBugBundles passiveBundle (traceSteps.toList.map (·.action)) []
+  saveTraceBundle (opts.outDir / "trace") passiveBundle passiveAudit passiveBugs none
 
   let mut mappedScreens : Nat := 0
   let mut orphanComponents : Nat := 0

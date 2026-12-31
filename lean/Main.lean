@@ -14,10 +14,16 @@ open Flowshot.Codeflow.Types
 open Flowshot.Codeflow.Analyze
 open Flowshot.Codeflow.Zoom
 open Flowshot.Protocol
+open Flowshot.Trace
+open Flowshot.Persona
 open Flowshot.Runtime.Fs
 open Flowshot.Runtime.Net
 open Flowshot.Runtime.Ansi
+open Flowshot.Runtime.Media
+open Flowshot.Runtime.NativeRecorder
 open Flowshot.Runtime.SurfaceDrivers
+open Flowshot.Runtime.Record
+open Flowshot.Runtime.PersonaRunner
 open Flowshot.Runtime.Engine
 open Flowshot.Runtime.Tui
 open Flowshot.Runtime.Server
@@ -303,19 +309,107 @@ private def runSelfTest : IO UInt32 := do
                         { id := "route:/courses", kind := "route", pattern := "/courses", sourceFile := "routes/courses.tsx" } then
     IO.eprintln "self-test failed: /courses/:id falsely matched route:/courses"; return 1
 
-  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (65 theorems, Engine, Pathfind, RFC 6455 WS, ANSI/TUI, CLI/HTTP/MCP, 16 languages)"
+  -- 9. OpenAPI YAML + Go HTTP Inventory & Strict HTTP Platform Filter
+  let apiFiles : List (String × String) :=
+    [ ("contract/openapi.yaml", "openapi: 3.0.3\npaths:\n  /healthz:\n    get:\n      summary: ok\n  /v1/users:\n    post:\n      summary: create\n")
+    , ("apps/api/server.go", "package api\nfunc reg(m *http.ServeMux) { m.HandleFunc(\"GET /v1/courses\", h) }\n")
+    , ("apps/web/src/routes/courses.tsx", "export default function Courses() {}") ]
+  let apiInv := extractStaticInventoryFromFiles apiFiles
+  let httpOnly := filterInventoryForPlatform apiInv "http"
+  if !httpOnly.any (fun t => t.pattern == "GET /healthz") ||
+     !httpOnly.any (fun t => t.pattern == "POST /v1/users") ||
+     !httpOnly.any (fun t => t.pattern == "GET /v1/courses") ||
+     httpOnly.any (fun t => t.kind == "route") then
+    IO.eprintln "self-test failed: OpenAPI/Go HTTP inventory or strict http filter"; return 1
+
+  -- 10. Verified Causal Trace: Secret Redaction, Attribution, Motion Audit, HAR, Bug Bundles & Regression Gate
+  let rawNet : NetworkEntry := {
+    tStartMs := 150, tEndMs := 420, durationMs := 270, method := "POST", url := "http://127.0.0.1:8080/api/save",
+    status := 500, failed := true, errorText := "Internal Server Error",
+    reqHeaders := [("Authorization", "Bearer super-secret-jwt"), ("Content-Type", "application/json")],
+    reqBody := some "{\"email\":\"u@test\",\"password\":\"s3cr3t!\"}"
+  }
+  let redactedNet := redactNetworkEntry rawNet
+  if redactedNet.reqHeaders.lookup "Authorization" != some "[REDACTED]" ||
+     (redactedNet.reqBody.getD "").contains '3' ||
+     (generateCurl rawNet).contains 'j' && (generateCurl rawNet |>.splitOn "super-secret-jwt").length > 1 then
+    IO.eprintln "self-test failed: Trace secret redaction leaked token or password"; return 1
+  let sampleSteps : List StepMarker :=
+    [ { stepIndex := 0, action := { kind := "click", role := "button", name := "Save", target := "button:Save" }, label := "Save", tStartMs := 100, tEndMs := 500 } ]
+  let attrNet := attributeNetwork sampleSteps [rawNet, rawNet, rawNet]
+  if (attrNet.head!.stepIndex) != some 0 then
+    IO.eprintln "self-test failed: causal attribution missed step 0"; return 1
+  let motionSamples : List MotionSample :=
+    [ { tMs := 120, kind := "transition", target := ".drawer", property := "left", durationMs := 300, layoutThrashing := true }
+    , { tMs := 140, kind := "layout_shift", target := ".hero", property := "layout", value := "0.180", layoutThrashing := true }
+    , { tMs := 180, kind := "long_frame", target := "main", property := "main-thread", durationMs := 72 } ]
+  let mAudit := auditMotion motionSamples (some [{ tMs := 120, kind := "transition", target := ".drawer", property := "transform", durationMs := 400 }])
+  if mAudit.passed || mAudit.layoutThrashingCount != 1 || mAudit.layoutShiftCount != 1 ||
+     mAudit.longFrameCount != 1 || mAudit.reducedMotionViolations != 1 then
+    IO.eprintln "self-test failed: Motion & Jank Linter missed issues"; return 1
+  let baseTrace : TraceBundle := { id := "base", platform := "web", target := "http://127.0.0.1:3000" }
+  let curTrace : TraceBundle := {
+    id := "cur", platform := "web", target := "http://127.0.0.1:3000", steps := sampleSteps,
+    console := attributeConsole sampleSteps [{ tMs := 200, level := "error", text := "Uncaught TypeError: null" }],
+    network := attrNet, motion := attributeMotion sampleSteps motionSamples
+  }
+  let curAnoms := detectTraceAnomalies curTrace 1500 ["src/Save.tsx"]
+  let curBundle := { curTrace with anomalies := curAnoms }
+  let bugs := buildBugBundles curBundle (sampleSteps.map (·.action)) ["src/Save.tsx"]
+  let regDiff := diffTracesForRegression baseTrace curBundle
+  if regDiff.passed || regDiff.newConsoleErrors.length != 1 || regDiff.newFailedRequests.length != 3 ||
+     regDiff.duplicateRequests.length != 1 || bugs.isEmpty || (buildHarJson curBundle).compress.isEmpty then
+    IO.eprintln "self-test failed: Trace anomalies, bug bundles, HAR, or regression gate"; return 1
+  if (parseIosLogs "2026-12-31 08:00:00.000 Fault AppCrash: boom").head?.map (·.level) != some "error" ||
+     (parseAndroidLogcat "12-31 08:00:00.123 E/AndroidRuntime(123): Fatal").head?.map (·.level) != some "error" then
+    IO.eprintln "self-test failed: Native iOS/Android log parser"; return 1
+
+  -- 11. Verified Multi-Persona Auth Graph & RBAC Leak Auditor
+  let pAnon : PersonaSpec := {
+    id := "anon", role := "anonymous", authKind := "anonymous",
+    headers := [("Authorization", "Bearer raw-leak"), ("X-Env", "$SAFE_REF")],
+    forbiddenPatterns := ["/admin/*"], allowedPatterns := ["/sign-in"]
+  }
+  let sanitizedP := sanitizePersonaSpec pAnon
+  if sanitizedP.headers.lookup "Authorization" != some "[REDACTED]" then
+    IO.eprintln "self-test failed: PersonaSpec secret sanitization"; return 1
+  let pAdmin : PersonaSpec := { id := "admin", role := "admin", authKind := "storage_state", allowedPatterns := ["/admin/users"] }
+  let rAnon : PersonaGraphSummary := {
+    personaId := "anon", role := "anonymous", authKind := "anonymous", outDir := "anon",
+    discovered := [{ id := "s1", title := "Sign in", location := "/sign-in", depth := 0, replayPath := [] }
+                  ,{ id := "s2", title := "Leak!", location := "/admin/users", depth := 1, replayPath := [] }],
+    transitions := []
+  }
+  let rAdmin : PersonaGraphSummary := {
+    personaId := "admin", role := "admin", authKind := "storage_state", outDir := "admin",
+    discovered := [{ id := "a1", title := "Users", location := "/admin/users", depth := 0, replayPath := [] }],
+    transitions := []
+  }
+  let matrix := auditPersonaAccess [pAnon, pAdmin] [rAnon, rAdmin] "http://127.0.0.1:3000" "web"
+  if matrix.passed || !matrix.findings.any (fun f => f.kind == "forbidden_leak" && f.personaId == "anon") then
+    IO.eprintln "self-test failed: Multi-persona RBAC leak auditor missed forbidden_leak"; return 1
+
+  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (79 theorems, Engine, Pathfind, Trace, Persona/RBAC, RFC 6455 WS, ANSI/TUI, CLI/HTTP/MCP, 16 languages)"
   return 0
 
 private def printUsage : IO Unit := do
   IO.println "flowshot 0.2.0 — Zero-Node Lean 4 Verified Universal Path-Finder & Agent MCP Server"
   IO.println ""
   IO.println "Commands:"
-  IO.println "  flowshot mcp                          Primary Agent MCP stdio JSON-RPC server (16 tools + prompts)"
+  IO.println "  flowshot mcp                          Primary Agent MCP stdio JSON-RPC server (26 tools + 4 prompts)"
   IO.println "  flowshot explore <target> [--platform web|electron|mobile|desktop|cli|tui|http|ws|mcp]"
   IO.println "                            [--source <dir>] [-o <dir>] [--max-depth N] [--max-states N] [--max-steps N]"
   IO.println "                            [--session <name>] [--cdp <ws-url>] [--rune-bin <path>] [--scene <name>]"
   IO.println "                            [--driver-cmd <bin>] [--arg <arg>] [--ws-msg <json>] [--seed <file>]"
   IO.println "  flowshot crawl <url> [options]        Template-deduplicated web crawl"
+  IO.println "  flowshot record <target> [-o <dir>] [--platform web|electron|ios|android|desktop] [--fps N] [--slow-mo 0.25|0.5]"
+  IO.println "                           [--workspace <dir> --from <id> --to <id>] [--playback-rate R] [--reduced-motion]"
+  IO.println "                           [--check-reduced-motion] [--offline] [--mock-abort <pat>] [--baseline <dir>]"
+  IO.println "  flowshot trace [dir] [--section summary|network|console|motion|anomalies|bugs|steps|all] [--failed] [--status S] [--level L] [--step N]"
+  IO.println "  flowshot frames <traceDirOrVideo> [--at <ms> | --start <ms> --end <ms> | --step <n>] [-o <out.png>]"
+  IO.println "  flowshot diff-motion <beforeDir> <afterDir> -o <outDir> [--step <n>]"
+  IO.println "  flowshot assert-trace <baselineDir> <currentDir> [--slow-ms N]"
+  IO.println "  flowshot personas <target> --file <personas.json> [-o <dir>] [--platform web|electron|http] [--source <dir>]"
   IO.println "  flowshot path [dir] --to <state> [--from <state>] [--all] [--must <s...>] [--avoid <s...>] [--avoid-action <kw...>] [--json]"
   IO.println "  flowshot topology [dir] [--start <state>] [--json]"
   IO.println "  flowshot tui [dir]                    Interactive ANSI TUI graph & path-finding explorer"
@@ -526,9 +620,121 @@ def main (args : List String) : IO UInt32 := do
             keepSession := hasFlag rest "--keep-session"
             seedFile? := (parseFlagValue rest "--seed").map System.FilePath.mk
           }
-          IO.println s!"[flowshot 0.2.0 Lean 4 Zero-Node] crawl · {summary.discoveredCount} screens, {summary.stepsExecuted} steps, {summary.errorCount} errors."
+          IO.println s!"[flowshot 0.3.0 Lean 4 Zero-Node] crawl · {summary.discoveredCount} screens, {summary.stepsExecuted} steps, {summary.errorCount} errors."
           IO.println s!"Wrote {summary.outDir}"
           pure 0
+  | "record" :: rest =>
+      let valFlags := ["-o", "--output", "--platform", "--workspace", "--source", "--from", "--to",
+        "--fps", "--slow-mo", "--frames", "--playback-rate", "--settle-ms", "--session", "--cdp",
+        "--ios-udid", "--android-serial", "--rune-bin", "--scene", "--theme", "--size", "--baseline",
+        "--mock-abort"]
+      let pos := positionalArgs rest valFlags
+      let target := pos.headD ""
+      let outDir := System.FilePath.mk ((parseFlagValue rest "-o").orElse (fun _ => parseFlagValue rest "--output") |>.getD "flowshot-trace")
+      let mocks := (parseMultiFlag rest "--mock-abort").map fun pat => ({ urlPattern := pat, abort := true } : MockRouteRule)
+      let (payload, _) ← runRecordFlow ctx {
+        target, outDir
+        workspaceDir? := parseFlagValue rest "--workspace"
+        sourceDir? := parseFlagValue rest "--source"
+        platform := (parseFlagValue rest "--platform").getD "web"
+        fromQ? := parseFlagValue rest "--from"
+        toQ? := parseFlagValue rest "--to"
+        video := !hasFlag rest "--no-video"
+        fps := ((parseFlagValue rest "--fps").bind String.toNat?).getD 30
+        cursor := !hasFlag rest "--no-cursor"
+        slowMo? := parseFlagValue rest "--slow-mo"
+        filmstrip := !hasFlag rest "--no-filmstrip"
+        filmstripFrames := ((parseFlagValue rest "--frames").bind String.toNat?).getD 6
+        har := !hasFlag rest "--no-har"
+        playbackRate? := parseFlagValue rest "--playback-rate"
+        reducedMotion := hasFlag rest "--reduced-motion"
+        checkReducedMotion := hasFlag rest "--check-reduced-motion"
+        offline := hasFlag rest "--offline"
+        mockRoutes := mocks
+        settleMs := ((parseFlagValue rest "--settle-ms").bind String.toNat?).getD 300
+        session? := parseFlagValue rest "--session"
+        cdp? := parseFlagValue rest "--cdp"
+        keepSession := hasFlag rest "--keep-session"
+        iosUdid? := parseFlagValue rest "--ios-udid"
+        androidSerial? := parseFlagValue rest "--android-serial"
+        runeBin? := parseFlagValue rest "--rune-bin"
+        scene? := parseFlagValue rest "--scene"
+        theme := (parseFlagValue rest "--theme").getD "dark"
+        size := (parseFlagValue rest "--size").getD "1280x800"
+        baselineTraceDir? := (parseFlagValue rest "--baseline").map System.FilePath.mk
+      }
+      IO.println payload.pretty
+      pure 0
+  | "trace" :: rest =>
+      let valFlags := ["--section", "--status", "--method", "--url", "--level", "--text", "--step", "--limit"]
+      let pos := positionalArgs rest valFlags
+      let res ← queryTrace ctx {
+        traceDir? := pos.head?
+        sectionName := (parseFlagValue rest "--section").getD "summary"
+        status? := parseFlagValue rest "--status"
+        method? := parseFlagValue rest "--method"
+        url? := parseFlagValue rest "--url"
+        failedOnly := hasFlag rest "--failed"
+        level? := parseFlagValue rest "--level"
+        text? := parseFlagValue rest "--text"
+        stepIndex? := (parseFlagValue rest "--step").bind String.toNat?
+        limit := ((parseFlagValue rest "--limit").bind String.toNat?).getD 100
+      }
+      IO.println res.pretty
+      pure 0
+  | "frames" :: rest =>
+      let valFlags := ["--at", "--start", "--end", "--step", "--frames", "--cols", "-o", "--output"]
+      let pos := positionalArgs rest valFlags
+      match pos.head? with
+      | none => IO.eprintln "Missing required <traceDirOrVideo>"; pure 2
+      | some src =>
+          let extr ← extractTraceFrames (System.FilePath.mk src)
+            ((parseFlagValue rest "-o").orElse (fun _ => parseFlagValue rest "--output") |>.map System.FilePath.mk)
+            ((parseFlagValue rest "--at").bind String.toNat?)
+            ((parseFlagValue rest "--start").bind String.toNat?)
+            ((parseFlagValue rest "--end").bind String.toNat?)
+            ((parseFlagValue rest "--step").bind String.toNat?)
+            ((parseFlagValue rest "--frames").bind String.toNat? |>.getD 6)
+            ((parseFlagValue rest "--cols").bind String.toNat? |>.getD 3)
+          IO.println (Json.mkObj [("imagePath", toJson extr.imagePath.toString), ("mode", toJson extr.mode)]).pretty
+          pure 0
+  | "diff-motion" :: rest =>
+      let valFlags := ["-o", "--output", "--step"]
+      let pos := positionalArgs rest valFlags
+      match pos with
+      | b :: a :: _ =>
+          let outD := System.FilePath.mk ((parseFlagValue rest "-o").orElse (fun _ => parseFlagValue rest "--output") |>.getD "flowshot-motion-diff")
+          let (rep, _) ← compareMotionTraces (System.FilePath.mk b) (System.FilePath.mk a) outD ((parseFlagValue rest "--step").bind String.toNat?)
+          IO.println rep.pretty
+          pure 0
+      | _ => IO.eprintln "Usage: flowshot diff-motion <beforeDir> <afterDir> -o <outDir> [--step N]"; pure 2
+  | "assert-trace" :: rest =>
+      let valFlags := ["--slow-ms"]
+      let pos := positionalArgs rest valFlags
+      match pos with
+      | b :: c :: _ =>
+          let slowMs := ((parseFlagValue rest "--slow-ms").bind String.toNat?).getD 1500
+          let diff ← queryAssertTrace (System.FilePath.mk b) (System.FilePath.mk c) slowMs
+          IO.println (toJson diff).pretty
+          pure (if diff.passed then 0 else 1)
+      | _ => IO.eprintln "Usage: flowshot assert-trace <baselineDir> <currentDir> [--slow-ms N]"; pure 2
+  | "personas" :: rest =>
+      let valFlags := ["--file", "-o", "--output", "--platform", "--source", "--max-depth", "--max-states", "--max-steps", "--cdp"]
+      let pos := positionalArgs rest valFlags
+      match pos.head?, parseFlagValue rest "--file" with
+      | some target, some pf =>
+          let personas ← loadPersonasFile (System.FilePath.mk pf)
+          let outDir := System.FilePath.mk ((parseFlagValue rest "-o").orElse (fun _ => parseFlagValue rest "--output") |>.getD "flowshot-personas")
+          let matrix ← runExplorePersonas ctx target personas outDir
+            ((parseFlagValue rest "--platform").getD "web")
+            ((parseFlagValue rest "--source").map System.FilePath.mk)
+            ((parseFlagValue rest "--max-depth").bind String.toNat? |>.getD 2)
+            ((parseFlagValue rest "--max-states").bind String.toNat? |>.getD 35)
+            ((parseFlagValue rest "--max-steps").bind String.toNat? |>.getD 60)
+            (parseFlagValue rest "--cdp") false
+          IO.println (toJson matrix).pretty
+          pure (if matrix.passed then 0 else 1)
+      | _, _ => IO.eprintln "Usage: flowshot personas <target> --file <personas.json> [-o <dir>] [--platform web|electron|http]"; pure 2
   | ["fingerprint"] =>
       let input ← readAllStdin
       match Json.parse input.trimAscii.toString with

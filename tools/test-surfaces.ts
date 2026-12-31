@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
@@ -50,11 +51,17 @@ const McpPromptsList = z.object({
   }),
 });
 
-const runBin = (args: readonly string[], input?: string): string => {
+const runBin = (
+  args: readonly string[],
+  input?: string,
+  extraEnv?: Record<string, string>,
+): string => {
+  const env = extraEnv === undefined ? process.env : { ...process.env, ...extraEnv };
+
   const res =
     input === undefined
-      ? spawnSync(bin, [...args], { cwd: root, encoding: "utf8" })
-      : spawnSync(bin, [...args], { cwd: root, encoding: "utf8", input });
+      ? spawnSync(bin, [...args], { cwd: root, encoding: "utf8", env })
+      : spawnSync(bin, [...args], { cwd: root, encoding: "utf8", input, env });
 
   if (res.error !== undefined) throw res.error;
 
@@ -66,6 +73,39 @@ const runBin = (args: readonly string[], input?: string): string => {
 
   return res.stdout;
 };
+
+const runBinAsync = (
+  args: readonly string[],
+  input?: string,
+  extraEnv?: Record<string, string>,
+): Promise<string> =>
+  new Promise((done, fail) => {
+    const env = extraEnv === undefined ? process.env : { ...process.env, ...extraEnv };
+    const child = spawn(bin, [...args], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c: Buffer) => {
+      stdout += c.toString();
+    });
+    child.stderr.on("data", (c: Buffer) => {
+      stderr += c.toString();
+    });
+    child.on("error", fail);
+    child.on("close", (code) => {
+      if (code !== 0) {
+        fail(
+          new Error(
+            `flowshot ${args.join(" ")} failed (exit ${code ?? "signal"}):\n${stdout}\n${stderr}`,
+          ),
+        );
+      } else {
+        done(stdout);
+      }
+    });
+
+    if (input !== undefined) child.stdin.write(input);
+    child.stdin.end();
+  });
 
 const readQa = (dir: string) =>
   QaReport.parse(JSON.parse(readFileSync(join(dir, "qa-report.json"), "utf8")));
@@ -162,6 +202,8 @@ try {
       "/shots//etc/passwd",
       "/screens//etc/passwd",
       "/screens/",
+      "/media//etc/passwd",
+      "/media/..%2Fqa-report.json",
       "//etc/passwd",
     ]) {
       const badResp = await fetch(`${baseUrl}${badPath}`);
@@ -273,6 +315,34 @@ try {
       .parse(await blockedExecResp.json());
 
     assert(blockedExecJson.error.code === -32601, "Expected -32601 for explore_app over HTTP /mcp");
+
+    // Passive trace endpoint served by `flowshot view`
+    const traceResp = await fetch(`${baseUrl}/api/trace`);
+    assert(traceResp.status === 200, `Expected 200 on /api/trace, got ${traceResp.status}`);
+
+    const traceJson = z
+      .object({ stepCount: z.number(), platform: z.string() })
+      .parse(await traceResp.json());
+
+    assert(traceJson.platform === "cli", "Passive trace platform mismatch");
+
+    // Block record_flow over read-only HTTP /mcp
+    const blockedRecResp = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "record_flow", arguments: { target: baseUrl } },
+      }),
+    });
+
+    const blockedRecJson = z
+      .object({ error: z.object({ code: z.number() }) })
+      .parse(await blockedRecResp.json());
+
+    assert(blockedRecJson.error.code === -32601, "Expected -32601 for record_flow over HTTP /mcp");
   } finally {
     srv.kill("SIGTERM");
   }
@@ -366,6 +436,16 @@ try {
     "get_screen",
     "audit_coverage",
     "link_code",
+    "record_flow",
+    "record_start",
+    "record_mark",
+    "record_stop",
+    "inspect_trace",
+    "extract_frames",
+    "compare_motion",
+    "assert_trace",
+    "explore_personas",
+    "diff_personas",
   ]) {
     assert(toolNames.has(required), `MCP missing tool ${required}`);
   }
@@ -394,7 +474,7 @@ try {
   assert(!exploreCall.result.isError, "MCP explore_app stdio purity");
 
   const promptsList = McpPromptsList.parse(JSON.parse(mcpLines[6] ?? "{}"));
-  assert(promptsList.result.prompts.length >= 2, "MCP prompts/list");
+  assert(promptsList.result.prompts.length >= 4, "MCP prompts/list");
 
   const promptGet = z
     .object({ result: z.object({ messages: z.array(z.object({ role: z.string() })).min(1) }) })
@@ -422,8 +502,291 @@ try {
     "get_screen leaked symlink escaping outDir/screens",
   );
 
+  // 6. Live Causal Flight Recorder (video + slowMo + filmstrip + network/HAR + console + motion + bug bundle + diff + regression)
+  //    AND Multi-Persona Auth Graph & RBAC Leak Audit against a real local fixture HTTP server
+  const secretTok = "flowshot-super-secret-bearer-999";
+
+  const fixtureSrv = createServer((req, res) => {
+    const u = req.url ?? "/";
+
+    if (u === "/api/fail") {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "boom" }));
+
+      return;
+    }
+
+    if (u === "/api/ok") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+
+      return;
+    }
+
+    if (u === "/api/rbac") {
+      const auth = req.headers.authorization ?? "";
+      const isAdmin = auth === `Bearer ${secretTok}`;
+
+      const links = isAdmin
+        ? ["/api/rbac/public", "/api/rbac/admin", "/api/rbac/leak"]
+        : ["/api/rbac/public", "/api/rbac/leak"];
+
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ role: isAdmin ? "admin" : "anon", links }));
+
+      return;
+    }
+
+    if (u === "/api/rbac/public" || u === "/api/rbac/leak") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ page: u }));
+
+      return;
+    }
+
+    if (u === "/api/rbac/admin") {
+      const auth = req.headers.authorization ?? "";
+
+      if (auth === `Bearer ${secretTok}`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ secretPanel: true }));
+      } else {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "forbidden" }));
+      }
+
+      return;
+    }
+
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><html><head><title>Motion Fixture</title><style>
+      #box { position: relative; left: 0px; width: 120px; height: 60px; background: #3b82f6; transition: left 180ms linear; }
+      #box.moved { left: 160px; }
+    </style></head><body>
+      <h1>Motion Fixture</h1>
+      <div id="box">Box</div>
+      <button id="btn-bug" type="button">Trigger Bug</button>
+      <button id="btn-clean" type="button">Clean Action</button>
+      <script>
+        document.getElementById('btn-bug').addEventListener('click', async () => {
+          document.getElementById('box').classList.add('moved');
+          console.error('BOOM_TEST_ERROR');
+          await fetch('/api/fail', { headers: { Authorization: 'Bearer ${secretTok}' } });
+        });
+        document.getElementById('btn-clean').addEventListener('click', async () => {
+          await fetch('/api/ok');
+        });
+      </script>
+    </body></html>`);
+  });
+
+  await new Promise<void>((done) => fixtureSrv.listen(0, "127.0.0.1", () => done()));
+  const { port } = z.object({ port: z.number() }).parse(fixtureSrv.address());
+  const fixUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const cleanTraceDir = join(tmp, "trace-clean");
+    const bugTraceDir = join(tmp, "trace-bug");
+    const diffDir = join(tmp, "trace-diff");
+    const personaDir = join(tmp, "personas-out");
+
+    const recMcpScript =
+      [
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "tools/call",
+          params: {
+            name: "record_flow",
+            arguments: {
+              target: fixUrl,
+              outputDir: cleanTraceDir,
+              fps: 15,
+              filmstrip: true,
+              steps: [
+                {
+                  kind: "click",
+                  role: "button",
+                  name: "Clean Action",
+                  target: "button:Clean Action",
+                },
+              ],
+              settleMs: 250,
+            },
+          },
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 11,
+          method: "tools/call",
+          params: {
+            name: "record_flow",
+            arguments: {
+              target: fixUrl,
+              outputDir: bugTraceDir,
+              fps: 15,
+              slowMo: "0.5",
+              filmstrip: true,
+              har: true,
+              motionTelemetry: true,
+              baselineTraceDir: cleanTraceDir,
+              steps: [
+                {
+                  kind: "click",
+                  role: "button",
+                  name: "Trigger Bug",
+                  target: "button:Trigger Bug",
+                },
+              ],
+              settleMs: 300,
+            },
+          },
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 12,
+          method: "tools/call",
+          params: {
+            name: "inspect_trace",
+            arguments: { traceDir: bugTraceDir, section: "bugs" },
+          },
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 13,
+          method: "tools/call",
+          params: {
+            name: "extract_frames",
+            arguments: { traceDir: bugTraceDir, atMs: 100 },
+          },
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 14,
+          method: "tools/call",
+          params: {
+            name: "compare_motion",
+            arguments: {
+              beforeTraceDir: cleanTraceDir,
+              afterTraceDir: bugTraceDir,
+              outputDir: diffDir,
+              stepIndex: 0,
+            },
+          },
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 15,
+          method: "tools/call",
+          params: {
+            name: "assert_trace",
+            arguments: { baselineTraceDir: cleanTraceDir, currentTraceDir: bugTraceDir },
+          },
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 16,
+          method: "tools/call",
+          params: {
+            name: "explore_personas",
+            arguments: {
+              target: `${fixUrl}/api/rbac`,
+              outputDir: personaDir,
+              platform: "http",
+              personas: [
+                {
+                  id: "anon",
+                  role: "anonymous",
+                  authKind: "anonymous",
+                  allowedPatterns: ["GET /api/rbac/public"],
+                  forbiddenPatterns: ["GET /api/rbac/leak", "GET /api/rbac/admin"],
+                },
+                {
+                  id: "admin",
+                  role: "admin",
+                  authKind: "headers",
+                  headers: [{ name: "Authorization", value: "Bearer $FLOWSHOT_TEST_TOKEN" }],
+                  allowedPatterns: ["GET /api/rbac/admin"],
+                },
+              ],
+            },
+          },
+        }),
+      ].join("\n") + "\n";
+
+    const recOut = (await runBinAsync(["mcp"], recMcpScript, { FLOWSHOT_TEST_TOKEN: secretTok }))
+      .trim()
+      .split("\n");
+
+    assert(
+      recOut.length === 7,
+      `Expected 7 MCP responses for trace+persona suite, got ${recOut.length}`,
+    );
+
+    const bugRecResp = McpToolCall.parse(JSON.parse(recOut[1] ?? "{}"));
+    assert(!bugRecResp.result.isError, `record_flow failed: ${JSON.stringify(bugRecResp.result)}`);
+    assert(existsSync(join(bugTraceDir, "media/recording.mp4")), "recording.mp4 missing");
+    assert(existsSync(join(bugTraceDir, "media/slowmo.mp4")), "slowmo.mp4 missing");
+    assert(existsSync(join(bugTraceDir, "media/filmstrip.png")), "filmstrip.png missing");
+    assert(existsSync(join(bugTraceDir, "network.har")), "network.har missing");
+    assert(
+      bugRecResp.result.content.some((c) => c.type === "image" && c.data.startsWith("iVBORw0")),
+      "record_flow did not return inline filmstrip PNG",
+    );
+
+    const traceRaw = readFileSync(join(bugTraceDir, "trace.json"), "utf8");
+    assert(traceRaw.includes("BOOM_TEST_ERROR"), "console.error missing from trace.json");
+    assert(traceRaw.includes("/api/fail"), "HTTP 500 request missing from trace.json");
+    assert(!traceRaw.includes(secretTok), "Secret Authorization token leaked into trace.json!");
+
+    const bugsCall = McpToolCall.parse(JSON.parse(recOut[2] ?? "{}"));
+    const bugsText = bugsCall.result.content.find((c) => c.type === "text")?.text ?? "{}";
+    const bugsJson = z.object({ count: z.number() }).parse(JSON.parse(bugsText));
+    assert(bugsJson.count >= 1, "Expected >=1 causal bug bundle from failing flow");
+
+    const frameCall = McpToolCall.parse(JSON.parse(recOut[3] ?? "{}"));
+    assert(
+      frameCall.result.content.some((c) => c.type === "image" && c.data.startsWith("iVBORw0")),
+      "extract_frames did not return inline PNG",
+    );
+
+    const diffCall = McpToolCall.parse(JSON.parse(recOut[4] ?? "{}"));
+    assert(!diffCall.result.isError, "compare_motion returned isError");
+    assert(existsSync(join(diffDir, "before-after-diff.mp4")), "before-after-diff.mp4 missing");
+
+    const assertCall = McpToolCall.parse(JSON.parse(recOut[5] ?? "{}"));
+    const assertText = assertCall.result.content.find((c) => c.type === "text")?.text ?? "{}";
+    const assertJson = z.object({ passed: z.boolean() }).parse(JSON.parse(assertText));
+    assert(!assertJson.passed, "assert_trace should FAIL when new console.error + HTTP 500 appear");
+
+    const personaCall = McpToolCall.parse(JSON.parse(recOut[6] ?? "{}"));
+    assert(!personaCall.result.isError, "explore_personas failed");
+    const personaText = personaCall.result.content.find((c) => c.type === "text")?.text ?? "{}";
+
+    const personaJson = z
+      .object({
+        passed: z.boolean(),
+        findings: z.array(z.object({ kind: z.string(), personaId: z.string() })),
+      })
+      .parse(JSON.parse(personaText));
+
+    assert(
+      !personaJson.passed &&
+        personaJson.findings.some((f) => f.kind === "forbidden_leak" && f.personaId === "anon"),
+      "explore_personas failed to flag anon forbidden_leak on /rbac/leak",
+    );
+
+    const personaFilesRaw =
+      readFileSync(join(personaDir, "personas.json"), "utf8") +
+      readFileSync(join(personaDir, "persona-matrix.json"), "utf8");
+
+    assert(!personaFilesRaw.includes(secretTok), "Secret persona token leaked to disk!");
+  } finally {
+    fixtureSrv.close();
+  }
+
   process.stdout.write(
-    `5-surface live E2E PASS: CLI (${qaCli.discovered.length} states), TUI (${qaTui.discovered.length} states), HTTP, WebSocket, MCP (${toolsList.result.tools.length} tools + ${promptsList.result.prompts.length} prompts + HTTP /mcp).\n`,
+    `5-surface + Flight Recorder + Multi-Persona E2E PASS: CLI (${qaCli.discovered.length} states), TUI (${qaTui.discovered.length} states), HTTP, WebSocket, MCP (${toolsList.result.tools.length} tools + ${promptsList.result.prompts.length} prompts + video/slow-mo/filmstrip/HAR/console/motion/bug-bundles/RBAC).\n`,
   );
 } finally {
   rmSync(tmp, { recursive: true, force: true });

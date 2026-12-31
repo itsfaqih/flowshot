@@ -2,6 +2,7 @@ import Lean.Data.Json
 import Std.Data.HashSet
 import Flowshot.Tree
 import Flowshot.Graph
+import Flowshot.Trace
 import Flowshot.UrlPattern
 import Flowshot.Inventory
 import Flowshot.Runtime.Driver
@@ -13,6 +14,7 @@ namespace Flowshot.Runtime.SurfaceDrivers
 open Lean (Json ToJson toJson)
 open Flowshot.Tree
 open Flowshot.Graph
+open Flowshot.Trace
 open Flowshot.UrlPattern
 open Flowshot.Inventory
 open Flowshot.Runtime.Driver
@@ -367,20 +369,22 @@ private partial def extractJsonLinks (origin : String) (depth : Nat := 0) : Json
           else extractJsonLinks origin (depth + 1) v
   | _ => []
 
-/-- Create a native Lean 4 HTTP/REST API path-finding driver (`--platform http`). -/
+/-- Create a native Lean 4 HTTP/REST API path-finding driver (`--platform http`)
+    with optional auth headers (for multi-persona RBAC audits) and passive network trace capture. -/
 def createHttpDriver (startUrl : String) (seed? : Option SeedConfig := none)
-    (extraRoutes : List String := []) : IO AppDriver := do
+    (extraRoutes : List String := []) (extraHeaders : List (String × String) := []) : IO AppDriver := do
   let origin := originOf startUrl
   let curUrlRef ← IO.mkRef startUrl
   let lastCaptureRef ← IO.mkRef ""
   let discoveredSpecRoutesRef ← IO.mkRef ([] : List String)
+  let t0 ← IO.monoMsNow
 
   let discoverOpenApi : IO Unit := do
     let mut found : Array String := #[]
     for specPath in ["/openapi.json", "/swagger.json", "/api/openapi.json"] do
       if let some u := joinHttpPath origin specPath then
         try
-          let resp ← httpRequest "GET" u
+          let resp ← httpRequest "GET" u extraHeaders
           if resp.status >= 200 && resp.status < 300 then
             if let .ok j := Json.parse resp.body then
               for link in extractJsonLinks origin 0 j do
@@ -389,7 +393,10 @@ def createHttpDriver (startUrl : String) (seed? : Option SeedConfig := none)
     discoveredSpecRoutesRef.set found.toList
 
   let probeUrl (targetUrl : String) : IO DriverSnapshot := do
-    let resp ← httpRequest "GET" targetUrl
+    let reqStart := (← IO.monoMsNow) - t0
+    let resp ← httpRequest "GET" targetUrl extraHeaders
+    let reqEnd := (← IO.monoMsNow) - t0
+    let dur := if reqEnd >= reqStart then reqEnd - reqStart else 0
     let ctype := (resp.headers.lookup "content-type").getD "application/octet-stream"
     let baseCtype := (ctype.splitOn ";").headD ctype |>.trimAscii.toString
     let statusClass := s!"http_{resp.status}"
@@ -418,6 +425,13 @@ def createHttpDriver (startUrl : String) (seed? : Option SeedConfig := none)
             actions := actions.push { kind := "http", role := "GET", name := "GET " ++ pat, target := u }
     let loc := "GET " ++ locationPatternOf targetUrl
     lastCaptureRef.set s!"GET {targetUrl}\nHTTP {resp.status} ({baseCtype})\n\n{resp.body.take 4000}"
+    let netEntry : NetworkEntry := redactNetworkEntry {
+      tStartMs := reqStart, tEndMs := reqEnd, durationMs := dur,
+      method := "GET", url := targetUrl, status := resp.status,
+      resourceType := baseCtype, failed := resp.status >= 400,
+      resSize := resp.body.length, reqHeaders := extraHeaders, resHeaders := resp.headers,
+      resBody := some ((resp.body.take 2000).toString)
+    }
     pure {
       location := loc
       url := targetUrl
@@ -425,6 +439,7 @@ def createHttpDriver (startUrl : String) (seed? : Option SeedConfig := none)
       tree := [.node statusClass none [] [.node ("ctype:" ++ baseCtype) none [] bodyNodes]]
       actions := actions.toList
       errors := if resp.status >= 500 then [s!"HTTP {resp.status} at {targetUrl}"] else []
+      networkEntries := [netEntry]
       httpStatus := resp.status
     }
 

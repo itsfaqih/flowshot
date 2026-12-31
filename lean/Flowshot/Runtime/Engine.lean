@@ -9,11 +9,15 @@ import Flowshot.Codeflow.Types
 import Flowshot.Codeflow.Analyze
 import Flowshot.Codeflow.Zoom
 import Flowshot.Protocol
+import Flowshot.Trace
+import Flowshot.Persona
 import Flowshot.Runtime.Fs
 import Flowshot.Runtime.Net
 import Flowshot.Runtime.Driver
 import Flowshot.Runtime.SurfaceDrivers
 import Flowshot.Runtime.Explore
+import Flowshot.Runtime.Record
+import Flowshot.Runtime.PersonaRunner
 
 namespace Flowshot.Runtime.Engine
 
@@ -27,18 +31,24 @@ open Flowshot.Codeflow.Types
 open Flowshot.Codeflow.Analyze
 open Flowshot.Codeflow.Zoom
 open Flowshot.Protocol
+open Flowshot.Trace
+open Flowshot.Persona
 open Flowshot.Runtime.Fs
 open Flowshot.Runtime.Net
 open Flowshot.Runtime.Driver
 open Flowshot.Runtime.SurfaceDrivers
 open Flowshot.Runtime.Explore
+open Flowshot.Runtime.Record
+open Flowshot.Runtime.PersonaRunner
 
 /-- Unified stateful engine context shared across CLI, TUI, HTTP, WebSocket, and MCP.
-    Tracks active workspace directories and caches analyzed 16-language Codeflow IR
-    so repeated agent queries (path-finding, topology, code-links, impact, zoom) are instant. -/
+    Tracks active workspace directories, live recording session, and cached 16-language IR
+    so repeated agent queries (path-finding, traces, personas, code-links, impact) are instant. -/
 structure EngineContext where
   activeOutDir : IO.Ref (Option System.FilePath)
   activeSourceDir : IO.Ref (Option System.FilePath)
+  activeTraceDir : IO.Ref (Option System.FilePath)
+  activeRecording : IO.Ref (Option LiveRecording)
   irCache : IO.Ref (Std.HashMap String CodeflowIR)
 
 def createContext (defaultOutDir? : Option System.FilePath := none)
@@ -46,6 +56,8 @@ def createContext (defaultOutDir? : Option System.FilePath := none)
   pure {
     activeOutDir := ← IO.mkRef defaultOutDir?
     activeSourceDir := ← IO.mkRef defaultSourceDir?
+    activeTraceDir := ← IO.mkRef none
+    activeRecording := ← IO.mkRef none
     irCache := ← IO.mkRef {}
   }
 
@@ -61,6 +73,19 @@ def resolveOutDir (ctx : EngineContext) (explicit? : Option String) : IO System.
       match ← ctx.activeOutDir.get with
       | some d => pure d
       | none => pure "flowshot-output"
+
+def resolveTraceTargetDir (ctx : EngineContext) (explicit? : Option String) : IO System.FilePath := do
+  match explicit? with
+  | some s =>
+      let t := s.trimAscii.toString
+      if !t.isEmpty then resolveTraceDir (System.FilePath.mk t)
+      else match ← ctx.activeTraceDir.get with
+        | some d => resolveTraceDir d
+        | none => resolveTraceDir (← resolveOutDir ctx none)
+  | none =>
+      match ← ctx.activeTraceDir.get with
+      | some d => resolveTraceDir d
+      | none => resolveTraceDir (← resolveOutDir ctx none)
 
 def resolveSourceDir (ctx : EngineContext) (explicit? : Option String) : IO System.FilePath := do
   match explicit? with
@@ -336,8 +361,286 @@ def runExplore (ctx : EngineContext) (req : ExploreRequest) : IO ExploreSummary 
     destructiveKeywords := kw
   }
   ctx.activeOutDir.set (some req.outDir)
-  if let some sd := req.sourceDir? then
-    ctx.activeSourceDir.set (some sd)
+  ctx.activeSourceDir.set req.sourceDir?
+  if ← (req.outDir / "trace" / "trace.json").pathExists then
+    ctx.activeTraceDir.set (some (req.outDir / "trace"))
   pure summary
+
+-- ============================================================================
+-- Unified Causal Flight Recorder, Frame Extraction, Motion Diff & Multi-Persona APIs
+-- ============================================================================
+
+structure FlowRecordInput where
+  target : String := ""
+  outDir : System.FilePath := "flowshot-trace"
+  workspaceDir? : Option String := none
+  sourceDir? : Option String := none
+  platform : String := "web"
+  fromQ? : Option String := none
+  toQ? : Option String := none
+  mustQs : List String := []
+  avoidQs : List String := []
+  steps : List Action := []
+  video : Bool := true
+  fps : Nat := 30
+  cursor : Bool := true
+  slowMo? : Option String := none
+  filmstrip : Bool := true
+  filmstripFrames : Nat := 6
+  clipSteps : Bool := true
+  har : Bool := true
+  motionTelemetry : Bool := true
+  playbackRate? : Option String := none
+  reducedMotion : Bool := false
+  checkReducedMotion : Bool := false
+  offline : Bool := false
+  mockRoutes : List MockRouteRule := []
+  settleMs : Nat := 300
+  session? : Option String := none
+  cdp? : Option String := none
+  keepSession : Bool := false
+  iosUdid? : Option String := none
+  androidSerial? : Option String := none
+  runeBin? : Option String := none
+  scene? : Option String := none
+  theme : String := "dark"
+  size : String := "1280x800"
+  persona? : Option PersonaSpec := none
+  baselineTraceDir? : Option System.FilePath := none
+  deriving Repr, Inhabited
+
+/-- Resolve a flow recording request: compiles `from -> to` via verified `Flowshot.Pathfind` when
+    provided, links affected source files via Codeflow, bootstraps optional Persona auth, and
+    executes the Causal Flight Recorder end-to-end. -/
+def runRecordFlow (ctx : EngineContext) (inp : FlowRecordInput) : IO (Json × Option String) := do
+  let mut steps := inp.steps
+  let mut target := inp.target
+  let mut linkedFiles : List String := []
+  if inp.toQ?.isSome && steps.isEmpty then
+    let wsDir ← resolveOutDir ctx inp.workspaceDir?
+    let bundle ← loadGraphBundle wsDir
+    let startId :=
+      match inp.fromQ? with
+      | some fq => if fq.isEmpty then (bundle.states.head?.map (·.id)).getD "" else resolveOrKeep bundle.states fq
+      | none => (bundle.states.head?.map (·.id)).getD ""
+    let goalId := resolveOrKeep bundle.states (inp.toQ?.getD "")
+    let maxD := max bundle.transitions.length 32
+    let path? :=
+      if !inp.mustQs.isEmpty || !inp.avoidQs.isEmpty then
+        findConstrainedPath bundle.transitions startId goalId
+          (inp.mustQs.map (resolveOrKeep bundle.states)) (inp.avoidQs.map (resolveOrKeep bundle.states)) [] maxD
+      else
+        findShortestPath bundle.transitions startId goalId maxD
+    match path? with
+    | none => throw (IO.userError s!"No verified path found from `{startId}` to `{goalId}` in {wsDir}")
+    | some trs =>
+        steps := trs.map (·.action)
+        -- If target URL wasn't given explicitly, infer from qa-report.json startTarget
+        if target.isEmpty then
+          let raw ← IO.FS.readFile (wsDir / "qa-report.json")
+          if let .ok j := Json.parse raw then
+            target := (j.getObjVal? "startTarget").bind Json.getStr? |>.toOption |>.getD ""
+        -- Link involved screen source files if code-graph or sourceDir is available
+        if inp.sourceDir?.isSome || (← ctx.activeSourceDir.get).isSome then
+          try
+            let (_, linkRep) ← queryCodeLinks ctx (some wsDir.toString) inp.sourceDir? false
+            let stateIds := startId :: trs.map (·.toState)
+            for lnk in linkRep.links do
+              if stateIds.contains lnk.stateId then
+                for m in lnk.entryModules do
+                  let f := if m.startsWith "mod:" then (m.drop 4).toString else m
+                  if !linkedFiles.contains f then linkedFiles := linkedFiles ++ [f]
+          catch _ => pure ()
+  let mut sess? := inp.session?
+  let mut keepSess := inp.keepSession
+  let mut closePersonaSess? : Option String := none
+  if let some persona := inp.persona? then
+    if inp.platform == "web" || inp.platform == "electron" then
+      let (ps, shouldClose) ← preparePersonaWebSession persona target inp.cdp?
+      sess? := some ps
+      keepSess := true
+      if shouldClose then closePersonaSess? := some ps
+    if target.isEmpty then target := persona.startTarget.getD ""
+
+  let (bundle, mAudit, bugs, reg?) ←
+    try
+      recordFlow {
+        target, outDir := inp.outDir, platform := inp.platform, steps,
+        video := inp.video, fps := inp.fps, cursor := inp.cursor, slowMo? := inp.slowMo?,
+        filmstrip := inp.filmstrip, filmstripFrames := inp.filmstripFrames, clipSteps := inp.clipSteps,
+        har := inp.har, motionTelemetry := inp.motionTelemetry, playbackRate? := inp.playbackRate?,
+        reducedMotion := inp.reducedMotion, checkReducedMotion := inp.checkReducedMotion,
+        offline := inp.offline, mockRoutes := inp.mockRoutes, settleMs := inp.settleMs,
+        session? := sess?, cdp? := inp.cdp?, keepSession := keepSess,
+        iosUdid? := inp.iosUdid?, androidSerial? := inp.androidSerial?,
+        runeBin? := inp.runeBin?, scene? := inp.scene?, theme := inp.theme, size := inp.size,
+        linkedFiles, baselineTraceDir? := inp.baselineTraceDir?
+      }
+    finally
+      if let some ps := closePersonaSess? then
+        let _ ← runAgentBrowser (some ps) inp.cdp? #["close"]
+        pure ()
+
+  ctx.activeTraceDir.set (some inp.outDir)
+  let stripB64? ← match bundle.filmstripPath with
+    | some rel =>
+        match ← resolveContainedFile inp.outDir rel with
+        | some fp => pure (some (base64Encode (← IO.FS.readBinFile fp)))
+        | none => pure none
+    | none => pure none
+  let payload := Json.mkObj [
+    ("traceDir", toJson inp.outDir.toString),
+    ("id", toJson bundle.id),
+    ("platform", toJson bundle.platform),
+    ("target", toJson bundle.target),
+    ("durationMs", toJson bundle.durationMs),
+    ("fps", toJson bundle.fps),
+    ("playbackRate", toJson bundle.playbackRate),
+    ("reducedMotion", toJson bundle.reducedMotion),
+    ("videoPath", match bundle.videoPath with | some p => toJson (inp.outDir / p).toString | none => Json.null),
+    ("slowMoPath", match bundle.slowMoPath with | some p => toJson (inp.outDir / p).toString | none => Json.null),
+    ("filmstripPath", match bundle.filmstripPath with | some p => toJson (inp.outDir / p).toString | none => Json.null),
+    ("harPath", match bundle.harPath with | some p => toJson (inp.outDir / p).toString | none => Json.null),
+    ("stepCount", toJson bundle.steps.length),
+    ("consoleCount", toJson bundle.console.length),
+    ("networkCount", toJson bundle.network.length),
+    ("motionSampleCount", toJson bundle.motion.length),
+    ("anomalyCount", toJson bundle.anomalies.length),
+    ("bugBundleCount", toJson bugs.length),
+    ("motionAudit", toJson mAudit),
+    ("anomalies", toJson bundle.anomalies),
+    ("regressionDiff", match reg? with | some r => toJson r | none => Json.null)
+  ]
+  pure (payload, stripB64?)
+
+def runRecordStart (ctx : EngineContext) (req : RecordRequest) : IO Json := do
+  if (← ctx.activeRecording.get).isSome then
+    throw (IO.userError "A live recording is already active; call `record_stop` first")
+  let rec ← startLiveRecording req
+  ctx.activeRecording.set (some rec)
+  ctx.activeTraceDir.set (some req.outDir)
+  pure (Json.mkObj [
+    ("recordingId", toJson rec.id),
+    ("platform", toJson rec.platform),
+    ("target", toJson rec.target),
+    ("outDir", toJson rec.outDir.toString),
+    ("fps", toJson rec.fps),
+    ("video", toJson rec.video),
+    ("har", toJson rec.har)
+  ])
+
+def runRecordMark (ctx : EngineContext) (label : String) (action? : Option Action := none)
+    (settleMs : Nat := 150) : IO Json := do
+  match ← ctx.activeRecording.get with
+  | none => throw (IO.userError "No active live recording; call `record_start` first")
+  | some rec =>
+      let mk ← markLiveRecording rec label action? settleMs
+      pure (toJson mk)
+
+def runRecordStop (ctx : EngineContext) (baselineTraceDir? : Option System.FilePath := none) :
+    IO (Json × Option String) := do
+  match ← ctx.activeRecording.get with
+  | none => throw (IO.userError "No active live recording; call `record_start` first")
+  | some rec =>
+      ctx.activeRecording.set none
+      let (bundle, mAudit, bugs, reg?) ← stopLiveRecording rec baselineTraceDir?
+      ctx.activeTraceDir.set (some rec.outDir)
+      let stripB64? ← match bundle.filmstripPath with
+        | some rel =>
+            match ← resolveContainedFile rec.outDir rel with
+            | some fp => pure (some (base64Encode (← IO.FS.readBinFile fp)))
+            | none => pure none
+        | none => pure none
+      let payload := Json.mkObj [
+        ("traceDir", toJson rec.outDir.toString),
+        ("id", toJson bundle.id),
+        ("durationMs", toJson bundle.durationMs),
+        ("videoPath", match bundle.videoPath with | some p => toJson (rec.outDir / p).toString | none => Json.null),
+        ("slowMoPath", match bundle.slowMoPath with | some p => toJson (rec.outDir / p).toString | none => Json.null),
+        ("filmstripPath", match bundle.filmstripPath with | some p => toJson (rec.outDir / p).toString | none => Json.null),
+        ("harPath", match bundle.harPath with | some p => toJson (rec.outDir / p).toString | none => Json.null),
+        ("steps", toJson bundle.steps),
+        ("consoleCount", toJson bundle.console.length),
+        ("networkCount", toJson bundle.network.length),
+        ("motionAudit", toJson mAudit),
+        ("anomalies", toJson bundle.anomalies),
+        ("bugBundles", toJson bugs),
+        ("regressionDiff", match reg? with | some r => toJson r | none => Json.null)
+      ]
+      pure (payload, stripB64?)
+
+structure TraceQuery where
+  traceDir? : Option String := none
+  sectionName : String := "summary"  -- "summary" | "network" | "console" | "motion" | "anomalies" | "bugs" | "steps" | "all"
+  status? : Option String := none
+  method? : Option String := none
+  url? : Option String := none
+  failedOnly : Bool := false
+  level? : Option String := none
+  text? : Option String := none
+  stepIndex? : Option Nat := none
+  limit : Nat := 100
+  deriving Repr, Inhabited
+
+/-- Query any Causal Trace Bundle (`network`, `console`, `motion`, `anomalies`, `bugs`, `steps`). -/
+def queryTrace (ctx : EngineContext) (q : TraceQuery) : IO Json := do
+  let tDir ← resolveTraceTargetDir ctx q.traceDir?
+  let bundle ← loadTraceBundle tDir
+  let net := (filterNetwork bundle.network q.status? q.method? q.url? q.failedOnly q.stepIndex?).take q.limit
+  let con := (filterConsole bundle.console q.level? q.text? q.stepIndex?).take q.limit
+  let mot : List MotionSample := (match q.stepIndex? with
+    | some si => bundle.motion.filter (fun (m : MotionSample) => m.stepIndex == some si)
+    | none => bundle.motion).take q.limit
+  let mAudit := auditMotion bundle.motion none
+  let bugs := buildBugBundles bundle (bundle.steps.map (·.action)) []
+  match q.sectionName with
+  | "network" =>
+      pure (Json.mkObj [("traceDir", toJson tDir.toString), ("count", toJson net.length), ("entries", toJson net)])
+  | "console" =>
+      pure (Json.mkObj [("traceDir", toJson tDir.toString), ("count", toJson con.length), ("entries", toJson con)])
+  | "motion" =>
+      pure (Json.mkObj [("traceDir", toJson tDir.toString), ("audit", toJson mAudit), ("samples", toJson mot)])
+  | "anomalies" =>
+      pure (Json.mkObj [("traceDir", toJson tDir.toString), ("count", toJson bundle.anomalies.length), ("anomalies", toJson bundle.anomalies)])
+  | "bugs" =>
+      pure (Json.mkObj [("traceDir", toJson tDir.toString), ("count", toJson bugs.length), ("bugBundles", toJson bugs)])
+  | "steps" =>
+      pure (Json.mkObj [("traceDir", toJson tDir.toString), ("steps", toJson bundle.steps)])
+  | "all" =>
+      pure (Json.mkObj [
+        ("traceDir", toJson tDir.toString), ("bundle", toJson bundle),
+        ("motionAudit", toJson mAudit), ("bugBundles", toJson bugs)
+      ])
+  | _ =>
+      pure (Json.mkObj [
+        ("traceDir", toJson tDir.toString), ("id", toJson bundle.id),
+        ("platform", toJson bundle.platform), ("target", toJson bundle.target),
+        ("createdAt", toJson bundle.createdAt), ("durationMs", toJson bundle.durationMs),
+        ("fps", toJson bundle.fps), ("videoPath", match bundle.videoPath with | some p => toJson p | none => Json.null),
+        ("slowMoPath", match bundle.slowMoPath with | some p => toJson p | none => Json.null),
+        ("filmstripPath", match bundle.filmstripPath with | some p => toJson p | none => Json.null),
+        ("harPath", match bundle.harPath with | some p => toJson p | none => Json.null),
+        ("stepCount", toJson bundle.steps.length),
+        ("consoleCount", toJson bundle.console.length),
+        ("networkCount", toJson bundle.network.length),
+        ("motionAudit", toJson mAudit),
+        ("anomalies", toJson bundle.anomalies),
+        ("bugBundleCount", toJson bugs.length)
+      ])
+
+def queryAssertTrace (baselineDir currentDir : System.FilePath) (slowThresholdMs : Nat := 1500) : IO RegressionDiff := do
+  let base ← loadTraceBundle baselineDir
+  let cur ← loadTraceBundle currentDir
+  pure (diffTracesForRegression base cur slowThresholdMs)
+
+def runExplorePersonas (ctx : EngineContext) (target : String) (personas : List PersonaSpec)
+    (outDir : System.FilePath) (platform : String := "web")
+    (sourceDir? : Option System.FilePath := none)
+    (maxDepth : Nat := 2) (maxStates : Nat := 35) (maxSteps : Nat := 60)
+    (cdp? : Option String := none) (quiet : Bool := true) : IO PersonaMatrixReport := do
+  let (matrix, _) ← runMultiPersonaExplore target personas outDir platform sourceDir? maxDepth maxStates maxSteps cdp? quiet
+  ctx.activeOutDir.set (some outDir)
+  ctx.activeSourceDir.set sourceDir?
+  pure matrix
 
 end Flowshot.Runtime.Engine

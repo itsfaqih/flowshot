@@ -66,3 +66,17 @@ import Flowshot
 #print axioms Flowshot.Codeflow.Zoom.emitMermaid_deterministic
 #print axioms Flowshot.Runtime.Net.wsAcceptKey_deterministic
 #print axioms Flowshot.Runtime.Ansi.parseAnsiScreen_deterministic
+#print axioms Flowshot.Trace.redactHeaders_length
+#print axioms Flowshot.Trace.redactHeaders_sensitive_masked
+#print axioms Flowshot.Trace.redactHeaders_idempotent
+#print axioms Flowshot.Trace.findStepForTimestamp_sound
+#print axioms Flowshot.Trace.attributeConsole_length
+#print axioms Flowshot.Trace.attributeNetwork_length
+#print axioms Flowshot.Trace.attributeMotion_length
+#print axioms Flowshot.Trace.filterNetwork_subset
+#print axioms Flowshot.Trace.filterConsole_subset
+#print axioms Flowshot.Trace.auditMotion_deterministic
+#print axioms Flowshot.Trace.diffTracesForRegression_deterministic
+#print axioms Flowshot.Persona.locationRow_partition_count
+#print axioms Flowshot.Persona.sanitizePersonaSpec_headers_safe
+#print axioms Flowshot.Persona.auditPersonaAccess_deterministic

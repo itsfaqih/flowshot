@@ -2,6 +2,7 @@ import Lean.Data.Json
 import Std.Data.HashMap
 import Flowshot.Tree
 import Flowshot.Graph
+import Flowshot.Trace
 import Flowshot.UrlPattern
 import Flowshot.Inventory
 import Flowshot.Protocol
@@ -11,6 +12,7 @@ namespace Flowshot.Runtime.Driver
 open Lean (Json ToJson toJson FromJson fromJson?)
 open Flowshot.Tree
 open Flowshot.Graph
+open Flowshot.Trace
 open Flowshot.UrlPattern
 open Flowshot.Inventory
 open Flowshot.Protocol (parseA11yTree)
@@ -22,6 +24,9 @@ structure DriverSnapshot where
   tree : List A11yNode
   actions : List Action
   errors : List String := []
+  consoleEntries : List ConsoleEntry := []
+  networkEntries : List NetworkEntry := []
+  motionSamples : List MotionSample := []
   httpStatus : Nat := 200
   deriving Repr, BEq, Inhabited
 
@@ -37,7 +42,7 @@ structure AppDriver where
   close : IO Unit
   runPath : Option (List Action → Action → IO DriverSnapshot) := none
 
-private def runCmd (cmd : String) (args : Array String) (stdinData : Option String := none) :
+def runCmd (cmd : String) (args : Array String) (stdinData : Option String := none) :
     IO (UInt32 × String × String) := do
   match stdinData with
   | none =>
@@ -58,6 +63,15 @@ private def runCmd (cmd : String) (args : Array String) (stdinData : Option Stri
       let code ← child.wait
       pure (code, stdout, stderr)
 
+/-- Current UTC ISO-8601 timestamp (falls back gracefully if `date` is unavailable). -/
+def nowIsoUtc : IO String := do
+  try
+    let (code, out, _) ← runCmd "date" #["-u", "+%Y-%m-%dT%H:%M:%SZ"]
+    let s := out.trimAscii.toString
+    if code == 0 && !s.isEmpty then pure s else pure "1970-01-01T00:00:00Z"
+  catch _ =>
+    pure "1970-01-01T00:00:00Z"
+
 private def disambiguateTarget (base : String) (counts : Std.HashMap String Nat) :
     String × Std.HashMap String Nat :=
   let seen := counts.getD base 0
@@ -68,13 +82,10 @@ private def disambiguateTarget (base : String) (counts : Std.HashMap String Nat)
 -- 1. Web & Electron Driver via native `agent-browser` CLI / CDP (Zero Node!)
 -- ============================================================================
 
-/-- Self-contained JS snippet evaluated inside the page via `agent-browser eval` to capture
-    the current URL, title, semantic ARIA accessibility tree, and visible unoccluded interactive controls. -/
-private def domCollectJs : String :=
-  "(function(){" ++
-  "const isVis=(el)=>{if(!(el instanceof HTMLElement))return false;" ++
+private def sharedDomHelpersJs : String :=
+  "const isVis=(el)=>{if(!(el instanceof Element))return false;" ++
   "if(el.closest('[inert],[aria-hidden=\"true\"],dialog:not([open])'))return false;" ++
-  "let a=el;while(a){const s=getComputedStyle(a);if(s.display==='none'||s.visibility==='hidden'||s.opacity==='0')return false;a=a.parentElement;}" ++
+  "let a=el;while(a&&a instanceof Element){const s=getComputedStyle(a);if(s.display==='none'||s.visibility==='hidden'||parseFloat(s.opacity||'1')===0)return false;a=a.parentElement;}" ++
   "if(getComputedStyle(el).pointerEvents==='none')return false;" ++
   "const r=el.getBoundingClientRect();return r.width>1&&r.height>1;};" ++
   "const unocc=(el)=>{const r=el.getBoundingClientRect();" ++
@@ -82,8 +93,6 @@ private def domCollectJs : String :=
   "if(ri-l<=1||b-t<=1)return true;" ++
   "const h=document.elementFromPoint((l+ri)/2,(t+b)/2);" ++
   "return !h||el.contains(h)||h.contains(el);};" ++
-  "const modals=[...document.querySelectorAll('dialog[open],[role=\"dialog\"][aria-modal=\"true\"],[role=\"alertdialog\"][aria-modal=\"true\"]')].filter(isVis);" ++
-  "const activeModal=modals.length?modals[modals.length-1]:null;" ++
   "const roleOf=(el)=>{const r=el.getAttribute('role');if(r)return r;" ++
   "const tag=el.tagName.toLowerCase();" ++
   "if(tag==='a'&&el.hasAttribute('href'))return 'link';" ++
@@ -97,8 +106,25 @@ private def domCollectJs : String :=
   "if(tag==='select')return 'combobox';if(tag==='textarea')return 'textbox';" ++
   "if(tag==='input'){const t=(el.type||'text').toLowerCase();if(t==='checkbox')return 'checkbox';if(t==='radio')return 'radio';if(t==='password')return 'passwordbox';if(t==='submit'||t==='button')return 'button';return 'textbox';}" ++
   "if(/^h[1-6]$/.test(tag))return 'heading';return 'generic';};" ++
+  "const normTx=(s)=>(s||'').trim().replace(/\\s+/g,' ').slice(0,80);" ++
+  "const nameOf=(el)=>{const lb=el.getAttribute('aria-labelledby');" ++
+  "if(lb){const t=normTx(lb.split(/\\s+/).map(id=>{const n=document.getElementById(id);return n?((n instanceof HTMLElement?n.innerText:n.textContent)||''):'';}).join(' '));if(t)return t;}" ++
+  "const al=el.getAttribute('aria-label');if(al&&al.trim())return normTx(al);" ++
+  "if('labels' in el&&el.labels&&el.labels.length){const lt=normTx([...el.labels].map(x=>x.innerText||x.textContent||'').join(' '));if(lt)return lt;}" ++
+  "const cl=el.closest('label');if(cl&&cl!==el){const lt=normTx(cl.innerText||cl.textContent||'');if(lt)return lt;}" ++
+  "if(el.tagName.toLowerCase()==='a'){const h=el.querySelector('h1,h2,h3,h4,h5,h6');if(h){const ht=normTx((h instanceof HTMLElement?h.innerText:h.textContent)||'');if(ht)return ht;}}" ++
+  "const tx=normTx((el instanceof HTMLElement?el.innerText:el.textContent)||'');if(tx)return tx;" ++
+  "const ti=el.getAttribute('title');if(ti&&ti.trim())return normTx(ti);return '';};" ++
+  "const sel='a[href],button,[role=\"button\"],[role=\"tab\"],[role=\"link\"],[role=\"menuitem\"],[role=\"option\"],[role=\"switch\"],[role=\"checkbox\"],[role=\"radio\"],[aria-haspopup]:not([aria-haspopup=\"false\"]),[aria-expanded],button[popovertarget],details>summary,input[type=\"radio\"],input[type=\"checkbox\"],select';"
+
+/-- Self-contained JS snippet evaluated inside the page via `agent-browser eval` to capture
+    the current URL, title, semantic ARIA accessibility tree, and visible unoccluded interactive controls. -/
+def domCollectJs : String :=
+  "(function(){" ++ sharedDomHelpersJs ++
+  "const modals=[...document.querySelectorAll('dialog[open],[role=\"dialog\"][aria-modal=\"true\"],[role=\"alertdialog\"][aria-modal=\"true\"]')].filter(isVis);" ++
+  "const activeModal=modals.length?modals[modals.length-1]:null;" ++
   "const buildTree=(el,depth)=>{if(!el||depth>14)return null;" ++
-  "if(el instanceof HTMLElement&&!isVis(el))return null;" ++
+  "if(el instanceof Element&&!isVis(el))return null;" ++
   "const role=roleOf(el);const kids=[];" ++
   "if(role!=='graphics-document'){for(const c of el.children){const k=buildTree(c,depth+1);if(k)kids.push(k);}}" ++
   "if(role==='generic'&&kids.length===1)return kids[0];" ++
@@ -113,14 +139,8 @@ private def domCollectJs : String :=
   "if(role==='status'||role==='alert'||role==='log'){const tx=(el.innerText||'').trim().slice(0,80);if(tx)out.text=tx;}" ++
   "if(role==='group'||role==='radiogroup'||role==='dialog'||role==='region'){const al=(el.getAttribute('aria-label')||'').trim().slice(0,40);if(al)out.text=al;}" ++
   "if(kids.length)out.children=kids;return out;};" ++
-  "const nameOf=(el)=>{const lb=el.getAttribute('aria-labelledby');" ++
-  "if(lb){const t=lb.split(/\\s+/).map(id=>{const n=document.getElementById(id);return n?((n instanceof HTMLElement?n.innerText:n.textContent)||''):'';}).join(' ').trim().replace(/\\s+/g,' ');if(t)return t.slice(0,80);}" ++
-  "const al=el.getAttribute('aria-label');if(al&&al.trim())return al.trim().replace(/\\s+/g,' ').slice(0,80);" ++
-  "if(el.tagName.toLowerCase()==='a'){const h=el.querySelector('h1,h2,h3,h4,h5,h6');if(h){const ht=((h instanceof HTMLElement?h.innerText:h.textContent)||'').trim().replace(/\\s+/g,' ');if(ht)return ht.slice(0,80);}}" ++
-  "return ((el instanceof HTMLElement?el.innerText:el.textContent)||'').trim().replace(/\\s+/g,' ').slice(0,80);};" ++
-  "const sel='a[href],button,[role=\"button\"],[role=\"tab\"],[role=\"link\"],[role=\"menuitem\"],[role=\"option\"],[role=\"switch\"],[role=\"checkbox\"],[role=\"radio\"],[aria-haspopup]:not([aria-haspopup=\"false\"]),[aria-expanded],button[popovertarget],details>summary,input[type=\"radio\"],input[type=\"checkbox\"],select';" ++
   "const els=[...document.querySelectorAll(sel)];const ctrls=[];" ++
-  "els.forEach((el,idx)=>{if(!isVis(el))return;if(activeModal&&!activeModal.contains(el))return;if(!unocc(el))return;" ++
+  "els.forEach((el)=>{if(!isVis(el))return;if(activeModal&&!activeModal.contains(el))return;if(!unocc(el))return;" ++
   "const dis=el.hasAttribute('disabled')||el.getAttribute('aria-disabled')==='true'||!!el.disabled;if(dis)return;" ++
   "const tag=el.tagName.toLowerCase();const role=roleOf(el);const href=el.getAttribute('href')||'';" ++
   "if(el instanceof HTMLInputElement&&el.type==='radio'&&el.checked)return;" ++
@@ -128,8 +148,8 @@ private def domCollectJs : String :=
   "if(role==='tab'&&el.getAttribute('aria-selected')==='true')return;" ++
   "if(el.getAttribute('aria-pressed')==='true'){const grp=el.closest('[role=\"group\"]');if(grp&&grp.querySelector('[aria-pressed=\"false\"]'))return;}" ++
   "const name=nameOf(el);" ++
-  "if(tag==='a'&&href){ctrls.push({idx,kind:'navigate',role:'link',name,href});}" ++
-  "else if(name){ctrls.push({idx,kind:'click',role,name,href:''});}});" ++
+  "if(tag==='a'&&href){ctrls.push({kind:'navigate',role:'link',name,href});}" ++
+  "else if(name){ctrls.push({kind:'click',role,name,href:''});}});" ++
   "const nav=performance.getEntriesByType('navigation')[0];" ++
   "const status=(nav&&typeof nav.responseStatus==='number'&&nav.responseStatus>0)?nav.responseStatus:200;" ++
   "const root=document.body?buildTree(document.body,0):null;" ++
@@ -138,21 +158,82 @@ private def domCollectJs : String :=
   "return JSON.stringify({url:location.href,title:document.title||'',status,tree:root?[root]:[],controls:ctrls});" ++
   "})()"
 
-private def clickControlJs (targetIdx : Nat) : String :=
-  "(function(){" ++
-  "const sel='a[href],button,[role=\"button\"],[role=\"tab\"],[role=\"link\"],[role=\"menuitem\"],[role=\"option\"],[role=\"switch\"],[role=\"checkbox\"],[role=\"radio\"],[aria-haspopup]:not([aria-haspopup=\"false\"]),[aria-expanded],button[popovertarget],details>summary,input[type=\"radio\"],input[type=\"checkbox\"],select';" ++
-  "const els=[...document.querySelectorAll(sel)];" ++
-  s!"const el=els[{targetIdx}];if(!el)return 'ERR:not_found';el.click();return 'OK';" ++
+/-- Stable semantic control locator: finds the exact control by `(role, name, occurrence)` at click time,
+    eliminating DOM-index ref-shift bugs after reloads or dynamic banners. -/
+def clickByTargetJs (target : String) : String :=
+  let (base, occIdx) :=
+    match target.splitOn "#" with
+    | [b, nStr] => (b, nStr.toNat?.getD 0)
+    | _ => (target, 0)
+  let (wantRole, wantName) :=
+    match base.splitOn ":" with
+    | r :: rest => (r, String.intercalate ":" rest)
+    | [] => ("button", base)
+  let roleJson := (toJson wantRole).compress
+  let nameJson := (toJson wantName).compress
+  "(function(){" ++ sharedDomHelpersJs ++
+  "const modals=[...document.querySelectorAll('dialog[open],[role=\"dialog\"][aria-modal=\"true\"],[role=\"alertdialog\"][aria-modal=\"true\"]')].filter(isVis);" ++
+  "const activeModal=modals.length?modals[modals.length-1]:null;" ++
+  s!"const wantRole={roleJson};const wantName={nameJson};const wantOcc={occIdx};" ++
+  "const els=[...document.querySelectorAll(sel)];let seen=0;" ++
+  "for(const el of els){if(!isVis(el))continue;if(activeModal&&!activeModal.contains(el))continue;if(!unocc(el))continue;" ++
+  "const dis=el.hasAttribute('disabled')||el.getAttribute('aria-disabled')==='true'||!!el.disabled;if(dis)continue;" ++
+  "const tag=el.tagName.toLowerCase();const role=roleOf(el);const href=el.getAttribute('href')||'';" ++
+  "if(tag==='a'&&href)continue;" ++
+  "if(el instanceof HTMLInputElement&&el.type==='radio'&&el.checked)continue;" ++
+  "if(role==='radio'&&el.getAttribute('aria-checked')==='true')continue;" ++
+  "if(role==='tab'&&el.getAttribute('aria-selected')==='true')continue;" ++
+  "if(el.getAttribute('aria-pressed')==='true'){const grp=el.closest('[role=\"group\"]');if(grp&&grp.querySelector('[aria-pressed=\"false\"]'))continue;}" ++
+  "const name=nameOf(el);" ++
+  "if(role===wantRole&&name===wantName){if(seen===wantOcc){try{el.scrollIntoView({block:'center',inline:'nearest'});}catch(_){}el.click();return 'OK';}seen++;}}" ++
+  "return 'ERR:not_found:' + wantRole + ':' + wantName + '#' + wantOcc;" ++
   "})()"
 
-private def parseEvalJsonOutput (raw : String) : Except String Json := do
+/-- Check whether the current page has settled past SPA loading skeletons and `aria-busy`. -/
+private def pageSettleProbeJs : String :=
+  "(function(){" ++
+  "const busy=!!document.querySelector('[aria-busy=\"true\"],.skeleton,[data-skeleton=\"true\"]');" ++
+  "const ready=document.readyState==='complete';" ++
+  "const count=document.querySelectorAll('a[href],button,[role=\"button\"],[role=\"tab\"],[role=\"switch\"]').length;" ++
+  "return JSON.stringify({ready,busy,count,title:document.title||'',len:(document.body&&document.body.innerText?document.body.innerText.trim().length:0)});" ++
+  "})()"
+
+/-- Inject non-intrusive Motion (WAAPI/CSS animations, CLS, LoAF) + WebSocket/SSE telemetry probe. -/
+def motionAndWsProbeInitJs : String :=
+  "(function(){" ++
+  "if(window.__flowshotTrace)return 'ALREADY';" ++
+  "const t0=performance.now();" ++
+  "const st={t0,motion:[],ws:[]};" ++
+  "const relMs=()=>Math.max(0,Math.round(performance.now()-t0));" ++
+  "const layoutProps=new Set(['width','height','top','left','right','bottom','margin','margin-top','margin-left','margin-right','margin-bottom','padding','padding-top','padding-left','padding-right','padding-bottom','border-width','font-size','line-height','grid-template-columns','grid-template-rows']);" ++
+  "const descEl=(el)=>{if(!el||!(el instanceof Element))return '';const id=el.id?'#'+el.id:'';const cls=typeof el.className==='string'&&el.className.trim()?'.'+el.className.trim().split(/\\s+/).slice(0,2).join('.'):'';return (el.tagName.toLowerCase()+id+cls).slice(0,80);};" ++
+  "try{const poCls=new PerformanceObserver((list)=>{for(const e of list.getEntries()){if(!e.hadRecentInput&&typeof e.value==='number'&&e.value>0.001){const src=(e.sources&&e.sources[0]&&e.sources[0].node)?descEl(e.sources[0].node):'document';st.motion.push({tMs:relMs(),kind:'layout_shift',target:src,property:'layout',durationMs:0,value:e.value.toFixed(3),layoutThrashing:true});}}});poCls.observe({type:'layout-shift',buffered:true});}catch(_){}" ++
+  "try{const poLong=new PerformanceObserver((list)=>{for(const e of list.getEntries()){if(e.duration>=50){st.motion.push({tMs:relMs(),kind:'long_frame',target:e.name||'frame',property:'main-thread',durationMs:Math.round(e.duration),value:e.entryType||'longtask',layoutThrashing:false});}}});try{poLong.observe({type:'long-animation-frame',buffered:true});}catch(_){poLong.observe({type:'longtask',buffered:true});}}catch(_){}" ++
+  "document.addEventListener('transitionstart',(ev)=>{const prop=(ev.propertyName||'').toLowerCase();const dur=Math.round((ev.elapsedTime||0)*1000);st.motion.push({tMs:relMs(),kind:'transition',target:descEl(ev.target),property:prop,durationMs:dur,value:prop,layoutThrashing:layoutProps.has(prop)});},true);" ++
+  "document.addEventListener('animationstart',(ev)=>{st.motion.push({tMs:relMs(),kind:'animation',target:descEl(ev.target),property:ev.animationName||'css-animation',durationMs:0,value:ev.animationName||'',layoutThrashing:false});},true);" ++
+  "try{const OrigWS=window.WebSocket;if(OrigWS){window.WebSocket=function(url,protos){const ws=protos!==undefined?new OrigWS(url,protos):new OrigWS(url);const rec={tStartMs:relMs(),url:String(url),resourceType:'websocket',frames:[]};st.ws.push(rec);const origSend=ws.send.bind(ws);ws.send=function(d){try{rec.frames.push('>> '+String(d).slice(0,200));}catch(_){}return origSend(d);};ws.addEventListener('message',(m)=>{try{rec.frames.push('<< '+String(m.data).slice(0,200));}catch(_){}});return ws;};window.WebSocket.prototype=OrigWS.prototype;}}catch(_){}" ++
+  "try{const OrigES=window.EventSource;if(OrigES){window.EventSource=function(url,cfg){const es=cfg!==undefined?new OrigES(url,cfg):new OrigES(url);const rec={tStartMs:relMs(),url:String(url),resourceType:'eventsource',frames:[]};st.ws.push(rec);es.addEventListener('message',(m)=>{try{rec.frames.push('<< '+String(m.data).slice(0,200));}catch(_){}});return es;};window.EventSource.prototype=OrigES.prototype;}}catch(_){}" ++
+  "window.__flowshotTrace=st;return 'OK';" ++
+  "})()"
+
+/-- Harvest collected Motion/WAAPI/CLS/LoAF samples and WS/SSE frame logs from the page. -/
+def motionAndWsProbeHarvestJs : String :=
+  "(function(){" ++
+  "const st=window.__flowshotTrace||{t0:0,motion:[],ws:[]};" ++
+  "const relMs=()=>Math.max(0,Math.round(performance.now()-(st.t0||0)));" ++
+  "const layoutProps=new Set(['width','height','top','left','right','bottom','margin','margin-top','margin-left','margin-right','margin-bottom','padding','padding-top','padding-left','padding-right','padding-bottom','border-width','font-size','line-height','grid-template-columns','grid-template-rows']);" ++
+  "try{if(document.getAnimations){for(const a of document.getAnimations()){const eff=a.effect;const timing=eff&&eff.getTiming?eff.getTiming():{};const dur=typeof timing.duration==='number'&&isFinite(timing.duration)?Math.round(timing.duration):0;const kf=eff&&eff.getKeyframes?eff.getKeyframes():[];const props=new Set();for(const f of kf){for(const k of Object.keys(f)){if(k!=='offset'&&k!=='easing'&&k!=='composite'&&k!=='computedOffset')props.add(k);}}const pStr=[...props].join(',')||(a.animationName||'waapi');const thrash=[...props].some(p=>layoutProps.has(p.replace(/[A-Z]/g,m=>'-'+m.toLowerCase())));const tgt=(eff&&eff.target&&eff.target.tagName)?eff.target.tagName.toLowerCase():'element';st.motion.push({tMs:relMs(),kind:'animation',target:tgt,property:pStr,durationMs:dur,value:a.playState||'running',layoutThrashing:thrash});}}}catch(_){}" ++
+  "return JSON.stringify({motion:st.motion,ws:st.ws});" ++
+  "})()"
+
+def parseEvalJsonOutput (raw : String) : Except String Json := do
   let trimmed := raw.trimAscii.toString
   match Json.parse trimmed with
   | .ok (.str inner) => Json.parse inner
   | .ok obj => pure obj
   | .error e => Except.error s!"eval JSON parse failed: {e}"
 
-private def runAgentBrowser (session? cdp? : Option String) (subArgs : Array String) :
+def runAgentBrowser (session? cdp? : Option String) (subArgs : Array String) :
     IO (UInt32 × String × String) := do
   let mut args : Array String := #[]
   if let some s := session? then args := args ++ #["--session", s]
@@ -160,19 +241,179 @@ private def runAgentBrowser (session? cdp? : Option String) (subArgs : Array Str
   args := args ++ subArgs
   runCmd "agent-browser" args
 
+/-- Wait deterministically for SPA hydration / loading skeletons to settle (bounded to ~900ms). -/
+def waitForPageSettle (session? cdp? : Option String) (maxTicks : Nat := 7) : IO Unit := do
+  let mut prevSig := ""
+  let mut stableTicks : Nat := 0
+  for _ in [0:maxTicks] do
+    let (code, out, _) ← runAgentBrowser session? cdp? #["eval", pageSettleProbeJs]
+    if code == 0 then
+      match parseEvalJsonOutput out with
+      | .ok j =>
+          let ready := (j.getObjVal? "ready").bind Json.getBool? |>.toOption |>.getD false
+          let busy := (j.getObjVal? "busy").bind Json.getBool? |>.toOption |>.getD false
+          let cnt := (j.getObjVal? "count").bind Json.getNat? |>.toOption |>.getD 0
+          let len := (j.getObjVal? "len").bind Json.getNat? |>.toOption |>.getD 0
+          let ttl := (j.getObjVal? "title").bind Json.getStr? |>.toOption |>.getD ""
+          let sig := s!"{cnt}:{len}:{ttl}"
+          if ready && !busy && len > 0 && sig == prevSig then
+            stableTicks := stableTicks + 1
+            if stableTicks >= 1 then break
+          else
+            stableTicks := 0
+            prevSig := sig
+      | .error _ => pure ()
+    let _ ← runAgentBrowser session? cdp? #["wait", "120"]
+    pure ()
+
+/-- Parse `agent-browser console --json` and `agent-browser errors --json` into unified `ConsoleEntry` records. -/
+def collectBrowserConsole (session? cdp? : Option String) (tOffsetMs : Nat := 0) (clearAfter : Bool := false) :
+    IO (List ConsoleEntry) := do
+  let mut out : Array ConsoleEntry := #[]
+  let (cCode, cRaw, _) ← runAgentBrowser session? cdp? #["console", "--json"]
+  if cCode == 0 then
+    match Json.parse cRaw.trimAscii.toString with
+    | .ok j =>
+        let items? : Option (Array Json) :=
+          ((j.getObjVal? "data").bind (·.getObjVal? "messages") |>.bind Json.getArr?).toOption
+          |>.orElse fun _ => ((j.getObjVal? "messages").bind Json.getArr?).toOption
+          |>.orElse fun _ => j.getArr?.toOption
+        if let some arr := items? then
+          for item in arr do
+            let level := ((item.getObjVal? "type").bind Json.getStr?).toOption
+              |>.orElse (fun _ => ((item.getObjVal? "level").bind Json.getStr?).toOption)
+              |>.getD "log"
+            let text := ((item.getObjVal? "text").bind Json.getStr?).toOption
+              |>.orElse (fun _ => ((item.getObjVal? "message").bind Json.getStr?).toOption)
+              |>.getD ""
+            let src := ((item.getObjVal? "url").bind Json.getStr?).toOption
+              |>.orElse (fun _ => ((item.getObjVal? "source").bind Json.getStr?).toOption)
+              |>.getD ""
+            let line := (item.getObjVal? "line").bind Json.getNat? |>.toOption |>.getD 0
+            let col := (item.getObjVal? "column").bind Json.getNat? |>.toOption |>.getD 0
+            if !text.trimAscii.toString.isEmpty then
+              out := out.push { tMs := tOffsetMs, level, text, sourceUrl := src, line, col }
+    | .error _ => pure ()
+  let (eCode, eRaw, _) ← runAgentBrowser session? cdp? #["errors", "--json"]
+  if eCode == 0 then
+    match Json.parse eRaw.trimAscii.toString with
+    | .ok j =>
+        let items? : Option (Array Json) :=
+          ((j.getObjVal? "data").bind (·.getObjVal? "errors") |>.bind Json.getArr?).toOption
+          |>.orElse fun _ => ((j.getObjVal? "errors").bind Json.getArr?).toOption
+          |>.orElse fun _ => j.getArr?.toOption
+        if let some arr := items? then
+          for item in arr do
+            let text := ((item.getObjVal? "message").bind Json.getStr?).toOption
+              |>.orElse (fun _ => item.getStr?.toOption) |>.getD ""
+            let stack := (item.getObjVal? "stack").bind Json.getStr? |>.toOption |>.getD ""
+            if !text.trimAscii.toString.isEmpty then
+              out := out.push { tMs := tOffsetMs, level := "pageerror", text, stack }
+    | .error _ => pure ()
+  if clearAfter then
+    let _ ← runAgentBrowser session? cdp? #["console", "--clear"]
+    let _ ← runAgentBrowser session? cdp? #["errors", "--clear"]
+  pure out.toList
+
+/-- Parse `agent-browser network requests --json` into secret-redacted `NetworkEntry` records. -/
+def collectBrowserNetwork (session? cdp? : Option String) (tOffsetMs : Nat := 0) (clearAfter : Bool := false)
+    (fetchFailingBodies : Bool := false) : IO (List NetworkEntry) := do
+  let mut out : Array NetworkEntry := #[]
+  let (code, raw, _) ← runAgentBrowser session? cdp? #["network", "requests", "--json"]
+  if code == 0 then
+    match Json.parse raw.trimAscii.toString with
+    | .ok j =>
+        let items? : Option (Array Json) :=
+          ((j.getObjVal? "data").bind (·.getObjVal? "requests") |>.bind Json.getArr?).toOption
+          |>.orElse fun _ => ((j.getObjVal? "requests").bind Json.getArr?).toOption
+          |>.orElse fun _ => j.getArr?.toOption
+        if let some arr := items? then
+          for item in arr do
+            let reqId := ((item.getObjVal? "id").bind Json.getStr?).toOption
+              |>.orElse (fun _ => ((item.getObjVal? "requestId").bind Json.getStr?).toOption)
+              |>.getD ""
+            let method := (item.getObjVal? "method").bind Json.getStr? |>.toOption |>.getD "GET"
+            let url := (item.getObjVal? "url").bind Json.getStr? |>.toOption |>.getD ""
+            let status := (item.getObjVal? "status").bind Json.getNat? |>.toOption |>.getD 0
+            let rtype := ((item.getObjVal? "resourceType").bind Json.getStr?).toOption
+              |>.orElse (fun _ => ((item.getObjVal? "type").bind Json.getStr?).toOption)
+              |>.getD "fetch"
+            let dur := ((item.getObjVal? "duration").bind Json.getNat?).toOption
+              |>.orElse (fun _ => ((item.getObjVal? "durationMs").bind Json.getNat?).toOption)
+              |>.getD 0
+            let failed := (item.getObjVal? "failed").bind Json.getBool? |>.toOption |>.getD (status >= 400)
+            let errTxt := ((item.getObjVal? "errorText").bind Json.getStr?).toOption
+              |>.orElse (fun _ => ((item.getObjVal? "failureText").bind Json.getStr?).toOption)
+              |>.getD ""
+            let mut reqHeaders : List (String × String) := []
+            let mut resHeaders : List (String × String) := []
+            let mut reqBody : Option String := none
+            let mut resBody : Option String := none
+            if fetchFailingBodies && !reqId.isEmpty && (failed || status >= 400) then
+              let (dCode, dRaw, _) ← runAgentBrowser session? cdp? #["network", "request", reqId, "--json"]
+              if dCode == 0 then
+                if let .ok dj := Json.parse dRaw.trimAscii.toString then
+                  let payload := (dj.getObjVal? "data").toOption.getD dj
+                  if let .ok (.obj rh) := payload.getObjVal? "requestHeaders" then
+                    reqHeaders := rh.toList.filterMap fun (k, v) => v.getStr?.toOption.map (k, ·)
+                  if let .ok (.obj sh) := payload.getObjVal? "responseHeaders" then
+                    resHeaders := sh.toList.filterMap fun (k, v) => v.getStr?.toOption.map (k, ·)
+                  reqBody := (payload.getObjVal? "postData").bind Json.getStr? |>.toOption
+                  resBody := ((payload.getObjVal? "responseBody").bind Json.getStr?).toOption
+                    |>.orElse (fun _ => ((payload.getObjVal? "body").bind Json.getStr?).toOption)
+            if !url.isEmpty then
+              out := out.push (redactNetworkEntry {
+                tStartMs := tOffsetMs, tEndMs := tOffsetMs + dur, durationMs := dur,
+                requestId := reqId, method, url, status, resourceType := rtype,
+                failed := failed || status >= 400, errorText := errTxt,
+                reqHeaders, resHeaders, reqBody, resBody
+              })
+    | .error _ => pure ()
+  if clearAfter then
+    let _ ← runAgentBrowser session? cdp? #["network", "requests", "--clear"]
+  pure out.toList
+
+/-- Harvest motion samples and WS/SSE frame logs from the in-page `__flowshotTrace` probe. -/
+def harvestMotionAndWsProbe (session? cdp? : Option String) : IO (List MotionSample × List NetworkEntry) := do
+  let (code, out, _) ← runAgentBrowser session? cdp? #["eval", motionAndWsProbeHarvestJs]
+  if code != 0 then return ([], [])
+  match parseEvalJsonOutput out with
+  | .error _ => pure ([], [])
+  | .ok j =>
+      let motion : List MotionSample := match (j.getObjVal? "motion").bind Json.getArr? with
+        | .ok arr => arr.toList.filterMap fun item => (fromJson? item).toOption
+        | .error _ => []
+      let wsEntries : List NetworkEntry := match (j.getObjVal? "ws").bind Json.getArr? with
+        | .ok arr => arr.toList.filterMap fun item =>
+            let url := (item.getObjVal? "url").bind Json.getStr? |>.toOption |>.getD ""
+            if url.isEmpty then none
+            else
+              let tStart := (item.getObjVal? "tStartMs").bind Json.getNat? |>.toOption |>.getD 0
+              let rtype := (item.getObjVal? "resourceType").bind Json.getStr? |>.toOption |>.getD "websocket"
+              let frames := match (item.getObjVal? "frames").bind Json.getArr? with
+                | .ok fa => fa.toList.filterMap (fun v => v.getStr?.toOption)
+                | .error _ => []
+              some { tStartMs := tStart, tEndMs := tStart, durationMs := 0, method := "WS", url,
+                     status := 101, resourceType := rtype, wsFrames := frames }
+        | .error _ => []
+      pure (motion, wsEntries)
+
 /-- Create a Zero-Node Web / Electron driver backed by native `agent-browser` (or `--cdp`). -/
 def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
     (sessionName? cdpUrl? : Option String := none) (seed? : Option SeedConfig := none)
     (keepSessionOpen : Bool := false) : IO AppDriver := do
   let session := sessionName?.orElse (fun _ => some "flowshot-lean")
-  let lastControlsRef ← IO.mkRef (Std.HashMap.emptyWithCapacity : Std.HashMap String Nat)
+  let t0 ← IO.monoMsNow
 
   let reset : IO Unit := do
-    lastControlsRef.set {}
+    let _ ← runAgentBrowser session cdpUrl? #["console", "--clear"]
+    let _ ← runAgentBrowser session cdpUrl? #["errors", "--clear"]
+    let _ ← runAgentBrowser session cdpUrl? #["network", "requests", "--clear"]
     let (code, _, err) ← runAgentBrowser session cdpUrl? #["open", startTarget]
     if code != 0 then
       throw (IO.userError s!"agent-browser open failed ({code}): {err.trimAscii}")
-    let _ ← runAgentBrowser session cdpUrl? #["wait", "150"]
+    waitForPageSettle session cdpUrl?
+    let _ ← runAgentBrowser session cdpUrl? #["eval", motionAndWsProbeInitJs]
     pure ()
 
   let snapshot : IO DriverSnapshot := do
@@ -185,23 +426,26 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
     let curUrl := (j.getObjVal? "url").bind Json.getStr? |>.toOption |>.getD startTarget
     let title := ((j.getObjVal? "title").bind Json.getStr? |>.toOption |>.getD "").trimAscii.toString
     let httpStatus := (j.getObjVal? "status").bind Json.getNat? |>.toOption |>.getD 200
-    let location := locationPatternOf curUrl
+    let startOrigin := (parseHref startTarget startTarget).map (·.origin)
+    let curOrigin := (parseHref curUrl curUrl).map (·.origin)
+    let isCrossOrigin := match startOrigin, curOrigin with
+      | some o1, some o2 => o1 != o2
+      | _, _ => false
+    let baseLocation := locationPatternOf curUrl
+    let location := if isCrossOrigin then s!"external:{curOrigin.getD ""}{baseLocation}" else baseLocation
     let tree : List A11yNode :=
       match j.getObjVal? "tree" with
       | .ok tj => (parseA11yTree tj).toOption.getD []
       | .error _ => []
-    let startOrigin := (parseHref startTarget startTarget).map (·.origin)
     let curCanon := canonicalNavHref curUrl curUrl
     let mut actions : Array Action := #[]
     let mut counts : Std.HashMap String Nat := {}
-    let mut targetToDomIdx : Std.HashMap String Nat := {}
     if let .ok (.arr ctrls) := j.getObjVal? "controls" then
       for c in ctrls do
         let kind := (c.getObjVal? "kind").bind Json.getStr? |>.toOption |>.getD "click"
         let role := (c.getObjVal? "role").bind Json.getStr? |>.toOption |>.getD "button"
         let name := (c.getObjVal? "name").bind Json.getStr? |>.toOption |>.getD ""
         let href := (c.getObjVal? "href").bind Json.getStr? |>.toOption |>.getD ""
-        let idx := (c.getObjVal? "idx").bind Json.getNat? |>.toOption |>.getD 0
         if kind == "navigate" then
           if let some parsed := parseHref href curUrl then
             let sameOrigin := match startOrigin with | some o => parsed.origin == o | none => true
@@ -213,45 +457,69 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
         else if !name.isEmpty then
           let (tgt, c') := disambiguateTarget (role ++ ":" ++ name) counts
           counts := c'
-          targetToDomIdx := targetToDomIdx.insert tgt idx
           actions := actions.push { kind := "click", role, name, target := tgt }
     if let some seed := seed? then
       for extra in seed.extraUrls do
         if let some navHref := canonicalNavHref extra curUrl then
           actions := actions.push { kind := "navigate", role := "link", name := extra, target := navHref }
-    lastControlsRef.set targetToDomIdx
-    let (_, errOut, _) ← runAgentBrowser session cdpUrl? #["errors"]
-    let errLines := (errOut.splitOn "\n").filterMap fun ln =>
-      let t := ln.trimAscii.toString
-      if t.isEmpty || t.startsWith "No " || t.startsWith "✓" then none else some t
+    let nowMs ← IO.monoMsNow
+    let relMs := nowMs - t0
+    let consoleEntries ← collectBrowserConsole session cdpUrl? relMs true
+    let networkEntries ← collectBrowserNetwork session cdpUrl? relMs true false
+    let (motionSamples, wsEntries) ← harvestMotionAndWsProbe session cdpUrl?
+    let errLines := consoleEntries.filterMap fun c =>
+      let lv := c.level.toLower
+      if lv == "pageerror" then some c.text else none
     pure {
       location, url := curUrl, title := if title.isEmpty then location else title,
-      tree, actions := actions.toList, errors := errLines, httpStatus
+      tree, actions := actions.toList, errors := errLines,
+      consoleEntries, networkEntries := networkEntries ++ wsEntries, motionSamples, httpStatus
     }
 
   let perform (action : Action) : IO Unit := do
     if action.kind == "navigate" then
-      lastControlsRef.set {}
       let (code, _, err) ← runAgentBrowser session cdpUrl? #["open", action.target]
       if code != 0 then throw (IO.userError s!"navigate failed: {err.trimAscii}")
-      let _ ← runAgentBrowser session cdpUrl? #["wait", "150"]
+      waitForPageSettle session cdpUrl?
+      let _ ← runAgentBrowser session cdpUrl? #["eval", motionAndWsProbeInitJs]
+      pure ()
+    else if action.kind == "wait" then
+      let ms := action.target.toNat?.getD (action.value.bind String.toNat? |>.getD 250)
+      let _ ← runAgentBrowser session cdpUrl? #["wait", toString ms]
+      pure ()
+    else if action.kind == "press" then
+      let (code, _, err) ← runAgentBrowser session cdpUrl? #["press", action.target]
+      if code != 0 then throw (IO.userError s!"press failed: {err.trimAscii}")
+      let _ ← runAgentBrowser session cdpUrl? #["wait", "80"]
+      pure ()
+    else if action.kind == "fill" then
+      let val := action.value.getD ""
+      let (code, _, err) ← runAgentBrowser session cdpUrl? #["fill", action.target, val]
+      if code != 0 then throw (IO.userError s!"fill failed: {err.trimAscii}")
+      let _ ← runAgentBrowser session cdpUrl? #["wait", "80"]
+      pure ()
+    else if action.kind == "hover" then
+      let (code, _, err) ← runAgentBrowser session cdpUrl? #["hover", action.target]
+      if code != 0 then throw (IO.userError s!"hover failed: {err.trimAscii}")
+      let _ ← runAgentBrowser session cdpUrl? #["wait", "80"]
+      pure ()
+    else if action.kind == "scroll" then
+      let dir := if action.target.isEmpty then "down" else action.target
+      let px := action.value.getD "400"
+      let (code, _, err) ← runAgentBrowser session cdpUrl? #["scroll", dir, px]
+      if code != 0 then throw (IO.userError s!"scroll failed: {err.trimAscii}")
+      let _ ← runAgentBrowser session cdpUrl? #["wait", "120"]
       pure ()
     else
-      let domMap ← lastControlsRef.get
-      let targetIdx? := domMap.get? action.target
-      let idx ← match targetIdx? with
-        | some i => pure i
-        | none =>
-            -- Refresh DOM snapshot once if replay navigated directly
-            let _ ← snapshot
-            let refreshed ← lastControlsRef.get
-            match refreshed.get? action.target with
-            | some i => pure i
-            | none => throw (IO.userError s!"Control not found: {action.target}")
-      let (code, out, err) ← runAgentBrowser session cdpUrl? #["eval", clickControlJs idx]
+      -- Stable semantic control lookup eliminates DOM-index ref-shift across reloads
+      let (code, out, _) ← runAgentBrowser session cdpUrl? #["eval", clickByTargetJs action.target]
       if code != 0 || (out.splitOn "ERR:").length > 1 then
-        throw (IO.userError s!"click failed for {action.target}: {err.trimAscii} {out.trimAscii}")
-      let _ ← runAgentBrowser session cdpUrl? #["wait", "80"]
+        -- Retry once after a brief settle in case a SPA transition just rendered the control
+        waitForPageSettle session cdpUrl? 3
+        let (code2, out2, err2) ← runAgentBrowser session cdpUrl? #["eval", clickByTargetJs action.target]
+        if code2 != 0 || (out2.splitOn "ERR:").length > 1 then
+          throw (IO.userError s!"click failed for {action.target}: {err2.trimAscii} {out2.trimAscii}")
+      let _ ← runAgentBrowser session cdpUrl? #["wait", "100"]
       pure ()
 
   let screenshot (filePath : System.FilePath) : IO Unit := do
@@ -324,7 +592,17 @@ def createRuneDesktopDriver (runeBin sceneName : String) (theme : String := "dar
     if code != 0 then
       throw (IO.userError s!"rune binary exited {code}: {err.trimAscii}")
     match parseRuneTreeJson out sceneName with
-    | .ok snap => pure snap
+    | .ok snap =>
+        let stderrEntries : List ConsoleEntry :=
+          (err.splitOn "\n").filterMap fun ln =>
+            let t := ln.trimAscii.toString
+            if t.isEmpty then none
+            else
+              let lv := if (t.toLower.splitOn "error").length > 1 then "error"
+                else if (t.toLower.splitOn "warn").length > 1 then "warn"
+                else "info"
+              some { tMs := 0, level := lv, text := t, sourceUrl := "rune:stderr" }
+        pure { snap with consoleEntries := stderrEntries }
     | .error e => throw (IO.userError e)
 
   pure {

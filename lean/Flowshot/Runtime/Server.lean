@@ -23,6 +23,10 @@ private def contentTypeFor (path : String) : String :=
   else if l.endsWith ".css" then "text/css; charset=utf-8"
   else if l.endsWith ".json" then "application/json; charset=utf-8"
   else if l.endsWith ".png" then "image/png"
+  else if l.endsWith ".mp4" then "video/mp4"
+  else if l.endsWith ".webm" then "video/webm"
+  else if l.endsWith ".har" then "application/json; charset=utf-8"
+  else if l.endsWith ".jsonl" then "application/x-ndjson; charset=utf-8"
   else if l.endsWith ".svg" then "image/svg+xml"
   else if l.endsWith ".woff2" then "font/woff2"
   else if l.endsWith ".ico" then "image/x-icon"
@@ -51,6 +55,7 @@ private def parseQueryParams (query : String) : List (String × String) :=
 private def urlDecodeBasic (s : String) : String :=
   s.replace "%2F" "/" |>.replace "%2f" "/" |>.replace "%3A" ":" |>.replace "%3a" ":"
    |>.replace "%23" "#" |>.replace "%20" " " |>.replace "%2C" "," |>.replace "%2c" ","
+   |>.replace "%2E" "." |>.replace "%2e" "." |>.replace "%5C" "\\" |>.replace "%5c" "\\"
    |>.replace "+" " "
 
 private def parseRequestTarget (reqText : String) : String × String × String :=
@@ -91,8 +96,30 @@ private def handleWsCommand (ctx : EngineContext) (outDir : System.FilePath) (ra
         | "ping" =>
             pure (Json.mkObj [
               ("ok", toJson true), ("op", toJson "pong"),
-              ("commands", toJson (["ping", "states", "path", "all_paths", "constrained_path", "topology"] : List String))
+              ("commands", toJson (["ping", "states", "path", "all_paths", "constrained_path", "topology", "trace", "network", "console", "motion", "bugs", "personas"] : List String))
             ])
+        | "trace" | "network" | "console" | "motion" | "bugs" =>
+            let sec := if op == "trace" then "summary" else op
+            let res ← queryTrace ctx {
+              traceDir? := some outDir.toString
+              sectionName := sec
+              status? := (j.getObjVal? "status").bind Json.getStr? |>.toOption
+              method? := (j.getObjVal? "method").bind Json.getStr? |>.toOption
+              url? := (j.getObjVal? "url").bind Json.getStr? |>.toOption
+              failedOnly := (j.getObjVal? "failedOnly").bind Json.getBool? |>.toOption |>.getD false
+              level? := (j.getObjVal? "level").bind Json.getStr? |>.toOption
+              text? := (j.getObjVal? "text").bind Json.getStr? |>.toOption
+              stepIndex? := (j.getObjVal? "stepIndex").bind Json.getNat? |>.toOption
+            }
+            pure (Json.mkObj [("ok", toJson true), ("op", toJson op), ("result", res)])
+        | "personas" =>
+            let p := outDir / "persona-matrix.json"
+            if ← p.pathExists then
+              match Json.parse (← IO.FS.readFile p) with
+              | .ok pj => pure (Json.mkObj [("ok", toJson true), ("op", toJson "personas"), ("result", pj)])
+              | .error e => pure (Json.mkObj [("ok", toJson false), ("error", toJson e)])
+            else
+              pure (Json.mkObj [("ok", toJson false), ("error", toJson "No persona-matrix.json in output directory")])
         | "states" =>
             let bundle ← loadGraphBundle outDir
             pure (Json.mkObj [
@@ -253,10 +280,53 @@ private def handleHttpRequest (ctx : EngineContext) (outDir viewerDir : System.F
     match ← queryCodeZoomFromOutDir ctx outDir mode level focus? with
     | none => pure (jsonResponse 404 "Not Found" (Json.mkObj [("error", toJson "No code graph available for zoom")]))
     | some emitted => pure (jsonResponse 200 "OK" (toJson emitted))
+  else if pathname == "/api/trace" || pathname == "/api/trace/network" ||
+          pathname == "/api/trace/console" || pathname == "/api/trace/motion" ||
+          pathname == "/api/trace/bugs" then
+    try
+      let params := parseQueryParams query
+      let sec :=
+        if pathname == "/api/trace/network" then "network"
+        else if pathname == "/api/trace/console" then "console"
+        else if pathname == "/api/trace/motion" then "motion"
+        else if pathname == "/api/trace/bugs" then "bugs"
+        else (params.lookup "section").getD "summary"
+      let res ← queryTrace ctx {
+        traceDir? := some outDir.toString
+        sectionName := sec
+        status? := (params.lookup "status").map urlDecodeBasic
+        method? := (params.lookup "method").map urlDecodeBasic
+        url? := (params.lookup "url").map urlDecodeBasic
+        failedOnly := (params.lookup "failed").map (fun v => v == "1" || v == "true") |>.getD false
+        level? := (params.lookup "level").map urlDecodeBasic
+        text? := (params.lookup "q").map urlDecodeBasic
+        stepIndex? := (params.lookup "step").bind String.toNat?
+      }
+      pure (jsonResponse 200 "OK" res)
+    catch err =>
+      pure (jsonResponse 404 "Not Found" (Json.mkObj [("error", toJson (toString err))]))
+  else if pathname == "/api/personas" then
+    let p := outDir / "persona-matrix.json"
+    if ← p.pathExists then
+      pure (httpResponse 200 "OK" "application/json; charset=utf-8" (← IO.FS.readBinFile p))
+    else
+      pure (jsonResponse 404 "Not Found" (Json.mkObj [("error", toJson "No persona-matrix.json in output directory")]))
+  else if pathname.startsWith "/media/" then
+    let rel := urlDecodeBasic (pathname.drop 7).toString
+    if !isSafeRelPath rel then
+      pure (jsonResponse 400 "Bad Request" (Json.mkObj [("error", toJson "Invalid path")]))
+    else
+      let resolved? ← do
+        match ← resolveContainedFile (outDir / "media") rel with
+        | some p => pure (some p)
+        | none => resolveContainedFile (outDir / "trace" / "media") rel
+      match resolved? with
+      | some fp => pure (httpResponse 200 "OK" (contentTypeFor rel) (← IO.FS.readBinFile fp))
+      | none => pure (jsonResponse 404 "Not Found" (Json.mkObj [("error", toJson "Media file not found")]))
   else if pathname.startsWith "/screens/" || pathname.startsWith "/shots/" then
-    let rel :=
+    let rel := urlDecodeBasic (
       if pathname.startsWith "/screens/" then (pathname.drop 9).toString
-      else (pathname.drop 7).toString
+      else (pathname.drop 7).toString)
     if !isSafeRelPath rel then
       pure (jsonResponse 400 "Bad Request" (Json.mkObj [("error", toJson "Invalid path")]))
     else
