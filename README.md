@@ -2,9 +2,9 @@
 
 # flowshot
 
-**Formally verified deterministic flow/state explorer, path-finder, causal flight recorder, and static code algorithm/state-machine discovery engine — shipped as a single zero-Node Lean 4 binary and 27-tool MCP server.**
+**Formally verified deterministic flow/state explorer, path-finder, causal flight recorder, and static code algorithm/state-machine discovery engine. Shipped as a single zero-Node Lean 4 binary with a Code Mode MCP server.**
 
-`flowshot` models every software surface — **Web, Electron, Desktop (Anomaly Rune & macOS AX), Mobile (iOS & Android), CLI, TUI, HTTP/REST, WebSocket, MCP, and Static Source Code (16 languages)** — as a deterministic Labeled Transition System backed by **89 machine-checked Lean 4 theorems** (0 `sorryAx`, 0 external Lean dependencies).
+`flowshot` models every software surface — **Web, Electron, Desktop (Anomaly Rune & macOS AX), Mobile (iOS & Android), CLI, TUI, HTTP/REST, WebSocket, MCP, and Static Source Code (16 languages)** — as a deterministic Labeled Transition System backed by **101 machine-checked Lean 4 theorems** (0 `sorryAx`, 0 external Lean dependencies).
 
 ## Key Capabilities
 
@@ -57,7 +57,7 @@ This produces the standalone native binary at:
 /absolute/path/to/flowshot/lean/.lake/build/bin/flowshot
 ```
 
-Verify the build and all 89 formal theorems:
+Verify the build and all 101 formal theorems:
 
 ```bash
 ./lean/.lake/build/bin/flowshot self-test
@@ -83,7 +83,27 @@ ln -sf "$PWD/lean/.lake/build/bin/flowshot" /usr/local/bin/flowshot
 
 ## Setting Up with AI Agents (MCP)
 
-`flowshot` is designed MCP-first: `flowshot mcp` runs a pure JSON-RPC 2.0 stdio MCP server exposing **27 tools** and **4 workflow prompts**, with session-level workspace memory (`open_workspace`) and cached 16-language Codeflow IR.
+`flowshot` is designed MCP-first using **Code Mode** (modeled after Cloudflare's Code Mode pattern): `flowshot mcp` runs a pure JSON-RPC 2.0 stdio MCP server exposing a **single `code` tool** and **4 workflow prompts**. Agents write short JavaScript snippets against the typed `codemode.*` namespace instead of calling dozens of individual MCP tools, shrinking the stdio `tools/list` response from 23,419 chars to **5,742 chars** (~75% reduction).
+
+Scripts run inside a pure Lean 4, zero-Node sandboxed JavaScript runtime (`lean/Flowshot/CodeMode/*`) with zero external dependencies, fuel/parse-depth/call-depth/host-call caps, session-level workspace memory (`codemode.open_workspace`), and cached 16-language Codeflow IR. Key runtime behaviors:
+
+- **Input style:** pass either `async () => { ... }` (auto-invoked) or top-level statements with `await` and `return`.
+- **Discovery helpers:** `await codemode.search(query?)` searches visible operations and `await codemode.describe(name)` returns full parameter metadata.
+- **Image handles:** image-producing operations return opaque `{ handle, mimeType }` descriptors instead of base64. Returning a handle attaches its PNG as an MCP image block (up to 4 per execution), or call `codemode.emitImage(ref)`.
+- **Output cap:** text output is truncated at 24,000 characters (~6,000 estimated tokens) and suffixed with `--- TRUNCATED ---` when truncated.
+
+Example `code` tool call composing workspace binding, topology analysis, shortest-path lookup, and screenshot retrieval in one round trip:
+
+```js
+async () => {
+  await codemode.open_workspace({ outputDir: "./out/web", sourceDir: "./src" });
+  const topology = await codemode.analyze_topology({});
+  const target = topology.deadEnds?.[0] || "/settings";
+  const path = await codemode.find_path({ to: target });
+  const screen = await codemode.get_screen({ stateId: target });
+  return { deadEnds: topology.deadEnds, path, screen };
+};
+```
 
 > The command path is `flowshot` when it is on your `PATH`, `$HOME/.local/bin/flowshot` after the Quick Install, or `/ABS/PATH/TO/flowshot/lean/.lake/build/bin/flowshot` after a source build.
 
@@ -129,20 +149,23 @@ Register `flowshot` via T3 Code's MCP server manager (or `t3_mcp_server_update`)
 
 ### Read-Only Streamable HTTP MCP (Optional)
 
-When viewing an already-explored workspace with `flowshot view <outputDir> --port 4319`, a hardened read-only MCP endpoint is also served at `POST http://127.0.0.1:4319/mcp` (enforces local `Host`/`Origin`, `Content-Type: application/json`, 4 MB body limit, workspace path pinning, and read-only tools only).
+When viewing an already-explored workspace with `flowshot view <outputDir> --port 4319`, a hardened read-only Code Mode MCP endpoint is served at `POST http://127.0.0.1:4319/mcp`. It exposes the single `code` tool (`2,618`-char `tools/list` response) scoped to **9 workspace-pinned read-only operations**: `find_path`, `find_all_paths`, `find_constrained_path`, `analyze_topology`, `list_screens`, `get_screen`, `get_qa_checklist`, `discover_code_flows`, and `inspect_trace`. Directory/file path overrides (`outputDir`, `sourceDir`, `traceDir`, `baselineTraceDir`, `currentTraceDir`, `workspaceDir`, `beforeTraceDir`, `afterTraceDir`, `personasFile`) and command-spawning or mutating operations are rejected by policy. The HTTP endpoint also enforces local `Host`/`Origin`, `Content-Type: application/json`, and a 4 MB body limit (`413`).
 
 ### Recommended Agent Instructions (`AGENTS.md` / `CLAUDE.md`)
 
 Add a short snippet like this to your project's agent instructions so agents use `flowshot` systematically during QA and debugging:
 
 ```markdown
-## QA & Flow Verification (flowshot MCP)
+## QA & Flow Verification (flowshot Code Mode MCP)
 
-- To audit a running app without missing flows/states, call `explore_app` (with `sourceDir`), then `audit_coverage` and `analyze_topology`.
-- To understand code architecture, branches, finite state machines, or dead code statically, call `discover_code_flows` (or `analyze_code` with `mode: "algorithm"`).
-- To verify a PR/change, call `get_code_impact` with `changedPaths` and replay impacted flows with `record_flow`.
-- To debug animations, layout shifts, failed requests, or console errors, call `record_flow` (e.g. `fps: 60`, `slowMo: "0.25"`, `checkReducedMotion: true`), then `inspect_trace` and `extract_frames`.
-- To verify auth/RBAC boundaries across roles, call `explore_personas`.
+Call the `code` MCP tool with `async () => { ... }` scripts against `codemode.*` (use `codemode.search()` / `codemode.describe(name)` for parameter details):
+
+- To audit a running app without missing flows/states, run `codemode.explore_app` (with `sourceDir`), then `codemode.audit_coverage` and `codemode.analyze_topology` in one script.
+- To understand code architecture, branches, finite state machines, or dead code statically, run `codemode.discover_code_flows` (or `codemode.analyze_code` with `mode: "algorithm"`).
+- To verify a PR/change, call `codemode.get_code_impact` with `changedPaths`, compute `codemode.find_path` for each impacted state, and replay flows with `codemode.record_flow`.
+- To debug animations, layout shifts, failed requests, or console errors, call `codemode.record_flow` (e.g. `fps: 60`, `slowMo: "0.25"`, `checkReducedMotion: true`), then `codemode.inspect_trace` and `codemode.extract_frames`.
+- To verify auth/RBAC boundaries across roles, run `codemode.explore_personas`.
+- Returning an `{ handle, mimeType }` image descriptor from `get_screen`, `record_flow`, `record_stop`, `extract_frames`, or `compare_motion` attaches its PNG automatically (up to 4 per execution).
 ```
 
 ---
@@ -302,22 +325,41 @@ flowshot impact ./out/web --source ./src --changed src/components/Checkout.tsx
 
 ## MCP Tools & Prompts Reference
 
-### 27 MCP Tools
+### Single `code` Tool
 
-| Category                  | Tools                                                                                                                              |
-| :------------------------ | :--------------------------------------------------------------------------------------------------------------------------------- |
-| **Workspace & Discovery** | `open_workspace`, `explore_app`, `crawl_site`, `list_screens`, `get_screen`, `get_qa_checklist`, `audit_coverage`, `get_inventory` |
-| **Verified Path-Finding** | `find_path`, `find_all_paths`, `find_constrained_path`, `analyze_topology`                                                         |
-| **Codeflow & Algorithms** | `discover_code_flows`, `analyze_code`, `link_code`, `get_screen_code`, `get_code_impact`                                           |
-| **Flight Recorder**       | `record_flow`, `record_start`, `record_mark`, `record_stop`, `inspect_trace`, `extract_frames`, `compare_motion`, `assert_trace`   |
-| **Multi-Persona / RBAC**  | `explore_personas`, `diff_personas`                                                                                                |
+Both transports expose a single MCP tool named `code` accepting `{ code: string }`:
+
+- **stdio (`flowshot mcp`):** exposes all 27 `codemode.*` operations (`tools/list` response: 5,742 chars, down from 23,419 chars, ~75% reduction).
+- **HTTP (`POST /mcp`):** exposes the 9 read-only operations marked `(HTTP)` below, pinned to the active workspace (`tools/list` response: 2,618 chars).
+
+### 27 `codemode.*` Operations
+
+| Category      | Operations                                                                                                                              |
+| :------------ | :-------------------------------------------------------------------------------------------------------------------------------------- |
+| **Workspace** | `open_workspace`                                                                                                                        |
+| **Explore**   | `explore_app`, `crawl_site`                                                                                                             |
+| **Graph**     | `find_path` (HTTP), `find_all_paths` (HTTP), `find_constrained_path` (HTTP), `analyze_topology` (HTTP)                                  |
+| **Screens**   | `list_screens` (HTTP), `get_screen` (HTTP), `get_qa_checklist` (HTTP)                                                                   |
+| **Code**      | `audit_coverage`, `get_inventory`, `analyze_code`, `discover_code_flows` (HTTP), `link_code`, `get_screen_code`, `get_code_impact`      |
+| **Trace**     | `record_flow`, `record_start`, `record_mark`, `record_stop`, `inspect_trace` (HTTP), `extract_frames`, `compare_motion`, `assert_trace` |
+| **Persona**   | `explore_personas`, `diff_personas`                                                                                                     |
+
+### Sandbox Helper Methods
+
+| Helper                    | Purpose                                                                                             |
+| :------------------------ | :-------------------------------------------------------------------------------------------------- |
+| `codemode.search(query?)` | Filter visible operations by name, category, summary, or parameter name.                            |
+| `codemode.describe(name)` | Return full parameter types, required flags, descriptions, access mode, and HTTP policy for one op. |
+| `codemode.emitImage(ref)` | Explicitly attach an image from an opaque `{ handle, mimeType }` descriptor (max 4 PNGs per call).  |
 
 ### 4 Built-In MCP Prompts
 
-- `qa_audit_app` — End-to-end exhaustive flow exploration, coverage diff, and topology audit for any surface.
-- `code_impact_qa` — Compute states and replay paths impacted by changed source files.
-- `debug_motion_and_logs` — Capture high-FPS video, slow-mo, filmstrip, HAR, console, and motion jank audit.
-- `audit_rbac_personas` — Run multi-persona exploration and flag forbidden route/data leaks.
+Each prompt returns a ready-to-run Code Mode `code` script for the task:
+
+- `qa_audit_app` — End-to-end flow exploration, QA checklist, topology audit, and screenshot inspection.
+- `code_impact_qa` — Open workspace, compute impacted states for changed source files, and look up shortest replay paths.
+- `debug_motion_and_logs` — Capture 60fps video, slow-mo, filmstrip, HAR, console errors, and causal bug bundles.
+- `audit_rbac_personas` — Run multi-persona exploration and filter forbidden route/data leaks.
 
 ---
 
@@ -327,7 +369,7 @@ flowshot impact ./out/web --source ./src --changed src/components/Checkout.tsx
 # Build Lean 4 binary + viewer bundle
 vp run build
 
-# Verify all 89 Lean 4 theorems (0 sorryAx) + pure-Lean self-test suite
+# Verify all 101 Lean 4 theorems (0 sorryAx) + pure-Lean self-test suite
 vp run lint:lean
 
 # Run typecheck, oxlint, and formatting checks
@@ -337,4 +379,4 @@ vp run lint:types && vp run lint:oxlint && vp run lint:format
 vp run test
 ```
 
-See [`docs/lean-engine.md`](docs/lean-engine.md) for the formal architecture, Labeled Transition System design, and full list of 89 machine-checked Lean 4 theorems.
+See [`docs/lean-engine.md`](docs/lean-engine.md) for the formal architecture, Labeled Transition System design, and full list of 101 machine-checked Lean 4 theorems.

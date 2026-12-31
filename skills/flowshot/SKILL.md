@@ -5,7 +5,7 @@ description: Formally verified Lean 4 universal path-finder across Web, Electron
 
 # flowshot (Zero-Node Lean 4 Native Binary)
 
-`flowshot` is a single native Lean 4 binary (`lean/.lake/build/bin/flowshot`) with zero Node runtime dependencies and 65 machine-checked theorems.
+`flowshot` is a single native Lean 4 binary (`lean/.lake/build/bin/flowshot`) with zero Node runtime dependencies and 101 machine-checked theorems.
 
 ## Universal Path-Finding Across Every Surface
 
@@ -27,4 +27,4 @@ description: Formally verified Lean 4 universal path-finder across Web, Electron
   - Topology (reachability, dead-ends, cycles): `flowshot topology flowshot-output [--json]`
 - **TUI**: `flowshot tui flowshot-output` (interactive ANSI terminal path-finder)
 - **HTTP + WebSocket Server**: `flowshot view flowshot-output` serves `/api/path`, `/api/topology`, `/api/states`, `/api/manifest`, `/api/code-graph`, `/api/code-zoom`, and native RFC 6455 WebSocket `ws://127.0.0.1:<port>/ws`.
-- **MCP Server (Primary Agent Interface)**: `flowshot mcp` (stdio, 16 tools including stateful `open_workspace` + `explore_app`, `crawl_site`, `find_path`, `find_all_paths`, `find_constrained_path`, `analyze_topology`, `list_screens`, `get_screen` with inline PNG screenshots, `get_qa_checklist`, `audit_coverage`, `get_inventory`, `analyze_code`, `link_code`, `get_screen_code`, `get_code_impact`, plus workflow prompts `qa_audit_app` and `code_impact_qa`) and hardened read-only `POST /mcp` over HTTP.
+- **MCP Server (Primary Agent Interface, Code Mode)**: `flowshot mcp` (stdio JSON-RPC 2.0) exposes a single `code` tool backed by a pure Lean 4 sandboxed JavaScript runtime over all 27 `codemode.*` operations (`open_workspace`, `explore_app`, `crawl_site`, `find_path`, `find_all_paths`, `find_constrained_path`, `analyze_topology`, `list_screens`, `get_screen`, `get_qa_checklist`, `audit_coverage`, `get_inventory`, `analyze_code`, `discover_code_flows`, `link_code`, `get_screen_code`, `get_code_impact`, `record_flow`, `record_start`, `record_mark`, `record_stop`, `inspect_trace`, `extract_frames`, `compare_motion`, `assert_trace`, `explore_personas`, `diff_personas`), helpers (`codemode.search`, `codemode.describe`, `codemode.emitImage`), and 4 workflow prompts (`qa_audit_app`, `code_impact_qa`, `debug_motion_and_logs`, `audit_rbac_personas`). Hardened read-only `POST /mcp` over HTTP exposes `code` scoped to 9 workspace-pinned read-only operations (`find_path`, `find_all_paths`, `find_constrained_path`, `analyze_topology`, `list_screens`, `get_screen`, `get_qa_checklist`, `discover_code_flows`, `inspect_trace`).

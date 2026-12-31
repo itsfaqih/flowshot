@@ -6,7 +6,7 @@ The tools this project uses, chosen with the user. The other docs name the job; 
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Core product, CLI, crawler, analyzers   | Lean 4 (via `elan` / `lake`, pinned in `lean/lean-toolchain`), compiled to a single Zero-Node native binary (`lean/.lake/build/bin/flowshot`)                       |
 | Backend viewer HTTP server              | Native Lean 4 HTTP/1.1 server (`Std.Internal.UV.TCP` in `lean/Flowshot/Runtime/Server.lean`) — zero Node runtime dependency                                         |
-| MCP server                              | Native Lean 4 stdio JSON-RPC 2.0 server (`lean/Flowshot/Runtime/Mcp.lean`)                                                                                          |
+| MCP server                              | Native Lean 4 Code Mode stdio JSON-RPC 2.0 server (`lean/Flowshot/Runtime/Mcp.lean` + `lean/Flowshot/CodeMode/*`, Zero-Node pure Lean JS sandbox)                   |
 | Browser automation (product)            | `agent-browser` CLI / CDP (`lean/Flowshot/Runtime/Driver.lean`) — no Playwright or Electron Node dependency                                                         |
 | Native desktop / mobile drivers         | Anomaly Rune `--rune-bin` and external JSON stdio `--driver-cmd` bridge in Lean 4                                                                                   |
 | Web frontend (static browser UI)        | Vite + React 19 + TanStack Router (`apps/viewer`), built to static `apps/viewer/dist` and served by `flowshot view`                                                 |
@@ -15,7 +15,7 @@ The tools this project uses, chosen with the user. The other docs name the job; 
 | Task runner                             | Vite+ (`vp run`)                                                                                                                                                    |
 | Dev-server ports and URLs               | portless                                                                                                                                                            |
 | Linter (viewer & scripts)               | Oxlint, type-aware, through Vite+ (`vp lint`), with anti-slop rules at `tools/oxlint/anti-slop/`, and `eslint-plugin-playwright` for `e2e/`                         |
-| Lean 4 prover & verifier                | `vp run lint:lean` (`tools/lint-lean.ts`): runs `lake build`, verifies 55 theorems have zero `sorryAx` in `Flowshot/Verify.lean`, runs `flowshot self-test`         |
+| Lean 4 prover & verifier                | `vp run lint:lean` (`tools/lint-lean.ts`): runs `lake build`, verifies 101 theorems have zero `sorryAx` in `Flowshot/Verify.lean`, runs `flowshot self-test`        |
 | Workflow linter                         | actionlint 1.7.12, run from its Docker image (`rhysd/actionlint`)                                                                                                   |
 | Shell linter & formatter                | shellcheck 0.11.0 and shfmt 3.14.1, run from their Docker images (`koalaman/shellcheck`, `mvdan/shfmt`) over `install.sh` (`vp run lint:shell`)                     |
 | Release workflow                        | GitHub Actions matrix building macOS/Linux `arm64`/`x86_64` release tarballs and publishing GitHub Releases with `SHA256SUMS.txt` (`.github/workflows/release.yml`) |
