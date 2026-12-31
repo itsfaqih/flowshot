@@ -946,11 +946,10 @@ try {
       "--max-states",
       "30",
       "--max-steps",
-      "28",
+      "35",
     ]);
     const qaUi = readQa(uiOut);
     const locs = new Set(qaUi.discovered.map((s) => s.location));
-    const names = new Set(qaUi.transitions.map((t) => t.action.name));
     assert(qaUi.errors.length === 0, `UI discovery had errors: ${qaUi.errors.join("; ")}`);
     assert(
       locs.has("/hidden-footer"),
@@ -958,16 +957,51 @@ try {
     );
     assert(locs.has("/portal"), "Missed required-email submit_form transition to /portal");
     assert(locs.has("/menu-dest"), "Missed dropdown menu -> /menu-dest transition");
-    assert(names.has("More"), "Missed dropdown menu trigger 'More'");
-    assert(names.has("Sidebar"), "Missed sidebar toggle 'Sidebar'");
-    assert(names.has("FAQ Accordion"), "Missed <details><summary> accordion 'FAQ Accordion'");
-    assert(names.has("Sound FX"), "Missed parent-labeled unnamed role=switch 'Sound FX'");
+    assert(
+      qaUi.transitions.some(
+        (t) =>
+          t.action.name === "More" && t.action.kind === "disclose" && t.fromState !== t.toState,
+      ),
+      "Dropdown menu 'More' must be ranked disclose and transition to a distinct state",
+    );
+    assert(
+      qaUi.transitions.some(
+        (t) =>
+          t.action.name === "Sidebar" && t.action.kind === "disclose" && t.fromState !== t.toState,
+      ),
+      "Sidebar toggle 'Sidebar' must be ranked disclose and transition to a distinct state",
+    );
+    assert(
+      qaUi.transitions.some(
+        (t) =>
+          t.action.name === "FAQ Accordion" &&
+          t.action.kind === "disclose" &&
+          t.fromState !== t.toState,
+      ),
+      "<details><summary> 'FAQ Accordion' must be ranked disclose and transition to a distinct state",
+    );
+    assert(
+      qaUi.transitions.some(
+        (t) =>
+          t.action.name === "Sound FX" && t.action.kind === "disclose" && t.fromState !== t.toState,
+      ),
+      "Parent-labeled unnamed switch 'Sound FX' must be ranked disclose and transition to a distinct state",
+    );
     assert(
       qaUi.transitions.some((t) => t.action.name === "Pause demo" && t.fromState !== t.toState),
       "Toggle-verb 'Pause demo' collapsed onto same StateId",
     );
+    assert(
+      qaUi.transitions.some(
+        (t) => t.action.name === "A Template 3" && t.action.kind === "bulk_click",
+      ),
+      "Bulk template grid sibling #3 must be deprioritized to bulk_click",
+    );
   } finally {
     uiFixtureSrv.close();
+    spawnSync("agent-browser", ["--session", `flowshot-ui-disc-${process.pid}`, "close"], {
+      stdio: "ignore",
+    });
   }
 
   process.stdout.write(

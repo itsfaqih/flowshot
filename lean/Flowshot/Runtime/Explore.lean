@@ -468,11 +468,11 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
                     driver.perform work.action
                     Except.ok <$> driver.snapshot
                   else
+                    dirtyFromClick := true
                     driver.reset
                     for stepAct in work.replayPath do
                       driver.perform stepAct
                     driver.perform work.action
-                    dirtyFromClick := true
                     Except.ok <$> driver.snapshot
             catch err =>
               pure (Except.error (toString err))

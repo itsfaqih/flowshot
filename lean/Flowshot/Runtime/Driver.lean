@@ -109,7 +109,7 @@ private def sharedDomHelpersJs : String :=
   "if(tag==='aside')return 'complementary';if(tag==='dialog')return 'dialog';" ++
   "if(tag==='ul'||tag==='ol')return 'list';if(tag==='li')return 'listitem';" ++
   "if(tag==='table')return 'table';if(tag==='tr')return 'row';if(tag==='td')return 'cell';if(tag==='th')return 'columnheader';" ++
-  "if(tag==='form')return 'form';if(tag==='fieldset')return 'group';if(tag==='svg')return 'graphics-document';if(tag==='canvas')return 'canvas';" ++
+  "if(tag==='form')return 'form';if(tag==='fieldset'||tag==='details')return 'group';if(tag==='svg')return 'graphics-document';if(tag==='canvas')return 'canvas';" ++
   "if(tag==='select')return 'combobox';if(tag==='textarea')return 'textbox';" ++
   "if(tag==='input'){const t=(el.type||'text').toLowerCase();if(t==='checkbox')return 'checkbox';if(t==='radio')return 'radio';if(t==='password')return 'passwordbox';if(t==='submit'||t==='button')return 'button';return 'textbox';}" ++
   "if(/^h[1-6]$/.test(tag))return 'heading';return 'generic';};" ++
@@ -155,14 +155,14 @@ def domCollectJs : String :=
   "if(el instanceof Element&&!isVis(el))return null;" ++
   "const role=roleOf(el);const kids=[];" ++
   "if(role!=='graphics-document'){for(const c of el.children){const k=buildTree(c,depth+1);if(k)kids.push(k);}}" ++
-  "if(role==='generic'&&kids.length===1)return kids[0];" ++
-  "if(role==='generic'&&kids.length===0)return null;" ++
+  "const isPop=(()=>{try{return el.matches(':popover-open');}catch(_){return false;}})();" ++
+  "const isExp=el.getAttribute('aria-expanded')==='true'||(el.tagName.toLowerCase()==='details'&&el.hasAttribute('open'))||isPop;" ++
+  "if(role==='generic'&&!isExp&&kids.length===1)return kids[0];" ++
+  "if(role==='generic'&&!isExp&&kids.length===0)return null;" ++
   "const out={role};const st=[];" ++
   "if(role==='heading'){const lv=parseInt(el.tagName.slice(1),10);if(!isNaN(lv))out.level=lv;}" ++
   "if(el.getAttribute('aria-pressed')==='true')out.pressed=true;" ++
   "if(el.getAttribute('aria-selected')==='true')out.selected=true;" ++
-  "const isPop=(()=>{try{return el.matches(':popover-open');}catch(_){return false;}})();" ++
-  "const isExp=el.getAttribute('aria-expanded')==='true'||(el.tagName.toLowerCase()==='details'&&el.hasAttribute('open'))||isPop;" ++
   "if(isExp){out.expanded=true;const nm=normTx(nameOf(el)).slice(0,24).toLowerCase();if(nm)st.push('exp:'+nm);}" ++
   "if(el.getAttribute('aria-checked')==='true'||(el instanceof HTMLInputElement&&el.checked))out.checked=true;" ++
   "if(el.hasAttribute('disabled')||el.getAttribute('aria-disabled')==='true')out.disabled=true;" ++
@@ -287,11 +287,14 @@ def submitFormByTargetJs (target : String) (seedValuesJson : String := "{}") : S
   "const scopes=forms.length?forms:(document.querySelector('main')?[document.querySelector('main')]:[]);" ++
   "let seen=0;" ++
   "for(const fm of scopes){" ++
-  "const btns=[...fm.querySelectorAll('button[type=\"submit\"],button:not([type]),input[type=\"submit\"]')].filter(b=>isVis(b)&&!b.disabled&&!b.hasAttribute('disabled'));" ++
-  "const sub=btns.find(b=>nameOf(b)===wantBtn);if(!sub)continue;" ++
+  "if(!isVis(fm)||(activeScope&&!activeScope.contains(fm)))continue;" ++
+  "const inps=[...fm.querySelectorAll('input:not([type=\"hidden\"]):not([type=\"submit\"]):not([type=\"button\"]):not([type=\"radio\"]):not([disabled]),textarea:not([disabled])')].filter(isVis);" ++
+  "const needsFill=inps.some(i=>(i.type==='checkbox'&&!i.checked)||(i.type!=='checkbox'&&(i.required||i.type==='email'||i.type==='password')&&!(i.value||'').trim()));" ++
+  "if(!needsFill)continue;" ++
+  "const btns=[...fm.querySelectorAll('button[type=\"submit\"],button:not([type]),input[type=\"submit\"]')].filter(b=>isVis(b)&&!b.disabled&&!b.hasAttribute('disabled')&&!isDisclose(b,roleOf(b),nameOf(b)));" ++
+  "const sub=btns[0];if(!sub||nameOf(sub)!==wantBtn)continue;" ++
   "if(seen!==wantOcc){seen++;continue;}" ++
   "const u0=location.href;" ++
-  "const inps=[...fm.querySelectorAll('input:not([type=\"hidden\"]):not([type=\"submit\"]):not([type=\"button\"]):not([type=\"radio\"]):not([disabled]),textarea:not([disabled])')].filter(isVis);" ++
   "for(const i of inps){" ++
   "if(i.type==='checkbox'){if(!i.checked)i.click();continue;}" ++
   "if((i.value||'').trim())continue;" ++
@@ -613,17 +616,23 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
         let pairs := sd.formValues.map fun fv => (fv.matchPattern, toJson fv.value)
         (Json.mkObj pairs).compress
 
-  let restoreStorageIfNeeded : IO Unit := do
+  let restoreStorageIfNeeded : IO Bool := do
     if let some (lsJ, ssJ, idbsJ, clearCookies) ← initStorageRef.get then
-      let _ ← runAgentBrowser session cdpUrl? #["eval", restoreOriginStorageJs startOriginStr lsJ ssJ idbsJ]
+      let (rCode, rOut, _) ← runAgentBrowser session cdpUrl? #["eval", restoreOriginStorageJs startOriginStr lsJ ssJ idbsJ]
       if clearCookies then
         let _ ← runAgentBrowser session cdpUrl? #["cookies", "clear"]
+      let skipped := rCode != 0 || (rOut.splitOn "SKIP").length > 1
+      pure (!skipped)
+    else
+      pure true
 
   let reset : IO Unit := do
     let _ ← runAgentBrowser session cdpUrl? #["console", "--clear"]
     let _ ← runAgentBrowser session cdpUrl? #["errors", "--clear"]
     let _ ← runAgentBrowser session cdpUrl? #["network", "requests", "--clear"]
-    if (← initStorageRef.get).isNone then
+    let firstReset := (← initStorageRef.get).isNone
+    let mut deferredAuthCapture := false
+    if firstReset then
       -- Capture any pre-loaded auth storage & cookies on the same origin (e.g. via `state load`)
       -- before first open; fresh unauthenticated sessions start empty and reset hermetically.
       let mut lsJ := "{}"
@@ -640,20 +649,41 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
           if let some arr := ckArr? then
             if !arr.isEmpty then clearCookies := false
       let (cCode, cOut, _) ← runAgentBrowser session cdpUrl? #["eval", captureOriginStorageJs startOriginStr]
+      let mut matched := false
       if cCode == 0 then
         if let .ok cj := parseEvalJsonOutput cOut then
-          let matched := (cj.getObjVal? "matched").bind Json.getBool? |>.toOption |>.getD false
+          matched := (cj.getObjVal? "matched").bind Json.getBool? |>.toOption |>.getD false
           if matched then
             lsJ := (cj.getObjVal? "ls").toOption.map Json.compress |>.getD "{}"
             ssJ := (cj.getObjVal? "ss").toOption.map Json.compress |>.getD "{}"
             idbsJ := (cj.getObjVal? "idbs").toOption.map Json.compress |>.getD "[]"
+      if !clearCookies && !matched then
+        -- Pre-authenticated session still on `about:blank` (e.g. after `state load`):
+        -- capture its pre-loaded localStorage right after landing on `startOriginStr`.
+        deferredAuthCapture := true
       initStorageRef.set (some (lsJ, ssJ, idbsJ, clearCookies))
     else
-      restoreStorageIfNeeded
+      let restored ← restoreStorageIfNeeded
+      if !restored then
+        -- Currently on an external origin (e.g. OAuth/checkout): bounce back to startOrigin to
+        -- restore same-origin localStorage/IndexedDB cleanly before reopening startTarget.
+        let _ ← runAgentBrowser session cdpUrl? #["open", startTarget]
+        let _ ← restoreStorageIfNeeded
+        pure ()
     let (code, _, err) ← runAgentBrowser session cdpUrl? #["open", startTarget]
     if code != 0 then
       throw (IO.userError s!"agent-browser open failed ({code}): {err.trimAscii}")
     waitForPageSettle session cdpUrl?
+    if deferredAuthCapture then
+      let (cCode, cOut, _) ← runAgentBrowser session cdpUrl? #["eval", captureOriginStorageJs startOriginStr]
+      if cCode == 0 then
+        if let .ok cj := parseEvalJsonOutput cOut then
+          let matched := (cj.getObjVal? "matched").bind Json.getBool? |>.toOption |>.getD false
+          if matched then
+            let lsJ := (cj.getObjVal? "ls").toOption.map Json.compress |>.getD "{}"
+            let ssJ := (cj.getObjVal? "ss").toOption.map Json.compress |>.getD "{}"
+            let idbsJ := (cj.getObjVal? "idbs").toOption.map Json.compress |>.getD "[]"
+            initStorageRef.set (some (lsJ, ssJ, idbsJ, false))
     let _ ← runAgentBrowser session cdpUrl? #["eval", motionAndWsProbeInitJs]
     pure ()
 
