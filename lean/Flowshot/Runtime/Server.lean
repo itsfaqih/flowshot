@@ -8,6 +8,7 @@ import Flowshot.Codeflow.Analyze
 import Flowshot.Codeflow.Zoom
 import Flowshot.Runtime.Net
 import Flowshot.Runtime.Tui
+import Flowshot.Runtime.Mcp
 
 namespace Flowshot.Runtime.Server
 
@@ -21,6 +22,7 @@ open Flowshot.Codeflow.Analyze
 open Flowshot.Codeflow.Zoom
 open Flowshot.Runtime.Net
 open Flowshot.Runtime.Tui
+open Flowshot.Runtime.Mcp
 
 private def contentTypeFor (path : String) : String :=
   let l := path.toLower
@@ -218,9 +220,21 @@ private partial def runWsServerLoop (outDir : System.FilePath) (client : Socket)
             else buf := buf ++ chunk
 
 private def handleHttpRequest (outDir viewerDir : System.FilePath) (cachedIrRef : IO.Ref (Option CodeflowIR))
-    (rawReq : String) : IO ByteArray := do
-  let (_, pathname, query) := parseRequestTarget rawReq
-  if pathname == "/api/manifest" then
+    (rawReq : String) (reqBodyBytes : ByteArray := ByteArray.empty) : IO ByteArray := do
+  let (method, pathname, query) := parseRequestTarget rawReq
+  if method == "POST" && pathname == "/mcp" then
+    let bodyStr := bytesToUtf8Safe reqBodyBytes
+    match Json.parse bodyStr.trimAscii.toString with
+    | .error e =>
+        pure (jsonResponse 400 "Bad Request" (Json.mkObj [
+          ("jsonrpc", toJson "2.0"), ("id", Json.null),
+          ("error", Json.mkObj [("code", toJson (-32700 : Int)), ("message", toJson s!"Parse error: {e}")])
+        ]))
+    | .ok j =>
+        match ← handleJsonRpcMessage j with
+        | some resp => pure (jsonResponse 200 "OK" resp)
+        | none => pure (httpResponse 202 "Accepted" "application/json; charset=utf-8" ByteArray.empty)
+  else if pathname == "/api/manifest" then
     let p := outDir / "manifest.json"
     if ← p.pathExists then
       pure (httpResponse 200 "OK" "application/json; charset=utf-8" (← IO.FS.readBinFile p))
@@ -336,6 +350,7 @@ def serveViewer (outDir viewerDir : System.FilePath) (port : UInt16 := 4319) : I
   let boundPort := match actualAddr with | .v4 a => a.port | .v6 a => a.port
   IO.println s!"Viewer: http://127.0.0.1:{boundPort}"
   IO.println s!"WebSocket: ws://127.0.0.1:{boundPort}/ws"
+  IO.println s!"MCP HTTP: http://127.0.0.1:{boundPort}/mcp"
   IO.println s!"  output dir : {outDir}"
   IO.println s!"  viewer dir : {viewerDir}"
   (← IO.getStdout).flush
@@ -374,7 +389,18 @@ def serveViewer (outDir viewerDir : System.FilePath) (port : UInt16 := 4319) : I
                   let sp ← client.send #[bad]
                   let _ ← awaitUv sp
             else
-              let respBytes ← handleHttpRequest outDir viewerDir cachedIrRef hdrPart
+              let contentLen := min (((hdrs.lookup "content-length").bind String.toNat?).getD 0) 4194304
+              let mut fullBody := trailing
+              let mut reads : Nat := 0
+              while fullBody.size < contentLen && reads < 64 do
+                reads := reads + 1
+                let rp ← client.recv? 65536
+                match ← awaitUv rp with
+                | none => break
+                | some chunk =>
+                    if chunk.isEmpty then break
+                    fullBody := fullBody ++ chunk
+              let respBytes ← handleHttpRequest outDir viewerDir cachedIrRef hdrPart fullBody
               let sendProm ← client.send #[respBytes]
               let _ ← awaitUv sendProm
             let shutProm ← client.shutdown

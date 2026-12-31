@@ -34,6 +34,7 @@ structure ExploreOptions where
   maxSteps : Nat := 120
   samplesPerPattern : Nat := 2
   templateDedup : Bool := false
+  quiet : Bool := false
   destructiveKeywords : List String := ({} : ExplorerConfig).destructiveKeywords
   deriving Repr, Inhabited
 
@@ -410,7 +411,8 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
       errors := errors.push { url := startSnap.url, message := s!"screenshot {startId}: {err}" }
 
     sess := observeStart sess startId startSnap.title startSnap.location startSnap.actions
-    IO.println s!"state[d=0] {startId} {startSnap.location} \"{startSnap.title}\""
+    if !opts.quiet then
+      IO.println s!"state[d=0] {startId} {startSnap.location} \"{startSnap.title}\""
 
     -- Deterministic Lean 4 BFS exploration loop
     while !sess.queue.isEmpty && sess.stepsExecuted < sess.config.maxSteps do
@@ -455,9 +457,11 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
                   nextSnap.title ++ " · " ++ work.action.name
                 else nextSnap.title
               examplesByState := addExample examplesByState toId nextSnap.url true
-              IO.println s!"edge   {work.fromState} --[{work.action.role} \"{work.action.name}\"]--> {toId}"
+              if !opts.quiet then
+                IO.println s!"edge   {work.fromState} --[{work.action.role} \"{work.action.name}\"]--> {toId}"
               if isNew then
-                IO.println s!"state[d={work.depth + 1}] {toId} {nextSnap.location} \"{displayTitle}\""
+                if !opts.quiet then
+                  IO.println s!"state[d={work.depth + 1}] {toId} {nextSnap.location} \"{displayTitle}\""
                 kindByState := kindByState.insert toId (if work.action.kind == "navigate" then "page" else "state")
                 patternByState := patternByState.insert toId nextSnap.location
                 structByState := structByState.insert toId nextStruct

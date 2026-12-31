@@ -34,8 +34,19 @@ const McpToolsList = z.object({
 
 const McpToolCall = z.object({
   result: z.object({
-    content: z.array(z.object({ text: z.string() })),
+    content: z.array(
+      z.union([
+        z.object({ type: z.literal("text"), text: z.string() }),
+        z.object({ type: z.literal("image"), data: z.string(), mimeType: z.string() }),
+      ]),
+    ),
     isError: z.boolean(),
+  }),
+});
+
+const McpPromptsList = z.object({
+  result: z.object({
+    prompts: z.array(z.object({ name: z.string() })),
   }),
 });
 
@@ -204,11 +215,27 @@ try {
       qaWs.discovered.length >= 3 && qaWs.errors.length === 0,
       "WebSocket surface exploration",
     );
+
+    // Streamable HTTP MCP endpoint (`POST /mcp`)
+    const httpMcpResp = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "find_path", arguments: { outputDir: cliOut, to: goalId } },
+      }),
+    });
+
+    assert(httpMcpResp.status === 200, `Expected 200 on POST /mcp, got ${httpMcpResp.status}`);
+    const httpMcpCall = McpToolCall.parse(await httpMcpResp.json());
+    assert(!httpMcpCall.result.isError, "HTTP POST /mcp find_path isError");
   } finally {
     srv.kill("SIGTERM");
   }
 
-  // 5. MCP Path-Finding + MCP path/topology tool calls
+  // 5. MCP Path-Finding + stdio MCP server (15 tools, prompts, inline PNG image block, stdio purity)
   const mcpOut = join(tmp, "mcp-out");
   runBin([
     "explore",
@@ -225,6 +252,8 @@ try {
   const qaMcp = readQa(mcpOut);
   assert(qaMcp.discovered.length >= 2, "MCP surface exploration");
 
+  const mcpExploreOut = join(tmp, "mcp-explore-via-stdio");
+
   const mcpInput =
     [
       JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
@@ -239,30 +268,70 @@ try {
         jsonrpc: "2.0",
         id: 4,
         method: "tools/call",
-        params: { name: "analyze_topology", arguments: { outputDir: cliOut } },
+        params: { name: "get_screen", arguments: { outputDir: cliOut, stateId: goalId } },
       }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: {
+          name: "explore_app",
+          arguments: {
+            target: bin,
+            platform: "cli",
+            outputDir: mcpExploreOut,
+            maxDepth: 1,
+            maxSteps: 4,
+          },
+        },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", id: 6, method: "prompts/list", params: {} }),
     ].join("\n") + "\n";
 
   const mcpLines = runBin(["mcp"], mcpInput).trim().split("\n");
+  assert(mcpLines.length === 6, `Expected 6 pure JSON-RPC lines on stdout, got ${mcpLines.length}`);
   const toolsList = McpToolsList.parse(JSON.parse(mcpLines[1] ?? "{}"));
   const toolNames = new Set(toolsList.result.tools.map((t) => t.name));
 
   for (const required of [
+    "explore_app",
+    "crawl_site",
     "find_path",
     "find_all_paths",
     "find_constrained_path",
     "analyze_topology",
+    "list_screens",
+    "get_screen",
+    "audit_coverage",
+    "link_code",
   ]) {
     assert(toolNames.has(required), `MCP missing tool ${required}`);
   }
 
   const mcpPathCall = McpToolCall.parse(JSON.parse(mcpLines[2] ?? "{}"));
   assert(!mcpPathCall.result.isError, "MCP find_path isError");
-  const mcpPath = PathResponse.parse(JSON.parse(mcpPathCall.result.content[0]?.text ?? "{}"));
+  const firstText = mcpPathCall.result.content.find((c) => c.type === "text");
+  const mcpPath = PathResponse.parse(JSON.parse(firstText?.text ?? "{}"));
   assert(mcpPath.found && mcpPath.length >= 1, "MCP find_path result");
 
+  const screenCall = McpToolCall.parse(JSON.parse(mcpLines[3] ?? "{}"));
+  assert(!screenCall.result.isError, "MCP get_screen isError");
+  const imgBlock = screenCall.result.content.find((c) => c.type === "image");
+  assert(
+    imgBlock !== undefined &&
+      imgBlock.mimeType === "image/png" &&
+      imgBlock.data.startsWith("iVBORw0"),
+    "MCP get_screen inline PNG base64 image block",
+  );
+
+  const exploreCall = McpToolCall.parse(JSON.parse(mcpLines[4] ?? "{}"));
+  assert(!exploreCall.result.isError, "MCP explore_app stdio purity");
+
+  const promptsList = McpPromptsList.parse(JSON.parse(mcpLines[5] ?? "{}"));
+  assert(promptsList.result.prompts.length >= 2, "MCP prompts/list");
+
   process.stdout.write(
-    `5-surface live E2E PASS: CLI (${qaCli.discovered.length} states), TUI (${qaTui.discovered.length} states), HTTP, WebSocket, MCP (${toolsList.result.tools.length} tools).\n`,
+    `5-surface live E2E PASS: CLI (${qaCli.discovered.length} states), TUI (${qaTui.discovered.length} states), HTTP, WebSocket, MCP (${toolsList.result.tools.length} tools + ${promptsList.result.prompts.length} prompts + HTTP /mcp).\n`,
   );
 } finally {
   rmSync(tmp, { recursive: true, force: true });

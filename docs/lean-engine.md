@@ -24,9 +24,9 @@ Every software surface — **Web, Electron, Mobile, Desktop (Rune/AX), CLI, TUI,
 - **Path-Finding Served Across All 5 Interfaces:**
   - **CLI**: `flowshot path`, `flowshot topology`, `flowshot explore --platform cli|tui|http|ws|mcp|web|electron|desktop|mobile`.
   - **TUI** (`Tui.lean`): `flowshot tui [dir]` — interactive ANSI terminal graph & path-finding explorer (`[j/k]`, `[s]`, `[g]`, `[a]`, `[t]`, `[Tab]`, `[Esc]`, `[q]`).
-  - **HTTP** (`Server.lean`): `GET /api/path`, `GET /api/topology`, `GET /api/states`, `/api/manifest`, `/api/qa-report`, `/api/code-graph`, `/api/code-zoom`, `/shots/*`, and static `apps/viewer/dist`.
+  - **HTTP** (`Server.lean`): `GET /api/path`, `GET /api/topology`, `GET /api/states`, `POST /mcp` (Streamable HTTP MCP), `/api/manifest`, `/api/qa-report`, `/api/code-graph`, `/api/code-zoom`, `/shots/*`, and static `apps/viewer/dist`.
   - **WebSocket** (`Server.lean` + `Net.lean`): `GET /ws` RFC 6455 native Lean 4 WebSocket endpoint supporting real-time JSON commands (`ping`, `states`, `path`, `all_paths`, `constrained_path`, `topology`).
-  - **MCP** (`Mcp.lean`): `flowshot mcp` stdio JSON-RPC 2.0 server with 11 tools including `find_path`, `find_all_paths`, `find_constrained_path`, `analyze_topology`, and multi-surface `explore_app`.
+  - **MCP** (`Mcp.lean`): `flowshot mcp` stdio JSON-RPC 2.0 server (and `POST /mcp` over HTTP) with 15 tools (`explore_app`, `crawl_site`, `find_path`, `find_all_paths`, `find_constrained_path`, `analyze_topology`, `list_screens`, `get_screen` with inline PNG image blocks, `get_qa_checklist`, `audit_coverage`, `get_inventory`, `analyze_code`, `link_code`, `get_screen_code`, `get_code_impact`) plus workflow prompts (`qa_audit_app`, `code_impact_qa`).
 
 ## Proven Theorems (65 total, 0 `sorryAx`)
 
