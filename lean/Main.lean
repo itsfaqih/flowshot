@@ -324,16 +324,28 @@ private def runSelfTest : IO UInt32 := do
 
   -- 10. Verified Causal Trace: Secret Redaction, Attribution, Motion Audit, HAR, Bug Bundles & Regression Gate
   let rawNet : NetworkEntry := {
-    tStartMs := 150, tEndMs := 420, durationMs := 270, method := "POST", url := "http://127.0.0.1:8080/api/save",
+    tStartMs := 150, tEndMs := 420, durationMs := 270, method := "POST",
+    url := "http://127.0.0.1:8080/api/save?token=url-secret-123&page=1",
     status := 500, failed := true, errorText := "Internal Server Error",
-    reqHeaders := [("Authorization", "Bearer super-secret-jwt"), ("Content-Type", "application/json")],
-    reqBody := some "{\"email\":\"u@test\",\"password\":\"s3cr3t!\"}"
+    reqHeaders := [("Authorization", "Bearer super-secret-jwt"), ("X-Goog-Api-Key", "g-secret"), ("Content-Type", "application/json")],
+    reqBody := some "{\"email\":\"u@test\",\"accessToken\":\"tok\\\"escaped\",\"password\":\"s3cr3t!\"}",
+    wsFrames := [">> {\"clientSecret\":\"ws-secret-99\"}"]
   }
   let redactedNet := redactNetworkEntry rawNet
   if redactedNet.reqHeaders.lookup "Authorization" != some "[REDACTED]" ||
-     (redactedNet.reqBody.getD "").contains '3' ||
-     (generateCurl rawNet).contains 'j' && (generateCurl rawNet |>.splitOn "super-secret-jwt").length > 1 then
-    IO.eprintln "self-test failed: Trace secret redaction leaked token or password"; return 1
+     redactedNet.reqHeaders.lookup "X-Goog-Api-Key" != some "[REDACTED]" ||
+     (redactedNet.url.splitOn "url-secret-123").length > 1 ||
+     (redactedNet.reqBody.getD "" |>.splitOn "s3cr3t").length > 1 ||
+     (redactedNet.reqBody.getD "" |>.splitOn "escaped").length > 1 ||
+     (redactedNet.wsFrames.headD "" |>.splitOn "ws-secret-99").length > 1 ||
+     (redactSecretFields "user=a&password=formsecret&ok=1" |>.splitOn "formsecret").length > 1 ||
+     (generateCurl rawNet |>.splitOn "super-secret-jwt").length > 1 ||
+     (generateCurl rawNet |>.splitOn "url-secret-123").length > 1 then
+    IO.eprintln "self-test failed: Trace secret redaction leaked token, URL query, WS frame, or form secret"; return 1
+  if !isValidDeviceId "booted" || isValidDeviceId "a'; touch /tmp/pwn; '" || isValidDeviceId "-rf" ||
+     (parseValidPlaybackRate "0.25").isNone || (parseValidPlaybackRate "1.0").isNone ||
+     (parseValidPlaybackRate "1.0,\"evil\":true").isSome then
+    IO.eprintln "self-test failed: NativeRecorder device ID or playbackRate validator"; return 1
   let sampleSteps : List StepMarker :=
     [ { stepIndex := 0, action := { kind := "click", role := "button", name := "Save", target := "button:Save" }, label := "Save", tStartMs := 100, tEndMs := 500 } ]
   let attrNet := attributeNetwork sampleSteps [rawNet, rawNet, rawNet]
@@ -367,12 +379,21 @@ private def runSelfTest : IO UInt32 := do
   -- 11. Verified Multi-Persona Auth Graph & RBAC Leak Auditor
   let pAnon : PersonaSpec := {
     id := "anon", role := "anonymous", authKind := "anonymous",
-    headers := [("Authorization", "Bearer raw-leak"), ("X-Env", "$SAFE_REF")],
+    headers := [("Authorization", "Bearer raw-leak"), ("X-Auth-Token", "$ecret123!"), ("X-Env-Secret", "$SAFE_REF")],
     forbiddenPatterns := ["/admin/*"], allowedPatterns := ["/sign-in"]
   }
   let sanitizedP := sanitizePersonaSpec pAnon
-  if sanitizedP.headers.lookup "Authorization" != some "[REDACTED]" then
-    IO.eprintln "self-test failed: PersonaSpec secret sanitization"; return 1
+  if sanitizedP.headers.lookup "Authorization" != some "[REDACTED]" ||
+     sanitizedP.headers.lookup "X-Auth-Token" != some "[REDACTED]" ||
+     sanitizedP.headers.lookup "X-Env-Secret" != some "$SAFE_REF" then
+    IO.eprintln "self-test failed: PersonaSpec strict $ENV_VAR secret sanitization"; return 1
+  let rBroken : PersonaGraphSummary := {
+    personaId := "anon", role := "anonymous", authKind := "anonymous", outDir := "broken",
+    discovered := [], transitions := [], errors := ["Login failed"]
+  }
+  let brokenMatrix := auditPersonaAccess [pAnon] [rBroken] "http://127.0.0.1:3000" "web"
+  if brokenMatrix.passed || !brokenMatrix.findings.any (fun f => f.kind == "auth_error") then
+    IO.eprintln "self-test failed: Multi-persona RBAC auditor falsely passed on auth_error"; return 1
   let pAdmin : PersonaSpec := { id := "admin", role := "admin", authKind := "storage_state", allowedPatterns := ["/admin/users"] }
   let rAnon : PersonaGraphSummary := {
     personaId := "anon", role := "anonymous", authKind := "anonymous", outDir := "anon",
@@ -393,7 +414,7 @@ private def runSelfTest : IO UInt32 := do
   return 0
 
 private def printUsage : IO Unit := do
-  IO.println "flowshot 0.2.0 — Zero-Node Lean 4 Verified Universal Path-Finder & Agent MCP Server"
+  IO.println "flowshot 0.3.0 — Zero-Node Lean 4 Verified Universal Path-Finder, Flight Recorder & Agent MCP Server"
   IO.println ""
   IO.println "Commands:"
   IO.println "  flowshot mcp                          Primary Agent MCP stdio JSON-RPC server (26 tools + 4 prompts)"
@@ -432,7 +453,7 @@ def main (args : List String) : IO UInt32 := do
       IO.println "Run `flowshot --help` for full command reference."
       pure 0
   | ["version"] | ["--version"] | ["-v"] =>
-      IO.println "flowshot 0.2.0 (Lean 4 verified, Zero-Node)"
+      IO.println "flowshot 0.3.0 (Lean 4 verified, Zero-Node)"
       pure 0
   | ["self-test"] =>
       runSelfTest
@@ -593,7 +614,7 @@ def main (args : List String) : IO UInt32 := do
             seedFile? := (parseFlagValue rest "--seed").map System.FilePath.mk
           }
           let statusStr := if summary.complete then "COMPLETE" else if summary.budgetExhausted then "INCOMPLETE (budget exhausted)" else "INCOMPLETE"
-          IO.println s!"[flowshot 0.2.0 Lean 4 Zero-Node] {summary.platform} · {statusStr}"
+          IO.println s!"[flowshot 0.3.0 Lean 4 Zero-Node] {summary.platform} · {statusStr}"
           IO.println s!"{summary.discoveredCount} states, {summary.transitionCount} transitions, {summary.stepsExecuted} steps, {summary.errorCount} errors."
           IO.println s!"Wrote {summary.outDir}"
           if let some dig := summary.codeDigest then

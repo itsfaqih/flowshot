@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import Flowshot.Graph
 import Flowshot.Persona
+import Flowshot.Codeflow
 import Flowshot.Inventory
 import Flowshot.Runtime.Fs
 import Flowshot.Runtime.Driver
@@ -12,11 +13,18 @@ namespace Flowshot.Runtime.PersonaRunner
 open Lean (Json ToJson toJson FromJson fromJson?)
 open Flowshot.Graph
 open Flowshot.Persona
+open Flowshot.Codeflow (fnv1a64Hex)
 open Flowshot.Inventory
 open Flowshot.Runtime.Fs
 open Flowshot.Runtime.Driver
 open Flowshot.Runtime.SurfaceDrivers
 open Flowshot.Runtime.Explore
+
+private def safePersonaSlug (rawId : String) : String :=
+  let cleaned := String.ofList (rawId.toList.map fun c => if c.isAlphanum || c == '-' || c == '_' then c else '_')
+  let base := if cleaned.isEmpty then "persona" else cleaned
+  if base == rawId && !rawId.isEmpty then base
+  else base ++ "-" ++ (fnv1a64Hex rawId |>.take 6).toString
 
 /-- Resolve `$ENV_VAR` tokens inside auth header values or login form inputs at runtime
     without ever writing resolved secret values to disk. -/
@@ -67,56 +75,69 @@ def preparePersonaWebSession (persona : PersonaSpec) (defaultTarget : String) (c
       | some s => pure (s, false) -- user-managed session, do not close
       | none => throw (IO.userError s!"Persona `{persona.id}` has authKind `session` but missing `sessionName`")
   | _ =>
-      let safeId := String.ofList (persona.id.toList.map fun c => if c.isAlphanum || c == '-' || c == '_' then c else '_')
+      let safeId := safePersonaSlug persona.id
       let sess := s!"flowshot-p-{safeId}"
       -- Always start from a clean slate so no prior cookies/storage leak across personas
       let _ ← runAgentBrowser (some sess) cdp? #["close"]
-      if let some stPath := persona.storageStatePath then
-        let (code, _, err) ← runAgentBrowser (some sess) cdp? #["state", "load", stPath]
-        if code != 0 then
-          throw (IO.userError s!"Persona `{persona.id}` state load `{stPath}` failed: {err.trimAscii}")
-      if !persona.headers.isEmpty then
-        let resolvedHdrs ← resolvePersonaHeaders persona
-        let hdrJson := Json.mkObj (resolvedHdrs.map fun (k, v) => (k, toJson v))
-        let (code, _, err) ← runAgentBrowser (some sess) cdp? #["set", "headers", hdrJson.compress]
-        if code != 0 then
-          throw (IO.userError s!"Persona `{persona.id}` set headers failed: {err.trimAscii}")
-      if !persona.cookies.isEmpty then
-        for (ck, cv) in persona.cookies do
-          let resolvedV ← resolveEnvRef cv
-          let _ ← runAgentBrowser (some sess) cdp? #["cookies", "set", ck, resolvedV, "--url", target]
-          pure ()
-      if !persona.loginSteps.isEmpty then
-        let (oCode, _, oErr) ← runAgentBrowser (some sess) cdp? #["open", target]
-        if oCode != 0 then
-          throw (IO.userError s!"Persona `{persona.id}` login open failed: {oErr.trimAscii}")
-        waitForPageSettle (some sess) cdp?
-        for step in persona.loginSteps do
-          if step.kind == "navigate" then
-            let _ ← runAgentBrowser (some sess) cdp? #["open", step.target]
-            waitForPageSettle (some sess) cdp?
-          else if step.kind == "fill" then
-            let rawVal := step.value.getD ""
-            let val ← resolveEnvRef rawVal
-            let (code, _, err) ← runAgentBrowser (some sess) cdp? #["fill", step.target, val]
+      try
+        if let some stPath := persona.storageStatePath then
+          let (code, _, err) ← runAgentBrowser (some sess) cdp? #["state", "load", stPath]
+          if code != 0 then
+            throw (IO.userError s!"Persona `{persona.id}` state load `{stPath}` failed: {err.trimAscii}")
+        if !persona.headers.isEmpty then
+          let resolvedHdrs ← resolvePersonaHeaders persona
+          let hdrJson := Json.mkObj (resolvedHdrs.map fun (k, v) => (k, toJson v))
+          let (code, _, _) ← runAgentBrowser (some sess) cdp? #["set", "headers", hdrJson.compress]
+          if code != 0 then
+            throw (IO.userError s!"Persona `{persona.id}` set headers failed (exit {code})")
+        if !persona.cookies.isEmpty then
+          for (ck, cv) in persona.cookies do
+            let resolvedV ← resolveEnvRef cv
+            let (code, _, _) ← runAgentBrowser (some sess) cdp? #["cookies", "set", ck, resolvedV, "--url", target]
             if code != 0 then
-              throw (IO.userError s!"Persona `{persona.id}` login fill `{step.target}` failed: {err.trimAscii}")
-          else if step.kind == "press" then
-            let _ ← runAgentBrowser (some sess) cdp? #["press", step.target]
-            pure ()
-          else if step.kind == "wait" then
-            let ms := step.target.toNat?.getD 300
-            let _ ← runAgentBrowser (some sess) cdp? #["wait", toString ms]
-            pure ()
-          else
-            if step.target.contains ':' && !step.target.startsWith "#" && !step.target.startsWith "." then
-              let _ ← runAgentBrowser (some sess) cdp? #["eval", clickByTargetJs step.target]
+              throw (IO.userError s!"Persona `{persona.id}` cookies set `{ck}` failed (exit {code})")
+        if !persona.loginSteps.isEmpty then
+          let (oCode, _, oErr) ← runAgentBrowser (some sess) cdp? #["open", target]
+          if oCode != 0 then
+            throw (IO.userError s!"Persona `{persona.id}` login open failed: {oErr.trimAscii}")
+          waitForPageSettle (some sess) cdp?
+          for step in persona.loginSteps do
+            if step.kind == "navigate" then
+              let (nCode, _, nErr) ← runAgentBrowser (some sess) cdp? #["open", step.target]
+              if nCode != 0 then
+                throw (IO.userError s!"Persona `{persona.id}` login navigate `{step.target}` failed: {nErr.trimAscii}")
+              waitForPageSettle (some sess) cdp?
+            else if step.kind == "fill" then
+              let rawVal := step.value.getD ""
+              let val ← resolveEnvRef rawVal
+              let (code, _, _) ← runAgentBrowser (some sess) cdp? #["fill", step.target, val]
+              if code != 0 then
+                throw (IO.userError s!"Persona `{persona.id}` login fill `{step.target}` failed (exit {code})")
+            else if step.kind == "press" then
+              let (code, _, _) ← runAgentBrowser (some sess) cdp? #["press", step.target]
+              if code != 0 then
+                throw (IO.userError s!"Persona `{persona.id}` login press `{step.target}` failed (exit {code})")
+            else if step.kind == "wait" then
+              let ms := step.target.toNat?.getD 300
+              let _ ← runAgentBrowser (some sess) cdp? #["wait", toString ms]
               pure ()
             else
-              let _ ← runAgentBrowser (some sess) cdp? #["click", step.target]
-              pure ()
-            waitForPageSettle (some sess) cdp? 4
-      pure (sess, true)
+              if step.target.contains ':' && !step.target.startsWith "#" && !step.target.startsWith "." then
+                let (cCode, cOut, cErr) ← runAgentBrowser (some sess) cdp? #["eval", clickByTargetJs step.target]
+                if cCode != 0 || (cOut.splitOn "ERR:").length > 1 then
+                  throw (IO.userError s!"Persona `{persona.id}` login click `{step.target}` failed: {cErr.trimAscii}")
+              else
+                let (cCode, _, cErr) ← runAgentBrowser (some sess) cdp? #["click", step.target]
+                if cCode != 0 then
+                  throw (IO.userError s!"Persona `{persona.id}` login click `{step.target}` failed: {cErr.trimAscii}")
+              waitForPageSettle (some sess) cdp? 4
+        pure (sess, true)
+      catch err =>
+        try
+          let _ ← runAgentBrowser (some sess) cdp? #["close"]
+          pure ()
+        catch _ => pure ()
+        throw err
 
 /-- Load `PersonaSpec` list from a JSON file (`{ "personas": [...] }` or `[...]`). -/
 def loadPersonasFile (path : System.FilePath) : IO (List PersonaSpec) := do
@@ -162,7 +183,7 @@ def runMultiPersonaExplore (target : String) (personas : List PersonaSpec)
 
   let mut summaries : Array PersonaGraphSummary := #[]
   for p in personas do
-    let safeId := String.ofList (p.id.toList.map fun c => if c.isAlphanum || c == '-' || c == '_' then c else '_')
+    let safeId := safePersonaSlug p.id
     let pOut := outDir / "personas" / safeId
     let pTarget := p.startTarget.getD target
     let mut sessToClose? : Option String := none

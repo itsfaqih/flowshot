@@ -86,6 +86,8 @@ structure LiveRecording where
   harPath : System.FilePath
   nativeHandle? : Option NativeRecordingHandle := none
   steps : IO.Ref (Array StepMarker)
+  stepConsole : IO.Ref (Array ConsoleEntry)
+  stepNetwork : IO.Ref (Array NetworkEntry)
   linkedFiles : List String := []
 
 private def writeJsonLines [ToJson α] (path : System.FilePath) (items : List α) : IO Unit := do
@@ -123,9 +125,8 @@ def saveTraceBundle (outDir : System.FilePath) (bundle : TraceBundle)
   writeJsonLines (outDir / "network.jsonl") bundle.network
   IO.FS.writeFile (outDir / "motion.json") (toJson bundle.motion).pretty
   IO.FS.writeFile (outDir / "motion-audit.json") (toJson motionAudit).pretty
-  let harOut := outDir / "network.har"
-  if !(← harOut.pathExists) then
-    IO.FS.writeFile harOut (buildHarJson bundle).pretty
+  -- Always write secret-redacted HAR 1.2 from verified `buildHarJson` (never raw unredacted browser HAR!)
+  IO.FS.writeFile (outDir / "network.har") (buildHarJson bundle).pretty
   if !bugBundles.isEmpty then
     let bugsDir := outDir / "bug-bundles"
     IO.FS.createDirAll bugsDir
@@ -254,6 +255,8 @@ def startLiveRecording (req : RecordRequest) : IO LiveRecording := do
   let videoPath := req.outDir / "media" / "recording.mp4"
   let harPath := req.outDir / "network.har"
   let stepsRef ← IO.mkRef (#[] : Array StepMarker)
+  let stepConRef ← IO.mkRef (#[] : Array ConsoleEntry)
+  let stepNetRef ← IO.mkRef (#[] : Array NetworkEntry)
 
   if req.platform == "ios" || req.platform == "android" || (req.platform == "mobile" && (req.iosUdid?.isSome || req.androidSerial?.isSome)) then
     match ← startNativeCapture req.platform videoPath req.iosUdid? req.androidSerial? with
@@ -266,48 +269,70 @@ def startLiveRecording (req : RecordRequest) : IO LiveRecording := do
           filmstripFrames := req.filmstripFrames, playbackRate := "1.0",
           reducedMotion := false, session? := none, cdp? := none, keepSession := false,
           mockRoutes := [], offline := false, videoPath, harPath,
-          nativeHandle? := some handle, steps := stepsRef, linkedFiles := req.linkedFiles
+          nativeHandle? := some handle, steps := stepsRef,
+          stepConsole := stepConRef, stepNetwork := stepNetRef, linkedFiles := req.linkedFiles
         }
 
   -- Web / Electron live recording via `agent-browser` + optional CDP animation clock control
   let session := req.session?.orElse (fun _ => some ("flowshot-rec-" ++ recId))
   let keepSess := req.keepSession || req.session?.isSome
-  if req.reducedMotion then
-    let _ ← runAgentBrowser session req.cdp? #["set", "media", "light", "reduced-motion"]
-    pure ()
-  applyFaultInjection session req.cdp? req.offline req.mockRoutes
-  let _ ← runAgentBrowser session req.cdp? #["console", "--clear"]
-  let _ ← runAgentBrowser session req.cdp? #["errors", "--clear"]
-  let _ ← runAgentBrowser session req.cdp? #["network", "requests", "--clear"]
-  if req.har then
-    let _ ← runAgentBrowser session req.cdp? #["network", "har", "start", "--content", "text"]
-    pure ()
-  if !req.target.isEmpty then
-    let (code, _, err) ← runAgentBrowser session req.cdp? #["open", req.target]
-    if code != 0 then throw (IO.userError s!"record_start open failed: {err.trimAscii}")
-    waitForPageSettle session req.cdp?
-  if req.motionTelemetry then
-    let _ ← runAgentBrowser session req.cdp? #["eval", motionAndWsProbeInitJs]
-    pure ()
-  if let some pr := req.playbackRate? then
-    if let some wsUrl ← getActiveCdpUrl session req.cdp? then
-      let _ ← setCdpAnimationPlaybackRate wsUrl pr
+  let validRate? := req.playbackRate?.bind fun pr =>
+    if (parseValidPlaybackRate pr).isSome then some pr else none
+  try
+    if req.reducedMotion then
+      let _ ← runAgentBrowser session req.cdp? #["set", "media", "light", "reduced-motion"]
       pure ()
-  if req.video then
-    let mut recArgs : Array String := #["record", "start", videoPath.toString, "--fps", toString (max 1 (min req.fps 60))]
-    if req.cursor then recArgs := recArgs.push "--cursor"
-    let (rCode, _, rErr) ← runAgentBrowser session req.cdp? recArgs
-    if rCode != 0 then
-      throw (IO.userError s!"agent-browser record start failed: {rErr.trimAscii}")
+    applyFaultInjection session req.cdp? req.offline req.mockRoutes
+    let _ ← runAgentBrowser session req.cdp? #["console", "--clear"]
+    let _ ← runAgentBrowser session req.cdp? #["errors", "--clear"]
+    let _ ← runAgentBrowser session req.cdp? #["network", "requests", "--clear"]
+    if !req.target.isEmpty then
+      let (code, _, err) ← runAgentBrowser session req.cdp? #["open", req.target]
+      if code != 0 then throw (IO.userError s!"record_start open failed: {err.trimAscii}")
+      waitForPageSettle session req.cdp?
+    if req.motionTelemetry then
+      let _ ← runAgentBrowser session req.cdp? #["eval", motionAndWsProbeInitJs]
+      pure ()
+    if let some pr := validRate? then
+      if let some wsUrl ← getActiveCdpUrl session req.cdp? then
+        let _ ← setCdpAnimationPlaybackRate wsUrl pr
+        pure ()
+    if req.video then
+      let mut recArgs : Array String := #["record", "start", videoPath.toString, "--fps", toString (max 1 (min req.fps 60))]
+      if req.cursor then recArgs := recArgs.push "--cursor"
+      let (rCode, _, rErr) ← runAgentBrowser session req.cdp? recArgs
+      if rCode != 0 then
+        throw (IO.userError s!"agent-browser record start failed: {rErr.trimAscii}")
+  catch err =>
+    -- Roll back any partial setup so sessions, routes, media, and playback rate never leak
+    try clearFaultInjection session req.cdp? req.offline req.mockRoutes catch _ => pure ()
+    if req.reducedMotion then
+      try
+        let _ ← runAgentBrowser session req.cdp? #["set", "media", "light"]
+        pure ()
+      catch _ => pure ()
+    if validRate?.isSome then
+      try
+        if let some wsUrl ← getActiveCdpUrl session req.cdp? then
+          let _ ← setCdpAnimationPlaybackRate wsUrl "1.0"
+          pure ()
+      catch _ => pure ()
+    if !keepSess then
+      try
+        let _ ← runAgentBrowser session req.cdp? #["close"]
+        pure ()
+      catch _ => pure ()
+    throw err
 
   pure {
     id := recId, platform := req.platform, target := req.target, outDir := req.outDir,
     createdAt, startMonoMs, fps := req.fps, cursor := req.cursor, video := req.video,
     har := req.har, slowMo? := req.slowMo?, filmstrip := req.filmstrip,
-    filmstripFrames := req.filmstripFrames, playbackRate := req.playbackRate?.getD "1.0",
+    filmstripFrames := req.filmstripFrames, playbackRate := validRate?.getD "1.0",
     reducedMotion := req.reducedMotion, session? := session, cdp? := req.cdp?,
     keepSession := keepSess, mockRoutes := req.mockRoutes, offline := req.offline,
-    videoPath, harPath, nativeHandle? := none, steps := stepsRef, linkedFiles := req.linkedFiles
+    videoPath, harPath, nativeHandle? := none, steps := stepsRef,
+    stepConsole := stepConRef, stepNetwork := stepNetRef, linkedFiles := req.linkedFiles
   }
 
 def markLiveRecording (liveRec : LiveRecording) (label : String) (action? : Option Action := none)
@@ -315,6 +340,12 @@ def markLiveRecording (liveRec : LiveRecording) (label : String) (action? : Opti
   let cur ← liveRec.steps.get
   let idx := cur.size
   let tStart := (← IO.monoMsNow) - liveRec.startMonoMs
+  -- Flush any pre-step ambient console/network logs before starting this step window
+  if liveRec.nativeHandle?.isNone then
+    let preCon ← collectBrowserConsole liveRec.session? liveRec.cdp? tStart true
+    let preNet ← collectBrowserNetwork liveRec.session? liveRec.cdp? tStart true true
+    for c in preCon do liveRec.stepConsole.modify (·.push c)
+    for n in preNet do liveRec.stepNetwork.modify (·.push n)
   let act := action?.getD { kind := "mark", role := "mark", name := label, target := label }
   if liveRec.nativeHandle?.isNone && action?.isSome then
     performRecordAction liveRec.session? liveRec.cdp? act
@@ -322,6 +353,12 @@ def markLiveRecording (liveRec : LiveRecording) (label : String) (action? : Opti
       let _ ← runAgentBrowser liveRec.session? liveRec.cdp? #["wait", toString settleMs]
       pure ()
   let tEnd := (← IO.monoMsNow) - liveRec.startMonoMs
+  -- Harvest and causally stamp console & network events emitted during this step window
+  if liveRec.nativeHandle?.isNone then
+    let stepCon ← collectBrowserConsole liveRec.session? liveRec.cdp? tEnd true
+    let stepNet ← collectBrowserNetwork liveRec.session? liveRec.cdp? tEnd true true
+    for c in stepCon do liveRec.stepConsole.modify (·.push { c with stepIndex := some idx })
+    for n in stepNet do liveRec.stepNetwork.modify (·.push { n with stepIndex := some idx })
   let marker : StepMarker := { stepIndex := idx, action := act, label, tStartMs := tStart, tEndMs := tEnd }
   liveRec.steps.modify (·.push marker)
   pure marker
@@ -332,39 +369,44 @@ def stopLiveRecording (liveRec : LiveRecording) (baselineTraceDir? : Option Syst
   let steps := (← liveRec.steps.get).toList
 
   let mut videoFile? : Option System.FilePath := none
-  let mut harRel? : Option String := none
-  let mut consoleEntries : List ConsoleEntry := []
-  let mut networkEntries : List NetworkEntry := []
+  let mut consoleEntries : List ConsoleEntry := (← liveRec.stepConsole.get).toList
+  let mut networkEntries : List NetworkEntry := (← liveRec.stepNetwork.get).toList
   let mut motionSamples : List MotionSample := []
 
   match liveRec.nativeHandle? with
   | some nh =>
       let (vid?, osLogs) ← stopNativeCapture nh
       videoFile? := vid?
-      consoleEntries := osLogs
+      consoleEntries := consoleEntries ++ osLogs
   | none =>
       try
         if liveRec.video then
           let _ ← runAgentBrowser liveRec.session? liveRec.cdp? #["record", "stop"]
           if ← liveRec.videoPath.pathExists then videoFile? := some liveRec.videoPath
-        if liveRec.har then
-          let (hCode, _, _) ← runAgentBrowser liveRec.session? liveRec.cdp? #["network", "har", "stop", liveRec.harPath.toString]
-          if hCode == 0 && (← liveRec.harPath.pathExists) then
-            harRel? := some "network.har"
-        consoleEntries ← collectBrowserConsole liveRec.session? liveRec.cdp? durationMs false
-        networkEntries ← collectBrowserNetwork liveRec.session? liveRec.cdp? durationMs false true
+        let tailCon ← collectBrowserConsole liveRec.session? liveRec.cdp? durationMs false
+        let tailNet ← collectBrowserNetwork liveRec.session? liveRec.cdp? durationMs false true
         let (mSamples, wsEntries) ← harvestMotionAndWsProbe liveRec.session? liveRec.cdp?
+        consoleEntries := consoleEntries ++ tailCon
+        networkEntries := networkEntries ++ tailNet ++ wsEntries
         motionSamples := mSamples
-        networkEntries := networkEntries ++ wsEntries
       finally
-        clearFaultInjection liveRec.session? liveRec.cdp? liveRec.offline liveRec.mockRoutes
-        if liveRec.playbackRate != "1.0" then
-          if let some wsUrl ← getActiveCdpUrl liveRec.session? liveRec.cdp? then
-            let _ ← setCdpAnimationPlaybackRate wsUrl "1.0"
+        try clearFaultInjection liveRec.session? liveRec.cdp? liveRec.offline liveRec.mockRoutes catch _ => pure ()
+        if liveRec.reducedMotion then
+          try
+            let _ ← runAgentBrowser liveRec.session? liveRec.cdp? #["set", "media", "light"]
             pure ()
+          catch _ => pure ()
+        if liveRec.playbackRate != "1.0" then
+          try
+            if let some wsUrl ← getActiveCdpUrl liveRec.session? liveRec.cdp? then
+              let _ ← setCdpAnimationPlaybackRate wsUrl "1.0"
+              pure ()
+          catch _ => pure ()
         if !liveRec.keepSession then
-          let _ ← runAgentBrowser liveRec.session? liveRec.cdp? #["close"]
-          pure ()
+          try
+            let _ ← runAgentBrowser liveRec.session? liveRec.cdp? #["close"]
+            pure ()
+          catch _ => pure ()
 
   let attrConsole := attributeConsole steps consoleEntries
   let attrNetwork := attributeNetwork steps networkEntries
@@ -377,7 +419,7 @@ def stopLiveRecording (liveRec : LiveRecording) (baselineTraceDir? : Option Syst
     createdAt := liveRec.createdAt, durationMs, fps := liveRec.fps,
     playbackRate := liveRec.playbackRate, reducedMotion := liveRec.reducedMotion,
     videoPath := vidRel?, slowMoPath := slowRel?, filmstripPath := stripRel?,
-    harPath := harRel?.orElse (fun _ => some "network.har"),
+    harPath := if liveRec.har then some "network.har" else none,
     stepClips := clips, steps, console := attrConsole, network := attrNetwork, motion := attrMotion
   }
   let anomalies := detectTraceAnomalies baseBundle 1500 liveRec.linkedFiles
@@ -465,25 +507,30 @@ def recordFlow (req : RecordRequest) :
     return ← recordRuneFlow req rb
 
   let liveRec ← startLiveRecording req
-  let mut execErrs : Array ConsoleEntry := #[]
-  if req.steps.isEmpty then
-    if liveRec.nativeHandle?.isNone && req.settleMs > 0 then
-      let _ ← runAgentBrowser liveRec.session? liveRec.cdp? #["wait", toString req.settleMs]
-      pure ()
-    else if req.settleMs > 0 then
-      IO.sleep req.settleMs.toUInt32
-    else
-      pure ()
-  else
-    for act in req.steps do
-      try
-        let _ ← markLiveRecording liveRec (if act.name.isEmpty then act.target else act.name) (some act) req.settleMs
-        pure ()
-      catch err =>
-        let tNow := (← IO.monoMsNow) - liveRec.startMonoMs
-        execErrs := execErrs.push { tMs := tNow, level := "error", text := s!"Step `{act.name}` failed: {err}" }
-
-  let (bundle0, _, _, reg?) ← stopLiveRecording liveRec req.baselineTraceDir?
+  let execErrsRef ← IO.mkRef (#[] : Array ConsoleEntry)
+  let (bundle0, _, _, reg?) ←
+    try
+      if req.steps.isEmpty then
+        if liveRec.nativeHandle?.isNone && req.settleMs > 0 then
+          let _ ← runAgentBrowser liveRec.session? liveRec.cdp? #["wait", toString req.settleMs]
+          pure ()
+        else if req.settleMs > 0 then
+          IO.sleep req.settleMs.toUInt32
+        else
+          pure ()
+      else
+        for act in req.steps do
+          try
+            let _ ← markLiveRecording liveRec (if act.name.isEmpty then act.target else act.name) (some act) req.settleMs
+            pure ()
+          catch err =>
+            let tNow := (← IO.monoMsNow) - liveRec.startMonoMs
+            execErrsRef.modify (·.push { tMs := tNow, level := "error", text := s!"Step `{act.name}` failed: {err}" })
+      stopLiveRecording liveRec req.baselineTraceDir?
+    catch err =>
+      let _ ← try stopLiveRecording liveRec none catch _ => pure (({ id := liveRec.id, platform := liveRec.platform, target := liveRec.target } : TraceBundle), auditMotion [] none, [], none)
+      throw err
+  let execErrs ← execErrsRef.get
   let bundle1 :=
     if execErrs.isEmpty then bundle0
     else
@@ -502,12 +549,17 @@ def recordFlow (req : RecordRequest) :
           session? := none, keepSession := false
         }
         let rmRec ← startLiveRecording rmReq
-        for act in req.steps do
+        let (rmBundle, _, _, _) ←
           try
-            let _ ← markLiveRecording rmRec act.name (some act) req.settleMs
-            pure ()
-          catch _ => pure ()
-        let (rmBundle, _, _, _) ← stopLiveRecording rmRec none
+            for act in req.steps do
+              try
+                let _ ← markLiveRecording rmRec act.name (some act) req.settleMs
+                pure ()
+              catch _ => pure ()
+            stopLiveRecording rmRec none
+          catch err =>
+            let _ ← try stopLiveRecording rmRec none catch _ => pure (({ id := rmRec.id, platform := rmRec.platform, target := rmRec.target } : TraceBundle), auditMotion [] none, [], none)
+            throw err
         pure (some rmBundle.motion)
       catch _ => pure none
     else pure none

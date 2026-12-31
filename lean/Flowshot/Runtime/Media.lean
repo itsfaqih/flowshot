@@ -11,6 +11,11 @@ private def runTool (cmd : String) (args : Array String) : IO (UInt32 × String 
   catch err =>
     pure (127, "", toString err)
 
+/-- Guard filesystem paths passed to `ffmpeg` so leading `-` is never parsed as an option flag. -/
+private def safeFfmpegPath (p : System.FilePath) : String :=
+  let s := p.toString
+  if s.startsWith "-" then "./" ++ s else s
+
 /-- Format milliseconds into `SS.mmm` seconds string suitable for `ffmpeg -ss` / `-to`. -/
 def formatMsAsSec (ms : Nat) : String :=
   let secs := ms / 1000
@@ -154,18 +159,22 @@ def imagesToVideo (framePaths : List System.FilePath) (outputVideo : System.File
   if let some parent := outputVideo.parent then IO.FS.createDirAll parent
   let listPath := outputVideo.withExtension "concat.txt"
   let dur := if fps == 0 then "0.500" else formatMsAsSec (max 100 (1000 / fps))
-  let lines := existing.map fun p =>
-    let escaped := p.toString.replace "'" "'\\''"
-    s!"file '{escaped}'\nduration {dur}"
-  let lastEscaped := (existing.getLast!).toString.replace "'" "'\\''"
-  let content := String.intercalate "\n" (lines ++ [s!"file '{lastEscaped}'"]) ++ "\n"
+  let lines := existing.filterMap fun p =>
+    let s := safeFfmpegPath p
+    if s.contains '\n' || s.contains '\r' then none
+    else
+      let escaped := s.replace "'" "'\\''"
+      some s!"file '{escaped}'\nduration {dur}"
+  if lines.isEmpty then return false
+  let lastClean := (safeFfmpegPath (existing.getLast!)).replace "'" "'\\''"
+  let content := String.intercalate "\n" (lines ++ [s!"file '{lastClean}'"]) ++ "\n"
   IO.FS.writeFile listPath content
   let (code, _, _) ← runTool "ffmpeg" #[
     "-y", "-hide_banner", "-loglevel", "error",
-    "-f", "concat", "-safe", "0", "-i", listPath.toString,
+    "-f", "concat", "-safe", "0", "-i", safeFfmpegPath listPath,
     "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
     "-vsync", "vfr", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-movflags", "+faststart",
-    outputVideo.toString
+    safeFfmpegPath outputVideo
   ]
   try IO.FS.removeFile listPath catch _ => pure ()
   pure (code == 0 && (← outputVideo.pathExists))

@@ -424,7 +424,8 @@ def createHttpDriver (startUrl : String) (seed? : Option SeedConfig := none)
             let pat := locationPatternOf u
             actions := actions.push { kind := "http", role := "GET", name := "GET " ++ pat, target := u }
     let loc := "GET " ++ locationPatternOf targetUrl
-    lastCaptureRef.set s!"GET {targetUrl}\nHTTP {resp.status} ({baseCtype})\n\n{resp.body.take 4000}"
+    let safeBodyPreview := redactSecretFields ((resp.body.take 4000).toString)
+    lastCaptureRef.set s!"GET {redactUrl targetUrl}\nHTTP {resp.status} ({baseCtype})\n\n{safeBodyPreview}"
     let netEntry : NetworkEntry := redactNetworkEntry {
       tStartMs := reqStart, tEndMs := reqEnd, durationMs := dur,
       method := "GET", url := targetUrl, status := resp.status,

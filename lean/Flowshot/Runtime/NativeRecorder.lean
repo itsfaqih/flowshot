@@ -5,7 +5,7 @@ import Flowshot.Runtime.Media
 
 namespace Flowshot.Runtime.NativeRecorder
 
-open Lean (Json ToJson toJson)
+open Lean (Json JsonNumber ToJson toJson)
 open Flowshot.Trace
 open Flowshot.Runtime.Net
 open Flowshot.Runtime.Media
@@ -21,28 +21,69 @@ private def runCmd (cmd : String) (args : Array String) : IO (UInt32 × String �
 -- 1. Pure-Lean CDP Animation Clock Control (`Animation.setPlaybackRate`)
 -- ============================================================================
 
+/-- Strictly parse and validate a finite positive decimal playback rate (`0.05`..`10.0`),
+    preventing malformed JSON or CDP payload injection. -/
+def parseValidPlaybackRate (raw : String) : Option JsonNumber :=
+  let t := raw.trimAscii.toString
+  if t.isEmpty || t.length > 10 then none
+  else
+    let parts := t.splitOn "."
+    match parts with
+    | [whole] =>
+        if whole.isEmpty || !whole.toList.all Char.isDigit then none
+        else match whole.toNat? with
+          | some w => if w >= 1 && w <= 10 then some (JsonNumber.fromInt w) else none
+          | none => none
+    | [whole, frac] =>
+        if whole.isEmpty || frac.isEmpty || !whole.toList.all Char.isDigit || !frac.toList.all Char.isDigit then none
+        else match whole.toNat?, frac.toNat? with
+          | some w, some f =>
+              let exp := frac.length
+              let scale := 10 ^ exp
+              let num := w * scale + f
+              -- Require 0.05 <= rate <= 10.0 (5/100 <= num/scale <= 10)
+              if num * 100 >= 5 * scale && num <= 10 * scale then
+                some { mantissa := Int.ofNat num, exponent := exp }
+              else none
+          | _, _ => none
+    | _ => none
+
 /-- Send Chrome DevTools Protocol `Animation.enable` + `Animation.setPlaybackRate` directly
-    over our pure-Lean RFC 6455 WebSocket client (`Runtime.Net`) to slow CSS/WAAPI animations
-    without losing frames during ultra-fast micro-interaction captures. -/
+    over our pure-Lean RFC 6455 WebSocket client (`Runtime.Net`). Always sends `"1.0"` too
+    so stopping a recording reliably restores normal animation speed on kept sessions. -/
 def setCdpAnimationPlaybackRate (cdpWsUrl : String) (playbackRate : String) : IO Bool := do
-  let rateTrim := playbackRate.trimAscii.toString
-  if rateTrim.isEmpty || rateTrim == "1" || rateTrim == "1.0" then return true
-  try
-    let ws ← wsConnect cdpWsUrl
-    try
-      wsSendText ws "{\"id\":1,\"method\":\"Animation.enable\"}"
-      let _ ← wsRecvText? ws 1500
-      wsSendText ws s!"\{\"id\":2,\"method\":\"Animation.setPlaybackRate\",\"params\":\{\"playbackRate\":{rateTrim}}}"
-      let _ ← wsRecvText? ws 1500
-      pure true
-    finally
-      wsClose ws
-  catch _ =>
-    pure false
+  match parseValidPlaybackRate playbackRate with
+  | none => pure false
+  | some rateNum =>
+      try
+        let ws ← wsConnect cdpWsUrl
+        try
+          let enableMsg := Json.mkObj [("id", toJson (1 : Nat)), ("method", toJson "Animation.enable")]
+          let setMsg := Json.mkObj [
+            ("id", toJson (2 : Nat)),
+            ("method", toJson "Animation.setPlaybackRate"),
+            ("params", Json.mkObj [("playbackRate", Json.num rateNum)])
+          ]
+          wsSendText ws enableMsg.compress
+          let _ ← wsRecvText? ws 1500
+          wsSendText ws setMsg.compress
+          let _ ← wsRecvText? ws 1500
+          pure true
+        finally
+          wsClose ws
+      catch _ =>
+        pure false
 
 -- ============================================================================
--- 2. Native Mobile (iOS Simulator / Android Emulator) & Desktop Log Parsers
+-- 2. Strict Device ID Validation & OS Log Parsers
 -- ============================================================================
+
+/-- Validate an iOS Simulator UDID or Android ADB serial: non-empty, no leading `-`,
+    and strictly `[A-Za-z0-9._:-]`. Blocks option injection and command injection. -/
+def isValidDeviceId (id : String) : Bool :=
+  let t := id.trimAscii.toString
+  !t.isEmpty && t.length <= 128 && !t.startsWith "-" &&
+    t.toList.all fun c => c.isAlphanum || c == '-' || c == '_' || c == '.' || c == ':'
 
 /-- Parse `xcrun simctl spawn <udid> log show --style compact` output into unified `ConsoleEntry` records. -/
 def parseIosLogs (raw : String) (maxEntries : Nat := 300) : List ConsoleEntry :=
@@ -58,7 +99,7 @@ def parseIosLogs (raw : String) (maxEntries : Nat := 300) : List ConsoleEntry :=
            (lower.splitOn "exception").length > 1 then "error"
         else if (lower.splitOn " warn").length > 1 then "warn"
         else "info"
-      some { tMs := idx * 10, level, text := (t.take 400).toString, sourceUrl := "ios:simctl" }
+      some { tMs := idx * 10, level, text := (redactSecretFields (t.take 400).toString), sourceUrl := "ios:simctl" }
 
 /-- Parse `adb logcat -d -v time` output into unified `ConsoleEntry` records. -/
 def parseAndroidLogcat (raw : String) (maxEntries : Nat := 300) : List ConsoleEntry :=
@@ -74,63 +115,82 @@ def parseAndroidLogcat (raw : String) (maxEntries : Nat := 300) : List ConsoleEn
         else if (t.splitOn " W/").length > 1 || (t.splitOn " W ").length > 1 then "warn"
         else if (t.splitOn " D/").length > 1 || (t.splitOn " V/").length > 1 then "debug"
         else "info"
-      some { tMs := idx * 10, level, text := (t.take 400).toString, sourceUrl := "android:logcat" }
+      some { tMs := idx * 10, level, text := (redactSecretFields (t.take 400).toString), sourceUrl := "android:logcat" }
 
 -- ============================================================================
--- 3. Unified Native Capture Session Handle (iOS / Android / Rune Desktop)
+-- 3. Unified Native Capture Session Handle (Direct Spawn — Zero `/bin/sh -c`!)
 -- ============================================================================
+
+private abbrev NullStdioCfg : IO.Process.StdioConfig :=
+  { stdin := .null, stdout := .null, stderr := .null }
 
 structure NativeRecordingHandle where
   platform : String
   videoPath : System.FilePath
-  pidFile : Option System.FilePath := none
+  child : IO.Process.Child NullStdioCfg
   androidSerial : Option String := none
   iosUdid : Option String := none
   androidRemotePath : Option String := none
-  deriving Repr, Inhabited
 
 /-- Start native background video capture on iOS Simulator (`xcrun simctl io recordVideo`)
-    or Android Emulator (`adb shell screenrecord`). -/
+    or Android Emulator (`adb shell screenrecord`) via direct `IO.Process.spawn`
+    with explicit argument arrays (zero shell interpolation, strict device ID validation). -/
 def startNativeCapture (platform : String) (videoPath : System.FilePath)
     (iosUdid? androidSerial? : Option String := none) : IO (Except String NativeRecordingHandle) := do
   if let some parent := videoPath.parent then IO.FS.createDirAll parent
-  let pidFile := videoPath.withExtension "rec.pid"
   if platform == "ios" || (platform == "mobile" && iosUdid?.isSome) then
     let udid := iosUdid?.getD "booted"
-    let shCmd :=
-      s!"xcrun simctl io '{udid}' recordVideo --codec=h264 --force '{videoPath}' >/dev/null 2>&1 & echo $! > '{pidFile}'"
-    let (code, _, err) ← runCmd "/bin/sh" #["-c", shCmd]
-    if code != 0 then
-      return .error s!"Failed to start iOS simctl recording: {err.trimAscii}"
+    if !isValidDeviceId udid then
+      return .error s!"Invalid iOS Simulator UDID: `{udid}`"
+    let child ← IO.Process.spawn {
+      cmd := "xcrun"
+      args := #["simctl", "io", udid, "recordVideo", "--codec=h264", "--force", videoPath.toString]
+      stdin := .null, stdout := .null, stderr := .null
+    }
     IO.sleep 250
-    return .ok { platform := "ios", videoPath, pidFile := some pidFile, iosUdid := some udid }
+    if let some code ← child.tryWait then
+      return .error s!"xcrun simctl recordVideo exited immediately with status {code}"
+    return .ok { platform := "ios", videoPath, child, iosUdid := some udid }
   else if platform == "android" || (platform == "mobile" && androidSerial?.isSome) then
+    if let some s := androidSerial? then
+      if !isValidDeviceId s then
+        return .error s!"Invalid Android serial: `{s}`"
     let remote := "/sdcard/flowshot_rec.mp4"
-    let serialFlag := match androidSerial? with
-      | some s => s!"-s '{s}' "
-      | none => ""
-    let shCmd :=
-      s!"adb {serialFlag}shell screenrecord --time-limit 180 '{remote}' >/dev/null 2>&1 & echo $! > '{pidFile}'"
-    let (code, _, err) ← runCmd "/bin/sh" #["-c", shCmd]
-    if code != 0 then
-      return .error s!"Failed to start Android screenrecord: {err.trimAscii}"
+    let serialArgs : Array String := match androidSerial? with
+      | some s => #["-s", s]
+      | none => #[]
+    let child ← IO.Process.spawn {
+      cmd := "adb"
+      args := serialArgs ++ #["shell", "screenrecord", "--time-limit", "180", remote]
+      stdin := .null, stdout := .null, stderr := .null
+    }
     IO.sleep 250
+    if let some code ← child.tryWait then
+      return .error s!"adb screenrecord exited immediately with status {code}"
     return .ok {
-      platform := "android", videoPath, pidFile := some pidFile,
+      platform := "android", videoPath, child,
       androidSerial := androidSerial?, androidRemotePath := some remote
     }
   else
     return .error s!"Unsupported native capture platform: {platform} (use ios, android, or provide iosUdid/androidSerial)"
 
-/-- Stop native recording cleanly (`SIGINT` so H.264 moov atom finalizes) and harvest OS logs. -/
+/-- Stop native recording cleanly (`SIGINT` -> poll -> `SIGTERM` -> `SIGKILL` escalation)
+    so H.264 moov atom finalizes and no orphan background recorder process ever leaks. -/
 def stopNativeCapture (handle : NativeRecordingHandle) : IO (Option System.FilePath × List ConsoleEntry) := do
-  if let some pf := handle.pidFile then
-    if ← pf.pathExists then
-      let pidStr := (← IO.FS.readFile pf).trimAscii.toString
-      if !pidStr.isEmpty then
-        let _ ← runCmd "/bin/kill" #["-INT", pidStr]
-        IO.sleep 600
-      try IO.FS.removeFile pf catch _ => pure ()
+  let pidStr := toString handle.child.pid
+  let _ ← runCmd "/bin/kill" #["-INT", pidStr]
+  let mut exited := false
+  for _ in [0:12] do
+    if (← handle.child.tryWait).isSome then
+      exited := true
+      break
+    IO.sleep 100
+  if !exited then
+    let _ ← runCmd "/bin/kill" #["-TERM", pidStr]
+    IO.sleep 250
+    if (← handle.child.tryWait).isNone then
+      try handle.child.kill catch _ => pure ()
+      let _ ← try handle.child.wait catch _ => pure 0
   if handle.platform == "ios" then
     let udid := handle.iosUdid.getD "booted"
     let (_, logOut, _) ← runCmd "xcrun" #[
@@ -143,7 +203,7 @@ def stopNativeCapture (handle : NativeRecordingHandle) : IO (Option System.FileP
       | some s => #["-s", s]
       | none => #[]
     let _ ← runCmd "adb" (serialArgs ++ #["shell", "pkill", "-2", "screenrecord"])
-    IO.sleep 500
+    IO.sleep 400
     if let some rem := handle.androidRemotePath then
       let _ ← runCmd "adb" (serialArgs ++ #["pull", rem, handle.videoPath.toString])
       let _ ← runCmd "adb" (serialArgs ++ #["shell", "rm", "-f", rem])

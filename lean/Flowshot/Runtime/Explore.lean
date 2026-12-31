@@ -135,7 +135,7 @@ private def buildQaReportJson (platform startTarget : String) (stepsExecuted : N
     ("version", toJson (1 : Nat)),
     ("platform", toJson platform),
     ("startTarget", toJson startTarget),
-    ("engineVersion", toJson "flowshot 0.2.0 (Lean 4 verified, Zero-Node)"),
+    ("engineVersion", toJson "flowshot 0.3.0 (Lean 4 verified, Zero-Node)"),
     ("stats", Json.mkObj [
       ("discoveredStates", toJson discovered.length),
       ("transitions", toJson transitions.length),
@@ -157,7 +157,7 @@ def writeCodeGraphBundle (outDir : System.FilePath) (sourceDir : System.FilePath
   let linkReport := linkScreensToCode targets cg discovered
   let bundle := Json.mkObj [
     ("version", toJson (1 : Nat)),
-    ("engineVersion", toJson "flowshot 0.2.0 (Lean 4 verified, Zero-Node)"),
+    ("engineVersion", toJson "flowshot 0.3.0 (Lean 4 verified, Zero-Node)"),
     ("sourceDir", toJson sourceDir.toString),
     ("ir", toJson ir),
     ("linkReport", toJson linkReport)

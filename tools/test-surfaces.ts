@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
@@ -258,7 +258,7 @@ try {
       "WebSocket surface exploration",
     );
 
-    // Streamable HTTP MCP endpoint (`POST /mcp`) + CSRF/Origin/read-only security guards
+    // Streamable HTTP MCP endpoint (`POST /mcp`) + CSRF/Origin/read-only/path-pinning security guards
     const httpMcpResp = await fetch(`${baseUrl}/mcp`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -266,13 +266,62 @@ try {
         jsonrpc: "2.0",
         id: 1,
         method: "tools/call",
-        params: { name: "find_path", arguments: { outputDir: cliOut, to: goalId } },
+        params: { name: "find_path", arguments: { to: goalId } },
       }),
     });
 
     assert(httpMcpResp.status === 200, `Expected 200 on POST /mcp, got ${httpMcpResp.status}`);
     const httpMcpCall = McpToolCall.parse(await httpMcpResp.json());
     assert(!httpMcpCall.result.isError, "HTTP POST /mcp find_path isError");
+
+    // Block arbitrary workspace path overrides on HTTP /mcp (pinned to active workspace)
+    const overridePathResp = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: { name: "list_screens", arguments: { outputDir: "/tmp" } },
+      }),
+    });
+
+    const overridePathJson = z
+      .object({ error: z.object({ code: z.number() }) })
+      .parse(await overridePathResp.json());
+
+    assert(
+      overridePathJson.error.code === -32602,
+      "Expected -32602 for outputDir override over HTTP /mcp",
+    );
+
+    // Block cross-origin WebSocket hijacking (CSWSH) on `/ws`
+    const wsStatus = await new Promise<number>((done, fail) => {
+      const req = httpRequest(`${baseUrl}/ws`, {
+        headers: {
+          upgrade: "websocket",
+          connection: "Upgrade",
+          "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+          "sec-websocket-version": "13",
+          origin: "https://evil.example",
+        },
+      });
+
+      req.on("response", (res) => {
+        res.resume();
+        done(res.statusCode ?? 0);
+      });
+
+      req.on("upgrade", (_res, sock) => {
+        sock.destroy();
+        done(101);
+      });
+
+      req.on("error", fail);
+      req.end();
+    });
+
+    assert(wsStatus === 403, `Expected 403 on cross-origin /ws, got ${wsStatus}`);
 
     // Block zero-preflight text/plain CSRF on POST /mcp
     const badCtypeResp = await fetch(`${baseUrl}/mcp`, {
@@ -735,9 +784,11 @@ try {
     );
 
     const traceRaw = readFileSync(join(bugTraceDir, "trace.json"), "utf8");
+    const harRaw = readFileSync(join(bugTraceDir, "network.har"), "utf8");
     assert(traceRaw.includes("BOOM_TEST_ERROR"), "console.error missing from trace.json");
     assert(traceRaw.includes("/api/fail"), "HTTP 500 request missing from trace.json");
     assert(!traceRaw.includes(secretTok), "Secret Authorization token leaked into trace.json!");
+    assert(!harRaw.includes(secretTok), "Secret Authorization token leaked into network.har!");
 
     const bugsCall = McpToolCall.parse(JSON.parse(recOut[2] ?? "{}"));
     const bugsText = bugsCall.result.content.find((c) => c.type === "text")?.text ?? "{}";

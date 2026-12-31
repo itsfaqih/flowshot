@@ -76,8 +76,16 @@ structure PersonaMatrixReport where
 -- 2. Verified Secret Sanitization for Persona Configs
 -- ============================================================================
 
+/-- True iff `v` is strictly a `$ENV_VAR` reference (`$` followed by `[A-Za-z_][A-Za-z0-9_]*`).
+    Rejects arbitrary `$`-prefixed literals like `$ecret123!` or bcrypt hashes `$2b$10$...`. -/
+def isStrictEnvVarRef (v : String) : Bool :=
+  match v.toList with
+  | '$' :: first :: rest =>
+      (first.isAlpha || first == '_') && rest.all (fun c => c.isAlphanum || c == '_')
+  | _ => false
+
 private def sanitizeSecretVal (v : String) : String :=
-  if v.startsWith "$" then v else redactedPlaceholder
+  if isStrictEnvVarRef v then v else redactedPlaceholder
 
 /-- Strip all raw secrets from a `PersonaSpec` before writing reports/manifests to disk.
     Preserves `$ENV_VAR` references while replacing literal header/cookie/fill values with `[REDACTED]`. -/
@@ -188,7 +196,16 @@ def auditPersonaAccess (specs : List PersonaSpec) (runs : List PersonaGraphSumma
               summary := s!"Persona `{sp.id}` ({sp.role}) did not reach expected allowed location `{pat}`"
               replayPath := []
             }
-        leaks ++ missing
+        let authErrs : List AccessFinding :=
+          if !run.errors.isEmpty || run.discovered.isEmpty then
+            [{ severity := "critical"
+               kind := "auth_error"
+               personaId := sp.id
+               location := target
+               summary := s!"Persona `{sp.id}` ({sp.role}) failed exploration/auth ({run.discovered.length} states, {run.errors.length} errors)"
+               replayPath := [] }]
+          else []
+        leaks ++ missing ++ authErrs
   let passed := !specFindings.any (fun f => f.severity == "critical")
   { target, platform, personas := personaIds, locationRows := rows, findings := specFindings, passed }
 
@@ -297,10 +314,11 @@ theorem locationRow_partition_count (runs : List PersonaGraphSummary) (loc : Str
       · simp only [h, Bool.false_eq_true, ↓reduceIte, List.length_cons]
         omega
 
-/-- `sanitizePersonaSpec` never leaves a raw literal secret in a sensitive header (only `$ENV` refs or `[REDACTED]`). -/
+/-- `sanitizePersonaSpec` never leaves a raw literal secret in a sensitive header
+    (only strict `$ENV_VAR` identifiers or `[REDACTED]`). -/
 theorem sanitizePersonaSpec_headers_safe (p : PersonaSpec) (k v : String)
     (hmem : (k, v) ∈ (sanitizePersonaSpec p).headers) (hsens : isSensitiveHeader k = true) :
-    v.startsWith "$" = true ∨ v = redactedPlaceholder := by
+    isStrictEnvVarRef v = true ∨ v = redactedPlaceholder := by
   simp only [sanitizePersonaSpec, List.mem_map] at hmem
   rcases hmem with ⟨⟨k0, v0⟩, _, heq⟩
   dsimp only at heq
@@ -309,7 +327,7 @@ theorem sanitizePersonaSpec_headers_safe (p : PersonaSpec) (k v : String)
     subst hv
     unfold sanitizeSecretVal
     split
-    · next hdol => exact Or.inl hdol
+    · next href => exact Or.inl href
     · exact Or.inr rfl
   · next hnot =>
     injection heq with hk hv

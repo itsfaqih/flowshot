@@ -213,6 +213,8 @@ def queryScreen (ctx : EngineContext) (outDir? : Option String) (query : String)
     and return a compact state/topology summary for immediate agent orientation. -/
 def openWorkspace (ctx : EngineContext) (outDirStr : String) (sourceDir? : Option String := none) : IO Json := do
   let outDir := System.FilePath.mk outDirStr
+  if !(← outDir.pathExists) || !(← try outDir.isDir catch _ => pure false) then
+    throw (IO.userError s!"Workspace outputDir does not exist or is not a directory: {outDir}")
   ctx.activeOutDir.set (some outDir)
   if let some sd := sourceDir? then
     let trimmed := sd.trimAscii.toString

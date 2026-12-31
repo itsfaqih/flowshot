@@ -42,9 +42,16 @@ private def errToolResult (msg : String) : Json :=
 
 private def readOnlyHttpTools : List String :=
   [ "find_path", "find_all_paths", "find_constrained_path", "analyze_topology"
-  , "list_screens", "get_screen", "get_qa_checklist", "audit_coverage"
-  , "get_inventory", "analyze_code", "get_screen_code", "get_code_impact"
-  , "inspect_trace", "assert_trace", "diff_personas" ]
+  , "list_screens", "get_screen", "get_qa_checklist", "inspect_trace" ]
+
+private def httpForbiddenPathArgs : List String :=
+  [ "outputDir", "sourceDir", "traceDir", "baselineTraceDir", "currentTraceDir", "workspaceDir" ]
+
+private def hasForbiddenHttpPathOverride (args : Json) : Bool :=
+  httpForbiddenPathArgs.any fun k =>
+    match (args.getObjVal? k).bind Json.getStr? with
+    | .ok s => !s.trimAscii.toString.isEmpty
+    | .error _ => false
 
 private def toolsManifest : Json :=
   let mkTool (name desc : String) (props : List (String × Json)) (req : List String) : Json :=
@@ -724,7 +731,7 @@ def handleJsonRpcMessage (ctx : EngineContext) (req : Json) (readOnlyMode : Bool
         | "initialize" =>
             pure (.ok (Json.mkObj [
               ("protocolVersion", toJson "2024-11-05"),
-              ("serverInfo", Json.mkObj [("name", toJson "flowshot"), ("version", toJson "0.2.0")]),
+              ("serverInfo", Json.mkObj [("name", toJson "flowshot"), ("version", toJson "0.3.0")]),
               ("capabilities", Json.mkObj [
                 ("tools", Json.mkObj []),
                 ("prompts", Json.mkObj [])
@@ -748,6 +755,8 @@ def handleJsonRpcMessage (ctx : EngineContext) (req : Json) (readOnlyMode : Bool
             let targs := (params.getObjVal? "arguments").toOption.getD (Json.mkObj [])
             if readOnlyMode && !readOnlyHttpTools.contains tname then
               pure (.error (-32601, s!"Tool `{tname}` is disabled on HTTP /mcp (use local stdio `flowshot mcp`)"))
+            else if readOnlyMode && hasForbiddenHttpPathOverride targs then
+              pure (.error (-32602, "Directory path overrides are disabled on HTTP /mcp; queries are pinned to the active workspace"))
             else
               let result ← dispatchToolCall ctx tname targs
               pure (.ok result)
@@ -768,14 +777,19 @@ def handleJsonRpcMessage (ctx : EngineContext) (req : Json) (readOnlyMode : Bool
             ("error", Json.mkObj [("code", toJson code), ("message", toJson msg)])
           ]))
 
-/-- Run the native Lean 4 MCP stdio JSON-RPC 2.0 server (`flowshot mcp`). -/
+/-- Run the native Lean 4 MCP stdio JSON-RPC 2.0 server (`flowshot mcp`).
+    Ensures any active live recording is stopped cleanly on EOF so no browser or mobile
+    recorder processes leak if the MCP client disconnects mid-session. -/
 partial def runMcpServer : IO UInt32 := do
   let ctx ← createContext
   let stdin ← IO.getStdin
   let stdout ← IO.getStdout
   let rec loop : IO UInt32 := do
     let line ← stdin.getLine
-    if line.isEmpty then pure 0
+    if line.isEmpty then
+      if (← ctx.activeRecording.get).isSome then
+        let _ ← try runRecordStop ctx none catch _ => pure (Json.null, none)
+      pure 0
     else
       let trimmed := line.trimAscii.toString
       if trimmed.isEmpty then loop

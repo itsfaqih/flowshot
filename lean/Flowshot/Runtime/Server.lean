@@ -385,16 +385,28 @@ def serveViewer (outDir viewerDir : System.FilePath) (port : UInt16 := 4319) : I
               pathname == "/ws" &&
               ((hdrs.lookup "upgrade").map (fun v => v.toLower == "websocket") |>.getD false)
             if isWsUpgrade then
-              match hdrs.lookup "sec-websocket-key" with
-              | some wsKey =>
-                  let upg := wsUpgradeResponse wsKey
-                  let sp ← client.send #[upg]
-                  let _ ← awaitUv sp
-                  runWsServerLoop ctx outDir client trailing
-              | none =>
-                  let bad := jsonResponse 400 "Bad Request" (Json.mkObj [("error", toJson "Missing Sec-WebSocket-Key")])
-                  let sp ← client.send #[bad]
-                  let _ ← awaitUv sp
+              -- Enforce CSWSH protection on `/ws`: validate local Host and local Origin (when present)
+              let wsHostOk := match hdrs.lookup "host" with
+                | some h => isLocalHostAuthority h
+                | none => false
+              let wsOriginOk := match hdrs.lookup "origin" with
+                | some orig => isAllowedLocalOrigin orig
+                | none => true
+              if !wsHostOk || !wsOriginOk then
+                let forb := jsonResponse 403 "Forbidden" (Json.mkObj [("error", toJson "Forbidden Host or Origin header on /ws")])
+                let sp ← client.send #[forb]
+                let _ ← awaitUv sp
+              else
+                match hdrs.lookup "sec-websocket-key" with
+                | some wsKey =>
+                    let upg := wsUpgradeResponse wsKey
+                    let sp ← client.send #[upg]
+                    let _ ← awaitUv sp
+                    runWsServerLoop ctx outDir client trailing
+                | none =>
+                    let bad := jsonResponse 400 "Bad Request" (Json.mkObj [("error", toJson "Missing Sec-WebSocket-Key")])
+                    let sp ← client.send #[bad]
+                    let _ ← awaitUv sp
             else
               let maxBodyBytes : Nat := 4194304
               let rawContentLen := ((hdrs.lookup "content-length").bind String.toNat?).getD 0

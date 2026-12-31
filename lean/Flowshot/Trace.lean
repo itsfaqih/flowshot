@@ -147,9 +147,10 @@ structure TraceBundle where
 def redactedPlaceholder : String := "[REDACTED]"
 
 private def sensitiveHeaderNames : List String :=
-  [ "authorization", "proxy-authorization", "cookie", "set-cookie"
-  , "x-api-key", "api-key", "x-auth-token", "x-csrf-token"
-  , "x-xsrf-token", "x-session-token", "x-access-token" ]
+  [ "authorization", "proxy-authorization", "www-authenticate", "proxy-authenticate"
+  , "cookie", "set-cookie", "x-api-key", "api-key", "apikey", "x-goog-api-key"
+  , "x-auth", "x-key", "x-auth-token", "x-csrf-token", "x-xsrf-token"
+  , "x-session", "x-session-id", "x-session-token", "x-access-token" ]
 
 /-- Case-insensitive check for credential-bearing HTTP headers. -/
 def isSensitiveHeader (name : String) : Bool :=
@@ -157,7 +158,9 @@ def isSensitiveHeader (name : String) : Bool :=
   sensitiveHeaderNames.contains lower ||
   (lower.splitOn "token").length > 1 ||
   (lower.splitOn "secret").length > 1 ||
-  (lower.splitOn "password").length > 1
+  (lower.splitOn "password").length > 1 ||
+  (lower.splitOn "apikey").length > 1 ||
+  (lower.splitOn "api-key").length > 1
 
 /-- Deterministically replace values of all sensitive headers with `[REDACTED]`. -/
 def redactHeader (kv : String × String) : String × String :=
@@ -166,38 +169,98 @@ def redactHeader (kv : String × String) : String × String :=
 def redactHeaders (hs : List (String × String)) : List (String × String) :=
   hs.map redactHeader
 
-private def sensitiveBodyKeys : List String :=
-  [ "password", "passwd", "secret", "token", "access_token", "refresh_token"
-  , "id_token", "api_key", "apiKey", "client_secret", "private_key" ]
+private def sensitiveParamNames : List String :=
+  [ "password", "passwd", "secret", "token", "access_token", "accesstoken"
+  , "refresh_token", "refreshtoken", "id_token", "idtoken", "api_key", "apikey"
+  , "client_secret", "clientsecret", "private_key", "privatekey", "auth", "key", "sig", "signature", "session" ]
 
-/-- Mask JSON string values for sensitive keys (`"password":"..."` -> `"password":"[REDACTED]"`). -/
+private def isSensitiveKey (k : String) : Bool :=
+  let l := k.trimAscii.toString.toLower
+  sensitiveParamNames.contains l ||
+  (l.splitOn "token").length > 1 ||
+  (l.splitOn "secret").length > 1 ||
+  (l.splitOn "password").length > 1 ||
+  (l.splitOn "passwd").length > 1 ||
+  (l.splitOn "apikey").length > 1 ||
+  (l.splitOn "api_key").length > 1
+
+/-- Redact sensitive query parameters (`?token=...&api_key=...`) in a URL without breaking its path. -/
+def redactUrl (url : String) : String :=
+  match url.splitOn "?" with
+  | [] | [_] => url
+  | base :: rest =>
+      let fullQ := String.intercalate "?" rest
+      let (qPart, hashPart) :=
+        match fullQ.splitOn "#" with
+        | q :: h :: hs => (q, "#" ++ String.intercalate "#" (h :: hs))
+        | _ => (fullQ, "")
+      let pairs := (qPart.splitOn "&").map fun pair =>
+        match pair.splitOn "=" with
+        | k :: _ :: _ =>
+            if isSensitiveKey k then k ++ "=" ++ redactedPlaceholder else pair
+        | _ => pair
+      base ++ "?" ++ String.intercalate "&" pairs ++ hashPart
+
+/-- Skip to closing unescaped `"` in a JSON string tail, returning characters after it. -/
+private def dropJsonStringTail : List Char → List Char
+  | [] => []
+  | '\\' :: _ :: rest => dropJsonStringTail rest
+  | '"' :: rest => rest
+  | _ :: rest => dropJsonStringTail rest
+
+/-- Case-insensitive redaction of sensitive JSON string values (handling escaped quotes `\"`)
+    and `application/x-www-form-urlencoded` `key=value` pairs. -/
 def redactSecretFields (body : String) : String :=
-  sensitiveBodyKeys.foldl (fun acc key =>
-    let needle := "\"" ++ key ++ "\""
-    let parts := acc.splitOn needle
-    match parts with
-    | [] => acc
-    | first :: rest =>
-        let rebuilt := rest.map fun seg =>
-          let trimmed := seg.trimAsciiStart.toString
-          if trimmed.startsWith ":" then
-            let afterColon := (trimmed.drop 1).toString.trimAsciiStart.toString
-            if afterColon.startsWith "\"" then
-              let inner := (afterColon.drop 1).toString
-              match inner.splitOn "\"" with
-              | _ :: tail => ":\"" ++ redactedPlaceholder ++ "\"" ++ String.intercalate "\"" tail
-              | [] => seg
-            else seg
-          else seg
-        String.intercalate needle (first :: rebuilt)
-  ) body
+  let redactJson (s : String) : String :=
+    let rec go : Nat → List Char → List Char → List Char
+      | 0, cs, acc => acc.reverse ++ cs
+      | _, [], acc => acc.reverse
+      | fuel + 1, '"' :: rest, acc =>
+          let keyChars := rest.takeWhile (fun c => c != '"' && c != '\n')
+          let afterKey := rest.dropWhile (fun c => c != '"' && c != '\n')
+          match afterKey with
+          | '"' :: tail =>
+              let keyStr := String.ofList keyChars
+              let ws := tail.takeWhile (fun c => c == ' ' || c == '\t' || c == '\r' || c == '\n')
+              let afterWs := tail.dropWhile (fun c => c == ' ' || c == '\t' || c == '\r' || c == '\n')
+              match afterWs with
+              | ':' :: afterColon =>
+                  if isSensitiveKey keyStr then
+                    let ws2 := afterColon.takeWhile (fun c => c == ' ' || c == '\t')
+                    let afterWs2 := afterColon.dropWhile (fun c => c == ' ' || c == '\t')
+                    match afterWs2 with
+                    | '"' :: valTail =>
+                        let rem := dropJsonStringTail valTail
+                        let emitted := ('"' :: keyChars) ++ ('"' :: ws) ++ (':' :: ws2) ++
+                          ('"' :: redactedPlaceholder.toList) ++ ['"']
+                        go fuel rem (emitted.reverse ++ acc)
+                    | _ => go fuel (':' :: afterColon) (ws.reverse ++ ('"' :: keyChars.reverse) ++ ('"' :: acc))
+                  else
+                    go fuel tail (('"' :: keyChars.reverse) ++ ('"' :: acc))
+              | _ => go fuel tail (('"' :: keyChars.reverse) ++ ('"' :: acc))
+          | _ => go fuel rest ('"' :: acc)
+      | fuel + 1, c :: rest, acc => go fuel rest (c :: acc)
+    let chars := s.toList
+    String.ofList (go (chars.length + 1) chars [])
+  let step1 := redactJson body
+  -- Also redact form-urlencoded `key=value&...` bodies if no JSON object framing
+  if !step1.trimAsciiStart.toString.startsWith "{" && (step1.splitOn "=").length > 1 then
+    let parts := (step1.splitOn "&").map fun pair =>
+      match pair.splitOn "=" with
+      | k :: _ :: _ => if isSensitiveKey k then k ++ "=" ++ redactedPlaceholder else pair
+      | _ => pair
+    String.intercalate "&" parts
+  else
+    step1
 
 def redactNetworkEntry (e : NetworkEntry) : NetworkEntry :=
   { e with
+    url := redactUrl e.url
     reqHeaders := redactHeaders e.reqHeaders
     resHeaders := redactHeaders e.resHeaders
     reqBody := e.reqBody.map redactSecretFields
     resBody := e.resBody.map redactSecretFields
+    wsFrames := e.wsFrames.map redactSecretFields
   }
 
 -- ============================================================================
@@ -374,7 +437,7 @@ def generateCurl (raw : NetworkEntry) : String :=
   let bodyFlag := match e.reqBody with
     | some b => if b.isEmpty then [] else [s!"--data-raw {shellQuoteSingle b}"]
     | none => []
-  let parts := ["curl", "-i", "-X", e.method] ++ hdrFlags ++ bodyFlag ++ [shellQuoteSingle e.url]
+  let parts := ["curl", "-i", "-X", shellQuoteSingle e.method] ++ hdrFlags ++ bodyFlag ++ [shellQuoteSingle e.url]
   String.intercalate " " parts
 
 /-- Detect duplicate / N+1 identical requests (count >= threshold, default 3). -/
@@ -499,7 +562,10 @@ def buildHarJson (bundle : TraceBundle) : Json :=
         ("queryString", Json.arr #[]),
         ("cookies", Json.arr #[]),
         ("headersSize", toJson (-1 : Int)),
-        ("bodySize", toJson e.reqSize)
+        ("bodySize", toJson e.reqSize),
+        ("postData", match e.reqBody with
+          | some b => Json.mkObj [("mimeType", toJson "application/json"), ("text", toJson b)]
+          | none => Json.null)
       ]),
       ("response", Json.mkObj [
         ("status", toJson e.status),
@@ -536,9 +602,18 @@ def buildHarJson (bundle : TraceBundle) : Json :=
 -- 5. JSON Codecs
 -- ============================================================================
 
+private def redactStepAction (a : Action) : Action :=
+  if a.kind == "fill" then
+    let sensitiveField := isSensitiveKey a.name || isSensitiveKey a.target
+    let safeVal := a.value.map fun v =>
+      if sensitiveField then redactedPlaceholder else redactSecretFields v
+    { a with value := safeVal }
+  else
+    { a with target := redactUrl a.target }
+
 instance : ToJson StepMarker where
   toJson s := Json.mkObj [
-    ("stepIndex", toJson s.stepIndex), ("action", toJson s.action),
+    ("stepIndex", toJson s.stepIndex), ("action", toJson (redactStepAction s.action)),
     ("label", toJson s.label), ("fromState", toJson s.fromState),
     ("toState", toJson s.toState), ("tStartMs", toJson s.tStartMs), ("tEndMs", toJson s.tEndMs)
   ]
