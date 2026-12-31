@@ -33,6 +33,7 @@ structure RecordRequest where
   outDir : System.FilePath := "flowshot-trace"
   platform : String := "web"
   steps : List Action := []
+  stepStates : List (String × String) := []
   video : Bool := true
   fps : Nat := 30
   cursor : Bool := true
@@ -168,8 +169,18 @@ private def getActiveCdpUrl (session? cdp? : Option String) : IO (Option String)
   if code == 0 && (s.startsWith "ws://" || s.startsWith "wss://") then pure (some s)
   else pure none
 
+/-- Scale a wall-clock millisecond timestamp into the actual screencast video duration
+    (Chrome screencasts only emit frames on repaint, so video duration can be shorter than wall-clock). -/
+private def mapWallToVideoMs (tWallMs traceDurMs videoDurMs : Nat) : Nat :=
+  let maxSafe := if videoDurMs > 40 then videoDurMs - 40 else 0
+  if videoDurMs == 0 then 0
+  else if traceDurMs > videoDurMs && traceDurMs > 0 then
+    min maxSafe ((tWallMs * videoDurMs) / traceDurMs)
+  else
+    min maxSafe tWallMs
+
 private def finalizeMediaArtifacts (outDir : System.FilePath) (videoPath? : Option System.FilePath)
-    (steps : List StepMarker) (slowMo? : Option String) (wantFilmstrip : Bool)
+    (steps : List StepMarker) (traceDurationMs : Nat) (slowMo? : Option String) (wantFilmstrip : Bool)
     (filmstripFrames : Nat) (clipSteps : Bool) :
     IO (Option String × Option String × Option String × List (Nat × String)) := do
   match videoPath? with
@@ -181,20 +192,26 @@ private def finalizeMediaArtifacts (outDir : System.FilePath) (videoPath? : Opti
       let mut stripRel? : Option String := none
       let mut clips : Array (Nat × String) := #[]
       if hasFf then
+        let vidDurMs := (← probeDurationMs vp).getD traceDurationMs
         if let some smFactor := slowMo? then
           let smPath := outDir / "media" / "slowmo.mp4"
           if ← exportSlowMo vp smPath smFactor then
             slowRel? := some "media/slowmo.mp4"
         if wantFilmstrip then
           let fsPath := outDir / "media" / "filmstrip.png"
-          if ← extractFilmstrip vp fsPath none none filmstripFrames 3 then
+          if !(← fsPath.pathExists) then
+            if ← extractFilmstrip vp fsPath none none filmstripFrames 3 then
+              stripRel? := some "media/filmstrip.png"
+          else
             stripRel? := some "media/filmstrip.png"
-        if clipSteps && !steps.isEmpty then
+        if clipSteps && !steps.isEmpty && vidDurMs >= 100 then
           let clipsDir := outDir / "media" / "clips"
           IO.FS.createDirAll clipsDir
           for st in steps.take 16 do
-            let clipStart := if st.tStartMs > 150 then st.tStartMs - 150 else 0
-            let clipEnd := st.tEndMs + 350
+            let vStart := mapWallToVideoMs st.tStartMs traceDurationMs vidDurMs
+            let vEndRaw := mapWallToVideoMs st.tEndMs traceDurationMs vidDurMs
+            let clipStart := if vStart > 100 then vStart - 100 else 0
+            let clipEnd := min vidDurMs (max (clipStart + 200) (vEndRaw + 200))
             let clipName := s!"step-{st.stepIndex}.mp4"
             let clipPath := clipsDir / clipName
             if ← clipVideo vp clipPath clipStart clipEnd then
@@ -336,7 +353,7 @@ def startLiveRecording (req : RecordRequest) : IO LiveRecording := do
   }
 
 def markLiveRecording (liveRec : LiveRecording) (label : String) (action? : Option Action := none)
-    (settleMs : Nat := 150) : IO StepMarker := do
+    (settleMs : Nat := 150) (fromState : String := "") (toState : String := "") : IO StepMarker := do
   let cur ← liveRec.steps.get
   let idx := cur.size
   let tStart := (← IO.monoMsNow) - liveRec.startMonoMs
@@ -359,7 +376,9 @@ def markLiveRecording (liveRec : LiveRecording) (label : String) (action? : Opti
     let stepNet ← collectBrowserNetwork liveRec.session? liveRec.cdp? tEnd true true
     for c in stepCon do liveRec.stepConsole.modify (·.push { c with stepIndex := some idx })
     for n in stepNet do liveRec.stepNetwork.modify (·.push { n with stepIndex := some idx })
-  let marker : StepMarker := { stepIndex := idx, action := act, label, tStartMs := tStart, tEndMs := tEnd }
+  let marker : StepMarker := {
+    stepIndex := idx, action := act, label, fromState, toState, tStartMs := tStart, tEndMs := tEnd
+  }
   liveRec.steps.modify (·.push marker)
   pure marker
 
@@ -412,7 +431,7 @@ def stopLiveRecording (liveRec : LiveRecording) (baselineTraceDir? : Option Syst
   let attrNetwork := attributeNetwork steps networkEntries
   let attrMotion := attributeMotion steps motionSamples
   let (vidRel?, slowRel?, stripRel?, clips) ←
-    finalizeMediaArtifacts liveRec.outDir videoFile? steps liveRec.slowMo? liveRec.filmstrip liveRec.filmstripFrames true
+    finalizeMediaArtifacts liveRec.outDir videoFile? steps durationMs liveRec.slowMo? liveRec.filmstrip liveRec.filmstripFrames true
 
   let baseBundle : TraceBundle := {
     id := liveRec.id, platform := liveRec.platform, target := liveRec.target,
@@ -441,49 +460,69 @@ def stopLiveRecording (liveRec : LiveRecording) (baselineTraceDir? : Option Syst
 -- 2. One-Shot Deterministic Flow / Path Recording (`record_flow`)
 -- ============================================================================
 
-/-- Record a Rune desktop scene & action sequence into the exact same `TraceBundle` format. -/
+/-- Record an Anomaly Rune desktop scene & action sequence using Rune's native
+    `--video OUT.mp4 --fps N --duration auto --pointer --strip OUT.png --trace OUT.jsonl --script FILE.json`
+    (with `--prefer reduce-motion` when requested, falling back to PNG frame stitching if needed). -/
 private def recordRuneFlow (req : RecordRequest) (runeBin : String) :
     IO (TraceBundle × MotionAuditReport × List BugBundle × Option RegressionDiff) := do
-  IO.FS.createDirAll (req.outDir / "media" / "frames")
+  IO.FS.createDirAll (req.outDir / "media")
   let createdAt ← nowIsoUtc
   let t0 ← IO.monoMsNow
   let sceneName := req.scene?.getD req.target
-  let drv ← createRuneDesktopDriver runeBin sceneName req.theme req.size
-  let mut steps : Array StepMarker := #[]
-  let mut framePaths : Array System.FilePath := #[]
-  let mut allConsole : Array ConsoleEntry := #[]
+  let vidPath := req.outDir / "media" / "recording.mp4"
+  let stripPath := req.outDir / "media" / "filmstrip.png"
+  let runeTracePath := req.outDir / "media" / "rune-trace.jsonl"
+  let scriptPath := req.outDir / "media" / "rune-script.json"
+  let fpsVal := max 1 (min req.fps 60)
 
-  try
-    drv.reset
-    let s0 ← drv.snapshot
-    for c in s0.consoleEntries do allConsole := allConsole.push c
-    let f0 := req.outDir / "media" / "frames" / "frame-0.png"
-    drv.screenshot f0
-    framePaths := framePaths.push f0
-    for (act, idx) in req.steps.zipIdx do
-      let ts := (← IO.monoMsNow) - t0
-      drv.perform act
-      let sn ← drv.snapshot
-      for c in sn.consoleEntries do allConsole := allConsole.push { c with tMs := ts, stepIndex := some idx }
-      let fp := req.outDir / "media" / "frames" / s!"frame-{idx + 1}.png"
-      drv.screenshot fp
-      framePaths := framePaths.push fp
-      let te := (← IO.monoMsNow) - t0
-      steps := steps.push { stepIndex := idx, action := act, label := act.name, tStartMs := ts, tEndMs := te }
-  finally
-    drv.close
+  let (scriptJson, _) := buildRuneScriptJson req.steps
+  let mut steps : Array StepMarker := #[]
+  for (act, idx) in req.steps.zipIdx do
+    let (fs, ts) := req.stepStates.getD idx ("", "")
+    let tS := 50 + idx * 180
+    steps := steps.push {
+      stepIndex := idx, action := act, label := act.name, fromState := fs, toState := ts,
+      tStartMs := tS, tEndMs := tS + 180
+    }
+
+  let durArg := if req.steps.isEmpty then "1.0" else "auto"
+  let mut args : Array String := #[
+    "--scene", sceneName, "--theme", req.theme, "--size", req.size,
+    "--fps", toString fpsVal, "--duration", durArg, "--trace", runeTracePath.toString
+  ]
+  if req.reducedMotion then
+    args := args ++ #["--prefer", "reduce-motion"]
+  if req.video then
+    args := args ++ #["--video", vidPath.toString]
+  if req.filmstrip then
+    args := args ++ #["--strip", stripPath.toString, "--cols", "3"]
+  if !req.steps.isEmpty then
+    IO.FS.writeFile scriptPath scriptJson
+    args := args ++ #["--script", scriptPath.toString]
+
+  let (code, _, err) ← runCmd runeBin args
+  let mut allConsole : Array ConsoleEntry := #[]
+  for ln in err.splitOn "\n" do
+    let t := ln.trimAscii.toString
+    if !t.isEmpty then
+      let lv := if (t.toLower.splitOn "error").length > 1 then "error"
+        else if (t.toLower.splitOn "warn").length > 1 then "warn"
+        else "info"
+      allConsole := allConsole.push { tMs := 0, level := lv, text := redactSecretFields t, sourceUrl := "rune:stderr" }
+  if code != 0 then
+    allConsole := allConsole.push { tMs := 0, level := "error", text := s!"rune native record exited {code}: {err.trimAscii}", sourceUrl := "rune:stderr" }
 
   let durationMs := (← IO.monoMsNow) - t0
-  let vidPath := req.outDir / "media" / "recording.mp4"
-  let hasVid ← if req.video then imagesToVideo framePaths.toList vidPath (max 1 (min req.fps 10)) else pure false
+  let hasVid ← vidPath.pathExists
   let (vidRel?, slowRel?, stripRel?, clips) ←
-    finalizeMediaArtifacts req.outDir (if hasVid then some vidPath else none) steps.toList req.slowMo? req.filmstrip req.filmstripFrames false
+    finalizeMediaArtifacts req.outDir (if hasVid then some vidPath else none) steps.toList durationMs req.slowMo? req.filmstrip req.filmstripFrames req.clipSteps
   let recId := (fnv1a64Hex (sceneName ++ ":" ++ createdAt) |>.take 10).toString
   let baseBundle : TraceBundle := {
     id := recId, platform := "desktop", target := sceneName,
-    createdAt, durationMs, fps := req.fps, videoPath := vidRel?,
-    slowMoPath := slowRel?, filmstripPath := stripRel?, harPath := some "network.har",
-    stepClips := clips, steps := steps.toList, console := allConsole.toList
+    createdAt, durationMs, fps := fpsVal, reducedMotion := req.reducedMotion,
+    videoPath := vidRel?, slowMoPath := slowRel?, filmstripPath := stripRel?,
+    harPath := some "network.har", stepClips := clips,
+    steps := steps.toList, console := allConsole.toList
   }
   let anomalies := detectTraceAnomalies baseBundle 1500 req.linkedFiles
   let finalBundle := { baseBundle with anomalies }
@@ -519,9 +558,10 @@ def recordFlow (req : RecordRequest) :
         else
           pure ()
       else
-        for act in req.steps do
+        for (act, idx) in req.steps.zipIdx do
+          let (fs, ts) := req.stepStates.getD idx ("", "")
           try
-            let _ ← markLiveRecording liveRec (if act.name.isEmpty then act.target else act.name) (some act) req.settleMs
+            let _ ← markLiveRecording liveRec (if act.name.isEmpty then act.target else act.name) (some act) req.settleMs fs ts
             pure ()
           catch err =>
             let tNow := (← IO.monoMsNow) - liveRec.startMonoMs
@@ -587,7 +627,7 @@ def extractTraceFrames (traceDirOrVideo : System.FilePath) (outPng? : Option Sys
     (atMs? startMs? endMs? stepIndex? : Option Nat := none)
     (frames : Nat := 6) (cols : Nat := 3) : IO ExtractedFrameResult := do
   let isDir ← try traceDirOrVideo.isDir catch _ => pure false
-  let (videoPath, defaultOutDir, stepWin?) ←
+  let (videoPath, defaultOutDir, stepWin?, traceDurMs) ←
     if isDir then
       let tDir ← resolveTraceDir traceDirOrVideo
       let bundle ← loadTraceBundle tDir
@@ -596,32 +636,40 @@ def extractTraceFrames (traceDirOrVideo : System.FilePath) (outPng? : Option Sys
         | some p => pure p
         | none => throw (IO.userError s!"Recording video `{vpRel}` not found inside {tDir}")
       let sw? := stepIndex?.bind fun si =>
-        bundle.steps.find? (fun s => s.stepIndex == si) |>.map fun s =>
-          (if s.tStartMs > 100 then s.tStartMs - 100 else 0, s.tEndMs + 350)
-      pure (vp, tDir / "media", sw?)
+        bundle.steps.find? (fun s => s.stepIndex == si) |>.map fun s => (s.tStartMs, s.tEndMs)
+      pure (vp, tDir / "media", sw?, bundle.durationMs)
     else
       if !(← traceDirOrVideo.pathExists) then
         throw (IO.userError s!"Video file not found: {traceDirOrVideo}")
-      pure (traceDirOrVideo, traceDirOrVideo.parent.getD ".", none)
+      pure (traceDirOrVideo, traceDirOrVideo.parent.getD ".", none, 0)
 
+  let vidDurMs := (← probeDurationMs videoPath).getD traceDurMs
   let (ok, targetPng, mode) ←
     match atMs? with
     | some t =>
+        let mappedT := mapWallToVideoMs t traceDurMs vidDurMs
         let dst := outPng?.getD (defaultOutDir / s!"frame-{t}ms.png")
-        let res ← extractFrameAt videoPath dst t
-        pure (res, dst, s!"frame@{t}ms")
+        let res ← extractFrameAt videoPath dst mappedT
+        pure (res, dst, s!"frame@{t}ms(video={mappedT}ms/{vidDurMs}ms)")
     | none =>
         let (s?, e?) := match stepWin? with
-          | some (s, e) => (some s, some e)
-          | none => (startMs?, endMs?)
+          | some (s, e) =>
+              let vs := mapWallToVideoMs s traceDurMs vidDurMs
+              let ve := mapWallToVideoMs e traceDurMs vidDurMs
+              let ws := if vs > 100 then vs - 100 else 0
+              let we := min vidDurMs (max (ws + 200) (ve + 200))
+              (some ws, some we)
+          | none =>
+              (startMs?.map (fun s => mapWallToVideoMs s traceDurMs vidDurMs),
+               endMs?.map (fun e => mapWallToVideoMs e traceDurMs vidDurMs))
         let suffix := match stepIndex? with
           | some si => s!"filmstrip-step-{si}.png"
           | none => "filmstrip-extracted.png"
         let dst := outPng?.getD (defaultOutDir / suffix)
         let res ← extractFilmstrip videoPath dst s? e? frames cols
-        pure (res, dst, s!"filmstrip({frames}f)")
+        pure (res, dst, s!"filmstrip({frames}f,videoDur={vidDurMs}ms)")
   if !ok then
-    throw (IO.userError s!"ffmpeg frame extraction failed for {videoPath} (ensure ffmpeg is installed)")
+    throw (IO.userError s!"ffmpeg frame extraction failed for {videoPath} (videoDurationMs={vidDurMs})")
   let bytes ← IO.FS.readBinFile targetPng
   pure { imagePath := targetPng, imageBase64 := base64Encode bytes, mode }
 
@@ -634,8 +682,17 @@ def compareMotionTraces (beforeDir afterDir outDir : System.FilePath)
   let aDir ← resolveTraceDir afterDir
   let before ← loadTraceBundle bDir
   let after ← loadTraceBundle aDir
+  let loadPersistedMotionAudit (dir : System.FilePath) (fallback : MotionAuditReport) : IO Json := do
+    let p := dir / "motion-audit.json"
+    if ← p.pathExists then
+      match Json.parse (← IO.FS.readFile p) with
+      | .ok j => pure j
+      | .error _ => pure (toJson fallback)
+    else pure (toJson fallback)
   let bAudit := auditMotion before.motion none
   let aAudit := auditMotion after.motion none
+  let bAuditJson ← loadPersistedMotionAudit bDir bAudit
+  let aAuditJson ← loadPersistedMotionAudit aDir aAudit
   let bOffset := match stepIndex?.bind (fun si => before.steps.find? (fun s => s.stepIndex == si)) with
     | some s => s.tStartMs | none => 0
   let aOffset := match stepIndex?.bind (fun si => after.steps.find? (fun s => s.stepIndex == si)) with
@@ -667,8 +724,8 @@ def compareMotionTraces (beforeDir afterDir outDir : System.FilePath)
     ("afterOffsetMs", toJson aOffset),
     ("diffVideoPath", match diffVideo? with | some p => toJson p | none => Json.null),
     ("diffFilmstripPath", match diffStrip? with | some p => toJson p | none => Json.null),
-    ("beforeMotion", toJson bAudit),
-    ("afterMotion", toJson aAudit),
+    ("beforeMotion", bAuditJson),
+    ("afterMotion", aAuditJson),
     ("delta", Json.mkObj [
       ("durationMs", toJson ((after.durationMs : Int) - (before.durationMs : Int))),
       ("layoutThrashing", toJson ((aAudit.layoutThrashingCount : Int) - (bAudit.layoutThrashingCount : Int))),

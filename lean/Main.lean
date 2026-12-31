@@ -309,18 +309,20 @@ private def runSelfTest : IO UInt32 := do
                         { id := "route:/courses", kind := "route", pattern := "/courses", sourceFile := "routes/courses.tsx" } then
     IO.eprintln "self-test failed: /courses/:id falsely matched route:/courses"; return 1
 
-  -- 9. OpenAPI YAML + Go HTTP Inventory & Strict HTTP Platform Filter
+  -- 9. OpenAPI YAML + Go HTTP + TS strict-equals Inventory & Strict HTTP Platform Filter
   let apiFiles : List (String × String) :=
     [ ("contract/openapi.yaml", "openapi: 3.0.3\npaths:\n  /healthz:\n    get:\n      summary: ok\n  /v1/users:\n    post:\n      summary: create\n")
     , ("apps/api/server.go", "package api\nfunc reg(m *http.ServeMux) { m.HandleFunc(\"GET /v1/courses\", h) }\n")
+    , ("src/server/routes/settingsRoutes.ts", "if (pathname === \"/api/settings/runtime-mode\") return ok();\n")
     , ("apps/web/src/routes/courses.tsx", "export default function Courses() {}") ]
   let apiInv := extractStaticInventoryFromFiles apiFiles
   let httpOnly := filterInventoryForPlatform apiInv "http"
   if !httpOnly.any (fun t => t.pattern == "GET /healthz") ||
      !httpOnly.any (fun t => t.pattern == "POST /v1/users") ||
      !httpOnly.any (fun t => t.pattern == "GET /v1/courses") ||
+     !httpOnly.any (fun t => t.pattern == "GET /api/settings/runtime-mode") ||
      httpOnly.any (fun t => t.kind == "route") then
-    IO.eprintln "self-test failed: OpenAPI/Go HTTP inventory or strict http filter"; return 1
+    IO.eprintln "self-test failed: OpenAPI/Go/TS HTTP inventory or strict http filter"; return 1
 
   -- 10. Verified Causal Trace: Secret Redaction, Attribution, Motion Audit, HAR, Bug Bundles & Regression Gate
   let rawNet : NetworkEntry := {
@@ -332,16 +334,18 @@ private def runSelfTest : IO UInt32 := do
     wsFrames := [">> {\"clientSecret\":\"ws-secret-99\"}"]
   }
   let redactedNet := redactNetworkEntry rawNet
+  let escapedParity := redactSecretFields "{\"note\":\"5\\\" wide\",\"password\":\"my-secret-pw\"}"
   if redactedNet.reqHeaders.lookup "Authorization" != some "[REDACTED]" ||
      redactedNet.reqHeaders.lookup "X-Goog-Api-Key" != some "[REDACTED]" ||
      (redactedNet.url.splitOn "url-secret-123").length > 1 ||
      (redactedNet.reqBody.getD "" |>.splitOn "s3cr3t").length > 1 ||
      (redactedNet.reqBody.getD "" |>.splitOn "escaped").length > 1 ||
+     (escapedParity.splitOn "my-secret-pw").length > 1 ||
      (redactedNet.wsFrames.headD "" |>.splitOn "ws-secret-99").length > 1 ||
      (redactSecretFields "user=a&password=formsecret&ok=1" |>.splitOn "formsecret").length > 1 ||
      (generateCurl rawNet |>.splitOn "super-secret-jwt").length > 1 ||
      (generateCurl rawNet |>.splitOn "url-secret-123").length > 1 then
-    IO.eprintln "self-test failed: Trace secret redaction leaked token, URL query, WS frame, or form secret"; return 1
+    IO.eprintln "self-test failed: Trace secret redaction leaked token, URL query, WS frame, escaped quote parity, or form secret"; return 1
   if !isValidDeviceId "booted" || isValidDeviceId "a'; touch /tmp/pwn; '" || isValidDeviceId "-rf" ||
      (parseValidPlaybackRate "0.25").isNone || (parseValidPlaybackRate "1.0").isNone ||
      (parseValidPlaybackRate "1.0,\"evil\":true").isSome then
@@ -368,6 +372,9 @@ private def runSelfTest : IO UInt32 := do
   let curAnoms := detectTraceAnomalies curTrace 1500 ["src/Save.tsx"]
   let curBundle := { curTrace with anomalies := curAnoms }
   let bugs := buildBugBundles curBundle (sampleSteps.map (·.action)) ["src/Save.tsx"]
+  let bugWithFill := buildBugBundles curBundle [{ kind := "fill", role := "textbox", name := "Password", target := "#password", value := some "fill-secret-99" }] []
+  if ((toJson bugWithFill).compress.splitOn "fill-secret-99").length > 1 then
+    IO.eprintln "self-test failed: BugBundle.replayPath leaked fill password"; return 1
   let regDiff := diffTracesForRegression baseTrace curBundle
   if regDiff.passed || regDiff.newConsoleErrors.length != 1 || regDiff.newFailedRequests.length != 3 ||
      regDiff.duplicateRequests.length != 1 || bugs.isEmpty || (buildHarJson curBundle).compress.isEmpty then
@@ -409,6 +416,23 @@ private def runSelfTest : IO UInt32 := do
   let matrix := auditPersonaAccess [pAnon, pAdmin] [rAnon, rAdmin] "http://127.0.0.1:3000" "web"
   if matrix.passed || !matrix.findings.any (fun f => f.kind == "forbidden_leak" && f.personaId == "anon") then
     IO.eprintln "self-test failed: Multi-persona RBAC leak auditor missed forbidden_leak"; return 1
+
+  let baseBoot : TraceBundle := {
+    id := "b1", platform := "web", target := "http://127.0.0.1:3000",
+    motion := [{ tMs := 1, kind := "long_frame", target := "long-animation-frame", property := "main-thread", durationMs := 63, value := "long-animation-frame" }]
+  }
+  let curImproved : TraceBundle := {
+    id := "b2", platform := "web", target := "http://127.0.0.1:3000",
+    motion := [{ tMs := 0, kind := "long_frame", target := "long-animation-frame", property := "main-thread", durationMs := 51, value := "long-animation-frame" }]
+  }
+  if !(diffTracesForRegression baseBoot curImproved).passed then
+    IO.eprintln "self-test failed: improved boot long-frame (63ms -> 51ms) falsely failed assert_trace"; return 1
+  if !locationMatchesAccessPattern "GET /api/health" "/api/health" ||
+     locationMatchesAccessPattern "GET /api/health" "POST /api/health" then
+    IO.eprintln "self-test failed: HTTP method-optional Persona access pattern matching"; return 1
+  let (runeScr, runeAt) := Flowshot.Runtime.Driver.buildRuneScriptJson [{ kind := "click", role := "button", name := "Retry", target := "btn-retry" }]
+  if (runeScr.splitOn "\"type\":\"tap\"").length <= 1 || (runeScr.splitOn "\"key\":\"btn-retry\"").length <= 1 || runeAt.isEmpty then
+    IO.eprintln "self-test failed: Anomaly Rune headless script format"; return 1
 
   IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (79 theorems, Engine, Pathfind, Trace, Persona/RBAC, RFC 6455 WS, ANSI/TUI, CLI/HTTP/MCP, 16 languages)"
   return 0

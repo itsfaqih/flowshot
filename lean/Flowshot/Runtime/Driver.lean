@@ -211,7 +211,6 @@ def motionAndWsProbeInitJs : String :=
   "try{const poLong=new PerformanceObserver((list)=>{for(const e of list.getEntries()){if(e.duration>=50){st.motion.push({tMs:relMs(),kind:'long_frame',target:e.name||'frame',property:'main-thread',durationMs:Math.round(e.duration),value:e.entryType||'longtask',layoutThrashing:false});}}});try{poLong.observe({type:'long-animation-frame',buffered:true});}catch(_){poLong.observe({type:'longtask',buffered:true});}}catch(_){}" ++
   "const parseDurMs=(el)=>{try{const raw=(getComputedStyle(el).transitionDuration||'0s').split(',')[0].trim();if(raw.endsWith('ms'))return Math.round(parseFloat(raw)||0);if(raw.endsWith('s'))return Math.round((parseFloat(raw)||0)*1000);}catch(_){}return 0;};" ++
   "document.addEventListener('transitionstart',(ev)=>{const prop=(ev.propertyName||'').toLowerCase();const dur=parseDurMs(ev.target);st.motion.push({tMs:relMs(),kind:'transition',target:descEl(ev.target),property:prop,durationMs:dur,value:prop,layoutThrashing:layoutProps.has(prop)});},true);" ++
-  "document.addEventListener('transitionend',(ev)=>{const prop=(ev.propertyName||'').toLowerCase();const dur=Math.round((ev.elapsedTime||0)*1000);if(dur>0){st.motion.push({tMs:relMs(),kind:'transition',target:descEl(ev.target),property:prop,durationMs:dur,value:prop,layoutThrashing:layoutProps.has(prop)});}},true);" ++
   "document.addEventListener('animationstart',(ev)=>{st.motion.push({tMs:relMs(),kind:'animation',target:descEl(ev.target),property:ev.animationName||'css-animation',durationMs:0,value:ev.animationName||'',layoutThrashing:false});},true);" ++
   "try{const OrigWS=window.WebSocket;if(OrigWS){window.WebSocket=function(url,protos){const ws=protos!==undefined?new OrigWS(url,protos):new OrigWS(url);const rec={tStartMs:relMs(),url:String(url),resourceType:'websocket',frames:[]};st.ws.push(rec);const origSend=ws.send.bind(ws);ws.send=function(d){try{rec.frames.push('>> '+String(d).slice(0,200));}catch(_){}return origSend(d);};ws.addEventListener('message',(m)=>{try{rec.frames.push('<< '+String(m.data).slice(0,200));}catch(_){}});return ws;};window.WebSocket.prototype=OrigWS.prototype;}}catch(_){}" ++
   "try{const OrigES=window.EventSource;if(OrigES){window.EventSource=function(url,cfg){const es=cfg!==undefined?new OrigES(url,cfg):new OrigES(url);const rec={tStartMs:relMs(),url:String(url),resourceType:'eventsource',frames:[]};st.ws.push(rec);es.addEventListener('message',(m)=>{try{rec.frames.push('<< '+String(m.data).slice(0,200));}catch(_){}});return es;};window.EventSource.prototype=OrigES.prototype;}}catch(_){}" ++
@@ -317,9 +316,35 @@ def collectBrowserConsole (session? cdp? : Option String) (tOffsetMs : Nat := 0)
     let _ ← runAgentBrowser session? cdp? #["errors", "--clear"]
   pure out.toList
 
-/-- Parse `agent-browser network requests --json` into secret-redacted `NetworkEntry` records. -/
+private def resourcePerfJs : String :=
+  "(function(){" ++
+  "const t0=(window.__flowshotTrace&&window.__flowshotTrace.t0)||0;" ++
+  "const es=(performance.getEntriesByType?performance.getEntriesByType('resource'):[]);" ++
+  "const nav=(performance.getEntriesByType?performance.getEntriesByType('navigation')[0]:null);" ++
+  "const out=[];" ++
+  "if(nav){out.push({url:location.href,tStartMs:0,durationMs:Math.max(0,Math.round(nav.duration||0)),resSize:Math.max(0,Math.round(nav.transferSize||nav.encodedBodySize||0)),initiatorType:'document'});}" ++
+  "for(const e of es){out.push({url:String(e.name||''),tStartMs:Math.max(0,Math.round((e.startTime||0)-t0)),durationMs:Math.max(0,Math.round(e.duration||0)),resSize:Math.max(0,Math.round(e.transferSize||e.encodedBodySize||0)),initiatorType:String(e.initiatorType||'fetch')});}" ++
+  "return JSON.stringify(out);" ++
+  "})()"
+
+/-- Parse `agent-browser network requests --json` into secret-redacted `NetworkEntry` records,
+    enriching missing timestamps/durations/sizes from in-page `PerformanceResourceTiming`. -/
 def collectBrowserNetwork (session? cdp? : Option String) (tOffsetMs : Nat := 0) (clearAfter : Bool := false)
     (fetchFailingBodies : Bool := false) : IO (List NetworkEntry) := do
+  -- Harvest browser PerformanceResourceTiming map keyed by URL for accurate timing & byte sizes
+  let mut perfMap : Std.HashMap String (Nat × Nat × Nat × String) := {}
+  let (pCode, pRaw, _) ← runAgentBrowser session? cdp? #["eval", resourcePerfJs]
+  if pCode == 0 then
+    if let .ok (.arr pArr) := parseEvalJsonOutput pRaw then
+      for item in pArr do
+        let u := (item.getObjVal? "url").bind Json.getStr? |>.toOption |>.getD ""
+        if !u.isEmpty then
+          let ts := (item.getObjVal? "tStartMs").bind Json.getNat? |>.toOption |>.getD 0
+          let dm := (item.getObjVal? "durationMs").bind Json.getNat? |>.toOption |>.getD 0
+          let sz := (item.getObjVal? "resSize").bind Json.getNat? |>.toOption |>.getD 0
+          let it := (item.getObjVal? "initiatorType").bind Json.getStr? |>.toOption |>.getD "fetch"
+          perfMap := perfMap.insert u (ts, dm, sz, it)
+
   let mut out : Array NetworkEntry := #[]
   let (code, raw, _) ← runAgentBrowser session? cdp? #["network", "requests", "--json"]
   if code == 0 then
@@ -337,12 +362,21 @@ def collectBrowserNetwork (session? cdp? : Option String) (tOffsetMs : Nat := 0)
             let method := (item.getObjVal? "method").bind Json.getStr? |>.toOption |>.getD "GET"
             let url := (item.getObjVal? "url").bind Json.getStr? |>.toOption |>.getD ""
             let status := (item.getObjVal? "status").bind Json.getNat? |>.toOption |>.getD 0
-            let rtype := ((item.getObjVal? "resourceType").bind Json.getStr?).toOption
+            let rawType := ((item.getObjVal? "resourceType").bind Json.getStr?).toOption
               |>.orElse (fun _ => ((item.getObjVal? "type").bind Json.getStr?).toOption)
-              |>.getD "fetch"
-            let dur := ((item.getObjVal? "duration").bind Json.getNat?).toOption
+              |>.getD ""
+            let rawDur := ((item.getObjVal? "duration").bind Json.getNat?).toOption
               |>.orElse (fun _ => ((item.getObjVal? "durationMs").bind Json.getNat?).toOption)
               |>.getD 0
+            let rawSize := ((item.getObjVal? "size").bind Json.getNat?).toOption
+              |>.orElse (fun _ => ((item.getObjVal? "transferSize").bind Json.getNat?).toOption)
+              |>.getD 0
+            let (tStart, dur, resSize, rtype) :=
+              match perfMap.get? url with
+              | some (pts, pdm, psz, pit) =>
+                  (pts, if rawDur > 0 then rawDur else pdm, if rawSize > 0 then rawSize else psz,
+                   if rawType.isEmpty then pit else rawType)
+              | none => (tOffsetMs, rawDur, rawSize, if rawType.isEmpty then "fetch" else rawType)
             let failed := (item.getObjVal? "failed").bind Json.getBool? |>.toOption |>.getD (status >= 400)
             let errTxt := ((item.getObjVal? "errorText").bind Json.getStr?).toOption
               |>.orElse (fun _ => ((item.getObjVal? "failureText").bind Json.getStr?).toOption)
@@ -365,9 +399,9 @@ def collectBrowserNetwork (session? cdp? : Option String) (tOffsetMs : Nat := 0)
                     |>.orElse (fun _ => ((payload.getObjVal? "body").bind Json.getStr?).toOption)
             if !url.isEmpty then
               out := out.push (redactNetworkEntry {
-                tStartMs := tOffsetMs, tEndMs := tOffsetMs + dur, durationMs := dur,
+                tStartMs := tStart, tEndMs := tStart + dur, durationMs := dur,
                 requestId := reqId, method, url, status, resourceType := rtype,
-                failed := failed || status >= 400, errorText := errTxt,
+                failed := failed || status >= 400, errorText := errTxt, resSize,
                 reqHeaders, resHeaders, reqBody, resBody
               })
     | .error _ => pure ()
@@ -543,9 +577,25 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
 private def runeInteractiveRoles : List String :=
   ["button", "tab", "link", "checkbox", "radio", "switch", "menuitem", "combobox", "option"]
 
+private def flattenRuneElements (j : Json) : List Json :=
+  let rec go (fuel : Nat) (node : Json) : List Json :=
+    match fuel with
+    | 0 => []
+    | f + 1 =>
+        let kids := match (node.getObjVal? "children").bind Json.getArr? with
+          | .ok arr => arr.toList.flatMap (go f)
+          | .error _ => []
+        node :: kids
+  match (j.getObjVal? "elements").bind Json.getArr? with
+  | .ok arr => arr.toList.flatMap (go 24)
+  | .error _ =>
+      match j.getObjVal? "root" with
+      | .ok r => go 24 r
+      | .error _ => go 24 j
+
 private def parseRuneTreeJson (raw : String) (sceneName : String) : Except String DriverSnapshot := do
   let j ← Json.parse raw
-  let elems ← (j.getObjVal? "elements").bind Json.getArr?
+  let elems := flattenRuneElements j
   let mut treeNodes : Array A11yNode := #[]
   let mut actions : Array Action := #[]
   let mut counts : Std.HashMap String Nat := {}
@@ -574,38 +624,62 @@ private def parseRuneTreeJson (raw : String) (sceneName : String) : Except Strin
     tree := treeNodes.toList, actions := actions.toList
   }
 
-/-- Create a native Anomaly Rune desktop driver (`--rune-bin`) in pure Lean 4. -/
+/-- Build an Anomaly Rune headless JSON script (`[{"t": 0.05, "type": "tap", "key": "..."}]`). -/
+def buildRuneScriptJson (acts : List Action) : String × String :=
+  let steps := acts.zipIdx.map fun (a, idx) =>
+    let tHundredths := 5 + idx * 18
+    let tNum : Lean.JsonNumber := { mantissa := Int.ofNat tHundredths, exponent := 2 }
+    let key := (a.target.splitOn "#").headD a.target
+    Json.mkObj [("t", Json.num tNum), ("type", toJson "tap"), ("key", toJson key)]
+  let endHundredths := 25 + acts.length * 18
+  let endSec := s!"{endHundredths / 100}.{if endHundredths % 100 < 10 then "0" else ""}{endHundredths % 100}"
+  ((Json.arr steps.toArray).compress, endSec)
+
+/-- Create a native Anomaly Rune desktop driver (`--rune-bin`) in pure Lean 4,
+    passing `--tree OUT.json` and `--script FILE.json` via temporary files per Rune CLI contract. -/
 def createRuneDesktopDriver (runeBin sceneName : String) (theme : String := "dark")
     (size : String := "1280x800") : IO AppDriver := do
   let currentPathRef ← IO.mkRef ([] : List Action)
-
-  let buildScript (acts : List Action) : String :=
-    let steps := acts.map fun a =>
-      Json.mkObj [("op", toJson "click"), ("key", toJson ((a.target.splitOn "#").headD a.target))]
-    (Json.arr steps.toArray).compress
+  let counterRef ← IO.mkRef (0 : Nat)
+  let runStamp ← IO.monoMsNow
 
   let runRune (acts : List Action) (snapPath? : Option System.FilePath) : IO DriverSnapshot := do
-    let mut args : Array String := #["--scene", sceneName, "--theme", theme, "--size", size, "--tree"]
-    if !acts.isEmpty then
-      args := args ++ #["--script", buildScript acts]
-    if let some sp := snapPath? then
-      args := args ++ #["--snap", sp.toString]
-    let (code, out, err) ← runCmd runeBin args
-    if code != 0 then
-      throw (IO.userError s!"rune binary exited {code}: {err.trimAscii}")
-    match parseRuneTreeJson out sceneName with
-    | .ok snap =>
-        let stderrEntries : List ConsoleEntry :=
-          (err.splitOn "\n").filterMap fun ln =>
-            let t := ln.trimAscii.toString
-            if t.isEmpty then none
-            else
-              let lv := if (t.toLower.splitOn "error").length > 1 then "error"
-                else if (t.toLower.splitOn "warn").length > 1 then "warn"
-                else "info"
-              some { tMs := 0, level := lv, text := t, sourceUrl := "rune:stderr" }
-        pure { snap with consoleEntries := stderrEntries }
-    | .error e => throw (IO.userError e)
+    let seq ← counterRef.modifyGet fun n => (n, n + 1)
+    let tmpDir := System.FilePath.mk s!"/tmp/flowshot-rune-{runStamp}-{seq}"
+    IO.FS.createDirAll tmpDir
+    let treePath := tmpDir / "tree.json"
+    let scriptPath := tmpDir / "script.json"
+    try
+      let mut args : Array String := #["--scene", sceneName, "--theme", theme, "--size", size, "--settle", "--tree", treePath.toString]
+      if !acts.isEmpty then
+        let (scriptJson, atSec) := buildRuneScriptJson acts
+        IO.FS.writeFile scriptPath scriptJson
+        args := args ++ #["--script", scriptPath.toString, "--at", atSec]
+      if let some sp := snapPath? then
+        args := args ++ #["--snap", sp.toString]
+      let (code, stdoutOut, err) ← runCmd runeBin args
+      if code != 0 then
+        throw (IO.userError s!"rune binary exited {code}: {err.trimAscii}")
+      let rawTree ←
+        if ← treePath.pathExists then IO.FS.readFile treePath
+        else pure stdoutOut
+      match parseRuneTreeJson rawTree sceneName with
+      | .ok snap =>
+          let stderrEntries : List ConsoleEntry :=
+            (err.splitOn "\n").filterMap fun ln =>
+              let t := ln.trimAscii.toString
+              if t.isEmpty then none
+              else
+                let lv := if (t.toLower.splitOn "error").length > 1 then "error"
+                  else if (t.toLower.splitOn "warn").length > 1 then "warn"
+                  else "info"
+                some { tMs := 0, level := lv, text := t, sourceUrl := "rune:stderr" }
+          pure { snap with consoleEntries := stderrEntries }
+      | .error e => throw (IO.userError e)
+    finally
+      try IO.FS.removeFile treePath catch _ => pure ()
+      try IO.FS.removeFile scriptPath catch _ => pure ()
+      try IO.FS.removeDir tmpDir catch _ => pure ()
 
   pure {
     platform := "desktop"

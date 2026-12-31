@@ -258,12 +258,9 @@ private def renderCodeAtLevel (ir : CodeflowIR) (level : Nat) (rawFocus : Option
 
 private def renderComponentsAtLevel (ir : CodeflowIR) (level : Nat) (rawFocus : Option String) : ZoomView :=
   if ir.components.isEmpty then
-    { level, focusId := none, title := ir.projectName ++ " — Component Tree",
-      subtitle := "No UI components detected (React, React Native, Vue, Solid, Svelte, SwiftUI, Jetpack Compose)",
-      groups := [], nodes := [], edges := [],
-      breadcrumbs := [{ level := 0, focusId := none, label := ir.projectName }],
-      parentTarget := none, defaultZoomInTarget := none, focusSpan := none,
-      digest := computeViewDigest "components" level none [] [] }
+    -- Gracefully fall back to the code module/call graph for non-JSX/SFC codebases (e.g. Rust/Go/Python)
+    let fallback := renderCodeAtLevel ir level rawFocus
+    { fallback with subtitle := fallback.subtitle ++ " (no UI components; showing module/call view)" }
   else if level == 0 then
     let capped := ir.components.take 80
     let nodes := capped.map fun c =>

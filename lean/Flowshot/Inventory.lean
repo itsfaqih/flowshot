@@ -334,19 +334,25 @@ private def extractProtocolTargets (rel content : String) : List StaticTarget :=
     (".Get(\"", "GET"), (".Post(\"", "POST"), (".Put(\"", "PUT"), (".Patch(\"", "PATCH"), (".Delete(\"", "DELETE"),
     ("HandleFunc(\"", "GET"), ("Handle(\"", "GET"),
     ("@GetMapping(\"", "GET"), ("@PostMapping(\"", "POST"), ("#[get(\"", "GET"), ("#[post(\"", "POST"),
-    ("pathname == \"/api/", "GET")
+    ("pathname == \"/api/", "GET"), ("pathname === \"/api/", "GET"),
+    ("pathname === '/api/", "GET"), ("pathname.startsWith(\"/api/", "GET")
   ]
   let httpRoutes := httpMethodMarkers.flatMap fun (m, defaultMethod) =>
     (extractQuotedAfterMarker content m).filterMap fun r =>
-      let raw := if m.endsWith "/api/" then "/api/" ++ r else r
+      let raw :=
+        if m.endsWith "/api/" then "/api/" ++ r
+        else r
+      let cleanRaw :=
+        if m.endsWith "'/api/" then (raw.splitOn "'").headD raw
+        else raw
       -- Handle Go 1.22+ ServeMux `"GET /path"` or `"POST /path"` patterns
       let (meth, pathPart) :=
-        match raw.splitOn " " with
+        match cleanRaw.splitOn " " with
         | [mStr, pStr] =>
             let mu := mStr.toUpper
             if ["GET", "POST", "PUT", "PATCH", "DELETE"].contains mu && pStr.startsWith "/" then (mu, pStr)
-            else (defaultMethod, raw)
-        | _ => (defaultMethod, raw)
+            else (defaultMethod, cleanRaw)
+        | _ => (defaultMethod, cleanRaw)
       if pathPart.startsWith "/" then
         some { id := s!"endpoint:{meth} {pathPart}", kind := "endpoint", pattern := s!"{meth} {pathPart}", sourceFile := rel }
       else none
@@ -504,6 +510,8 @@ def extractStaticInventory (sourceDir : System.FilePath) : IO (List StaticTarget
       rel.endsWith ".go" ||
       lowerRel.endsWith "openapi.yaml" || lowerRel.endsWith "openapi.yml" || lowerRel.endsWith "openapi.json" ||
       rel.endsWith "/Mcp.lean" || rel.endsWith "/Server.lean" || rel.endsWith "/mcp.ts" || rel.endsWith "/server.ts" ||
+      lowerRel.endsWith "routes.ts" || lowerRel.endsWith "routes.js" ||
+      hasSubstr lowerRel "/routes/" && (lowerRel.endsWith ".ts" || lowerRel.endsWith ".js") ||
       rel == "index.html" || rel == "landing/index.html"
     let content ←
       if needsRead then

@@ -35,7 +35,7 @@ def checkFfmpeg : IO Bool := do
 def probeDurationMs (videoPath : System.FilePath) : IO (Option Nat) := do
   let (code, out, _) ← runTool "ffprobe" #[
     "-v", "error", "-show_entries", "format=duration",
-    "-of", "default=noprint_wrappers=1:nokey=1", videoPath.toString
+    "-of", "default=noprint_wrappers=1:nokey=1", safeFfmpegPath videoPath
   ]
   if code != 0 then return none
   let trimmed := out.trimAscii.toString
@@ -58,10 +58,10 @@ def clipVideo (inputVideo outputClip : System.FilePath) (startMs endMs : Nat) : 
   let (code, _, _) ← runTool "ffmpeg" #[
     "-y", "-hide_banner", "-loglevel", "error",
     "-ss", formatMsAsSec startMs,
-    "-i", inputVideo.toString,
+    "-i", safeFfmpegPath inputVideo,
     "-t", formatMsAsSec durMs,
     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-    outputClip.toString
+    safeFfmpegPath outputClip
   ]
   pure (code == 0 && (← outputClip.pathExists))
 
@@ -78,10 +78,10 @@ def exportSlowMo (inputVideo outputSlowMo : System.FilePath) (factor : String :=
     else "4.0"
   let (code, _, _) ← runTool "ffmpeg" #[
     "-y", "-hide_banner", "-loglevel", "error",
-    "-i", inputVideo.toString,
+    "-i", safeFfmpegPath inputVideo,
     "-vf", s!"setpts={ptsMult}*PTS",
     "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-    outputSlowMo.toString
+    safeFfmpegPath outputSlowMo
   ]
   pure (code == 0 && (← outputSlowMo.pathExists))
 
@@ -92,9 +92,9 @@ def extractFrameAt (inputVideo outputPng : System.FilePath) (tMs : Nat) : IO Boo
   let (code, _, _) ← runTool "ffmpeg" #[
     "-y", "-hide_banner", "-loglevel", "error",
     "-ss", formatMsAsSec tMs,
-    "-i", inputVideo.toString,
+    "-i", safeFfmpegPath inputVideo,
     "-frames:v", "1", "-q:v", "2",
-    outputPng.toString
+    safeFfmpegPath outputPng
   ]
   pure (code == 0 && (← outputPng.pathExists))
 
@@ -120,10 +120,10 @@ def extractFilmstrip (inputVideo outputPng : System.FilePath)
   let mut args : Array String := #["-y", "-hide_banner", "-loglevel", "error"]
   if let some sm := startMs? then
     args := args ++ #["-ss", formatMsAsSec sm]
-  args := args ++ #["-i", inputVideo.toString]
+  args := args ++ #["-i", safeFfmpegPath inputVideo]
   if endMs?.isSome then
     args := args ++ #["-t", formatMsAsSec spanMs]
-  args := args ++ #["-vf", vf, "-frames:v", "1", outputPng.toString]
+  args := args ++ #["-vf", vf, "-frames:v", "1", safeFfmpegPath outputPng]
   let (code, _, _) ← runTool "ffmpeg" args
   if code == 0 && (← outputPng.pathExists) then
     return true
@@ -142,12 +142,12 @@ def buildSideBySideDiff (beforeVideo afterVideo outputDiff : System.FilePath)
     "[left][right]hstack=inputs=2:shortest=1[v]"
   let (code, _, _) ← runTool "ffmpeg" #[
     "-y", "-hide_banner", "-loglevel", "error",
-    "-ss", formatMsAsSec beforeOffsetMs, "-i", beforeVideo.toString,
-    "-ss", formatMsAsSec afterOffsetMs, "-i", afterVideo.toString,
+    "-ss", formatMsAsSec beforeOffsetMs, "-i", safeFfmpegPath beforeVideo,
+    "-ss", formatMsAsSec afterOffsetMs, "-i", safeFfmpegPath afterVideo,
     "-filter_complex", filterGraph,
     "-map", "[v]", "-an",
     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-    outputDiff.toString
+    safeFfmpegPath outputDiff
   ]
   pure (code == 0 && (← outputDiff.pathExists))
 
@@ -159,14 +159,14 @@ def imagesToVideo (framePaths : List System.FilePath) (outputVideo : System.File
   if let some parent := outputVideo.parent then IO.FS.createDirAll parent
   let listPath := outputVideo.withExtension "concat.txt"
   let dur := if fps == 0 then "0.500" else formatMsAsSec (max 100 (1000 / fps))
-  let lines := existing.filterMap fun p =>
+  let cleanPaths := existing.filterMap fun p =>
     let s := safeFfmpegPath p
-    if s.contains '\n' || s.contains '\r' then none
-    else
-      let escaped := s.replace "'" "'\\''"
-      some s!"file '{escaped}'\nduration {dur}"
-  if lines.isEmpty then return false
-  let lastClean := (safeFfmpegPath (existing.getLast!)).replace "'" "'\\''"
+    if s.contains '\n' || s.contains '\r' then none else some s
+  if cleanPaths.isEmpty then return false
+  let lines := cleanPaths.map fun s =>
+    let escaped := s.replace "'" "'\\''"
+    s!"file '{escaped}'\nduration {dur}"
+  let lastClean := (cleanPaths.getLast!).replace "'" "'\\''"
   let content := String.intercalate "\n" (lines ++ [s!"file '{lastClean}'"]) ++ "\n"
   IO.FS.writeFile listPath content
   let (code, _, _) ← runTool "ffmpeg" #[

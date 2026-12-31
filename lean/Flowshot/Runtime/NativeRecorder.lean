@@ -81,9 +81,8 @@ def setCdpAnimationPlaybackRate (cdpWsUrl : String) (playbackRate : String) : IO
 /-- Validate an iOS Simulator UDID or Android ADB serial: non-empty, no leading `-`,
     and strictly `[A-Za-z0-9._:-]`. Blocks option injection and command injection. -/
 def isValidDeviceId (id : String) : Bool :=
-  let t := id.trimAscii.toString
-  !t.isEmpty && t.length <= 128 && !t.startsWith "-" &&
-    t.toList.all fun c => c.isAlphanum || c == '-' || c == '_' || c == '.' || c == ':'
+  !id.isEmpty && id.length <= 128 && !id.startsWith "-" &&
+    id.toList.all fun c => c.isAlphanum || c == '-' || c == '_' || c == '.' || c == ':'
 
 /-- Parse `xcrun simctl spawn <udid> log show --style compact` output into unified `ConsoleEntry` records. -/
 def parseIosLogs (raw : String) (maxEntries : Nat := 300) : List ConsoleEntry :=
@@ -139,7 +138,7 @@ def startNativeCapture (platform : String) (videoPath : System.FilePath)
     (iosUdid? androidSerial? : Option String := none) : IO (Except String NativeRecordingHandle) := do
   if let some parent := videoPath.parent then IO.FS.createDirAll parent
   if platform == "ios" || (platform == "mobile" && iosUdid?.isSome) then
-    let udid := iosUdid?.getD "booted"
+    let udid := (iosUdid?.getD "booted").trimAscii.toString
     if !isValidDeviceId udid then
       return .error s!"Invalid iOS Simulator UDID: `{udid}`"
     let child ← IO.Process.spawn {
@@ -152,11 +151,12 @@ def startNativeCapture (platform : String) (videoPath : System.FilePath)
       return .error s!"xcrun simctl recordVideo exited immediately with status {code}"
     return .ok { platform := "ios", videoPath, child, iosUdid := some udid }
   else if platform == "android" || (platform == "mobile" && androidSerial?.isSome) then
-    if let some s := androidSerial? then
+    let cleanSerial? := androidSerial?.map (fun s => s.trimAscii.toString)
+    if let some s := cleanSerial? then
       if !isValidDeviceId s then
         return .error s!"Invalid Android serial: `{s}`"
     let remote := "/sdcard/flowshot_rec.mp4"
-    let serialArgs : Array String := match androidSerial? with
+    let serialArgs : Array String := match cleanSerial? with
       | some s => #["-s", s]
       | none => #[]
     let child ← IO.Process.spawn {
@@ -169,7 +169,7 @@ def startNativeCapture (platform : String) (videoPath : System.FilePath)
       return .error s!"adb screenrecord exited immediately with status {code}"
     return .ok {
       platform := "android", videoPath, child,
-      androidSerial := androidSerial?, androidRemotePath := some remote
+      androidSerial := cleanSerial?, androidRemotePath := some remote
     }
   else
     return .error s!"Unsupported native capture platform: {platform} (use ios, android, or provide iosUdid/androidSerial)"

@@ -416,6 +416,7 @@ structure FlowRecordInput where
     executes the Causal Flight Recorder end-to-end. -/
 def runRecordFlow (ctx : EngineContext) (inp : FlowRecordInput) : IO (Json × Option String) := do
   let mut steps := inp.steps
+  let mut stepStates : List (String × String) := []
   let mut target := inp.target
   let mut linkedFiles : List String := []
   if inp.toQ?.isSome && steps.isEmpty then
@@ -437,6 +438,7 @@ def runRecordFlow (ctx : EngineContext) (inp : FlowRecordInput) : IO (Json × Op
     | none => throw (IO.userError s!"No verified path found from `{startId}` to `{goalId}` in {wsDir}")
     | some trs =>
         steps := trs.map (·.action)
+        stepStates := trs.map fun tr => (tr.fromState, tr.toState)
         -- If target URL wasn't given explicitly, infer from qa-report.json startTarget
         if target.isEmpty then
           let raw ← IO.FS.readFile (wsDir / "qa-report.json")
@@ -467,7 +469,7 @@ def runRecordFlow (ctx : EngineContext) (inp : FlowRecordInput) : IO (Json × Op
   let (bundle, mAudit, bugs, reg?) ←
     try
       recordFlow {
-        target, outDir := inp.outDir, platform := inp.platform, steps,
+        target, outDir := inp.outDir, platform := inp.platform, steps, stepStates,
         video := inp.video, fps := inp.fps, cursor := inp.cursor, slowMo? := inp.slowMo?,
         filmstrip := inp.filmstrip, filmstripFrames := inp.filmstripFrames, clipSteps := inp.clipSteps,
         har := inp.har, motionTelemetry := inp.motionTelemetry, playbackRate? := inp.playbackRate?,

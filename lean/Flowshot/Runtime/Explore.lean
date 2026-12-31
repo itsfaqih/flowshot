@@ -149,20 +149,27 @@ private def buildQaReportJson (platform startTarget : String) (stepsExecuted : N
     ("coverage", toJson coverage)
   ]
 
-/-- Write `code-graph.json` bundle (full Lean 4 IR + Lean 4 verified Screen↔Code links). -/
+/-- Write `code-graph.json` bundle (full Lean 4 IR + Lean 4 verified Screen↔Code links).
+    Compacts large repositories (`>300` symbols) and drops bulky per-function CFG arrays
+    from the on-disk bundle to avoid 50+ MB files while preserving all module/component/symbol links. -/
 def writeCodeGraphBundle (outDir : System.FilePath) (sourceDir : System.FilePath)
     (targets : List StaticTarget) (discovered : List DiscoveredState) : IO (CodeflowIR × CodeLinkReport) := do
   let ir ← analyzeDirectory sourceDir [outDir.toString]
   let cg := irToCodeGraph ir
   let linkReport := linkScreensToCode targets cg discovered
+  let leanIr : CodeflowIR :=
+    if ir.symbols.length > 300 then
+      { ir with symbols := ir.symbols.map (fun s => { s with cfg := none }) }
+    else ir
   let bundle := Json.mkObj [
     ("version", toJson (1 : Nat)),
     ("engineVersion", toJson "flowshot 0.3.0 (Lean 4 verified, Zero-Node)"),
     ("sourceDir", toJson sourceDir.toString),
-    ("ir", toJson ir),
+    ("ir", toJson leanIr),
     ("linkReport", toJson linkReport)
   ]
-  IO.FS.writeFile (outDir / "code-graph.json") bundle.pretty
+  let serialized := if ir.symbols.length > 300 then bundle.compress else bundle.pretty
+  IO.FS.writeFile (outDir / "code-graph.json") serialized
   pure (ir, linkReport)
 
 private def slugPrefixPattern (url : String) : Option String :=

@@ -201,44 +201,44 @@ def redactUrl (url : String) : String :=
         | _ => pair
       base ++ "?" ++ String.intercalate "&" pairs ++ hashPart
 
-/-- Skip to closing unescaped `"` in a JSON string tail, returning characters after it. -/
-private def dropJsonStringTail : List Char → List Char
-  | [] => []
-  | '\\' :: _ :: rest => dropJsonStringTail rest
-  | '"' :: rest => rest
-  | _ :: rest => dropJsonStringTail rest
+/-- Read up to the closing unescaped `"` in a JSON string, respecting `\"` escapes so
+    quote parity can never desync on values like `"5\" wide"`. -/
+private def readJsonString : List Char → List Char → List Char × List Char × Bool
+  | [], acc => (acc.reverse, [], false)
+  | '\\' :: c :: rest, acc => readJsonString rest (c :: '\\' :: acc)
+  | '"' :: rest, acc => (acc.reverse, rest, true)
+  | c :: rest, acc => readJsonString rest (c :: acc)
 
-/-- Case-insensitive redaction of sensitive JSON string values (handling escaped quotes `\"`)
-    and `application/x-www-form-urlencoded` `key=value` pairs. -/
+/-- Case-insensitive redaction of sensitive JSON string values (fully escape-aware for `\"`
+    across both sensitive and non-sensitive strings) and `application/x-www-form-urlencoded` bodies. -/
 def redactSecretFields (body : String) : String :=
   let redactJson (s : String) : String :=
     let rec go : Nat → List Char → List Char → List Char
       | 0, cs, acc => acc.reverse ++ cs
       | _, [], acc => acc.reverse
       | fuel + 1, '"' :: rest, acc =>
-          let keyChars := rest.takeWhile (fun c => c != '"' && c != '\n')
-          let afterKey := rest.dropWhile (fun c => c != '"' && c != '\n')
-          match afterKey with
-          | '"' :: tail =>
-              let keyStr := String.ofList keyChars
-              let ws := tail.takeWhile (fun c => c == ' ' || c == '\t' || c == '\r' || c == '\n')
-              let afterWs := tail.dropWhile (fun c => c == ' ' || c == '\t' || c == '\r' || c == '\n')
-              match afterWs with
-              | ':' :: afterColon =>
-                  if isSensitiveKey keyStr then
-                    let ws2 := afterColon.takeWhile (fun c => c == ' ' || c == '\t')
-                    let afterWs2 := afterColon.dropWhile (fun c => c == ' ' || c == '\t')
-                    match afterWs2 with
-                    | '"' :: valTail =>
-                        let rem := dropJsonStringTail valTail
-                        let emitted := ('"' :: keyChars) ++ ('"' :: ws) ++ (':' :: ws2) ++
-                          ('"' :: redactedPlaceholder.toList) ++ ['"']
-                        go fuel rem (emitted.reverse ++ acc)
-                    | _ => go fuel (':' :: afterColon) (ws.reverse ++ ('"' :: keyChars.reverse) ++ ('"' :: acc))
-                  else
-                    go fuel tail (('"' :: keyChars.reverse) ++ ('"' :: acc))
-              | _ => go fuel tail (('"' :: keyChars.reverse) ++ ('"' :: acc))
-          | _ => go fuel rest ('"' :: acc)
+          let (strChars, afterStr, closed) := readJsonString rest []
+          if !closed then
+            acc.reverse ++ ('"' :: rest)
+          else
+            let keyStr := String.ofList strChars
+            let ws := afterStr.takeWhile (fun c => c == ' ' || c == '\t' || c == '\r' || c == '\n')
+            let afterWs := afterStr.dropWhile (fun c => c == ' ' || c == '\t' || c == '\r' || c == '\n')
+            match afterWs with
+            | ':' :: afterColon =>
+                if isSensitiveKey keyStr then
+                  let ws2 := afterColon.takeWhile (fun c => c == ' ' || c == '\t')
+                  let afterWs2 := afterColon.dropWhile (fun c => c == ' ' || c == '\t')
+                  match afterWs2 with
+                  | '"' :: valTail =>
+                      let (_, rem, _) := readJsonString valTail []
+                      let emitted := ('"' :: strChars) ++ ('"' :: ws) ++ (':' :: ws2) ++
+                        ('"' :: redactedPlaceholder.toList) ++ ['"']
+                      go fuel rem (emitted.reverse ++ acc)
+                  | _ => go fuel (':' :: afterColon) (ws.reverse ++ ('"' :: strChars.reverse) ++ ('"' :: acc))
+                else
+                  go fuel afterStr (('"' :: strChars.reverse) ++ ('"' :: acc))
+            | _ => go fuel afterStr (('"' :: strChars.reverse) ++ ('"' :: acc))
       | fuel + 1, c :: rest, acc => go fuel rest (c :: acc)
     let chars := s.toList
     String.ofList (go (chars.length + 1) chars [])
@@ -396,12 +396,16 @@ def auditMotion (samples : List MotionSample)
       summary := s!"Layout shift CLS={s.value} at {s.tMs}ms"
       detail := s!"Unexpected layout shift (`{s.target}`) exceeded 0.10 threshold during transition." }
   let loafFindings : List TraceAnomaly := longFrames.map fun s =>
-    { severity := "warning"
+    let isMildBoot := s.tMs <= 50 && s.durationMs < 100
+    let label :=
+      if s.value.isEmpty || s.value == s.target then s.target
+      else s!"{s.target} ({s.value})"
+    { severity := if isMildBoot then "info" else "warning"
       category := "long_frame"
       stepIndex := s.stepIndex
       tMs := s.tMs
       summary := s!"Long animation frame ({s.durationMs}ms) at {s.tMs}ms"
-      detail := s!"Frame exceeded 50ms jank budget ({s.target} {s.value})." }
+      detail := s!"Frame exceeded 50ms jank budget ({label})." }
   let (rmChecked, rmViolations, rmFindings) : Bool × Nat × List TraceAnomaly :=
     match reducedMotionSamples? with
     | none => (false, 0, [])
@@ -417,7 +421,8 @@ def auditMotion (samples : List MotionSample)
             detail := s!"Target `{s.target}` animated `{s.property}` for {s.durationMs}ms despite reduced-motion preference." }
         (true, activeLongAnims.length, fs)
   let allFindings := thrashFindings ++ clsFindings ++ loafFindings ++ rmFindings
-  { passed := allFindings.isEmpty
+  let blockingFindings := allFindings.filter (fun f => f.severity != "info")
+  { passed := blockingFindings.isEmpty
     totalAnimations := anims.length
     layoutThrashingCount := thrashing.length
     layoutShiftCount := shifts.length
@@ -484,9 +489,19 @@ def detectTraceAnomalies (bundle : TraceBundle) (slowThresholdMs : Nat := 1500)
     { a with sourceFiles := linkedFiles }
   consoleAnoms ++ netErrAnoms ++ dupAnoms ++ motionAnoms
 
+def redactStepAction (a : Action) : Action :=
+  if a.kind == "fill" then
+    let sensitiveField := isSensitiveKey a.name || isSensitiveKey a.target
+    let safeVal := a.value.map fun v =>
+      if sensitiveField then redactedPlaceholder else redactSecretFields v
+    { a with value := safeVal }
+  else
+    { a with target := redactUrl a.target }
+
 /-- Package every error-severity anomaly into a self-contained Causal Bug Bundle. -/
 def buildBugBundles (bundle : TraceBundle) (replayPath : List Action)
     (linkedFiles : List String := []) : List BugBundle :=
+  let safeReplay := replayPath.map redactStepAction
   let anoms := if bundle.anomalies.isEmpty then detectTraceAnomalies bundle 1500 linkedFiles else bundle.anomalies
   let severe := anoms.filter (fun a => a.severity == "error" || a.category == "layout_thrashing" || a.category == "layout_shift")
   severe.zipIdx.map fun (a, idx) =>
@@ -498,8 +513,8 @@ def buildBugBundles (bundle : TraceBundle) (replayPath : List Action)
       let lv := c.level.toLower
       (lv == "error" || lv == "pageerror") && (a.stepIndex.isNone || c.stepIndex == a.stepIndex)
     let prefixReplay := match a.stepIndex with
-      | some si => replayPath.take (si + 1)
-      | none => replayPath
+      | some si => safeReplay.take (si + 1)
+      | none => safeReplay
     { id := s!"bug-{idx + 1}"
       anomaly := { a with sourceFiles := if a.sourceFiles.isEmpty then linkedFiles else a.sourceFiles }
       replayPath := prefixReplay
@@ -529,8 +544,14 @@ def diffTracesForRegression (baseline current : TraceBundle) (slowThresholdMs : 
     n.durationMs >= slowThresholdMs && !baseSlowKeys.contains (n.method ++ " " ++ n.url)
   let baseDups := (detectDuplicateRequests baseline.network 3).map (·.1)
   let newDups := (detectDuplicateRequests current.network 3).filter (fun kv => !baseDups.contains kv.1)
-  let baseMotionKeys := (auditMotion baseline.motion).findings.map (·.summary)
-  let newMotion := (auditMotion current.motion).findings.filter (fun a => !baseMotionKeys.contains a.summary)
+  -- Compare motion issues by stable `(category, target)` key instead of volatile ms/tMs summaries
+  -- so improving a 63ms frame to 51ms is never misclassified as a new regression!
+  let motionKey (a : TraceAnomaly) : String :=
+    let base := (a.summary.splitOn "(").headD a.summary |>.trimAscii.toString
+    a.category ++ ":" ++ base
+  let baseMotionKeys := (auditMotion baseline.motion).findings.map motionKey
+  let newMotion := (auditMotion current.motion).findings.filter fun a =>
+    a.severity != "info" && !baseMotionKeys.contains (motionKey a)
   let passed := newConsole.isEmpty && newFails.isEmpty && newMotion.isEmpty
   let summary :=
     if passed then
@@ -601,15 +622,6 @@ def buildHarJson (bundle : TraceBundle) : Json :=
 -- ============================================================================
 -- 5. JSON Codecs
 -- ============================================================================
-
-private def redactStepAction (a : Action) : Action :=
-  if a.kind == "fill" then
-    let sensitiveField := isSensitiveKey a.name || isSensitiveKey a.target
-    let safeVal := a.value.map fun v =>
-      if sensitiveField then redactedPlaceholder else redactSecretFields v
-    { a with value := safeVal }
-  else
-    { a with target := redactUrl a.target }
 
 instance : ToJson StepMarker where
   toJson s := Json.mkObj [
@@ -760,7 +772,7 @@ instance : ToJson MotionAuditReport where
 instance : ToJson BugBundle where
   toJson b := Json.mkObj [
     ("id", toJson b.id), ("anomaly", toJson b.anomaly),
-    ("replayPath", toJson b.replayPath),
+    ("replayPath", toJson (b.replayPath.map redactStepAction)),
     ("stepIndex", match b.stepIndex with | some si => toJson si | none => Json.null),
     ("clipPath", match b.clipPath with | some p => toJson p | none => Json.null),
     ("filmstripPath", match b.filmstripPath with | some p => toJson p | none => Json.null),
@@ -785,7 +797,7 @@ instance : ToJson RegressionDiff where
 instance : ToJson TraceBundle where
   toJson b := Json.mkObj [
     ("version", toJson b.version), ("id", toJson b.id),
-    ("platform", toJson b.platform), ("target", toJson b.target),
+    ("platform", toJson b.platform), ("target", toJson (redactUrl b.target)),
     ("createdAt", toJson b.createdAt), ("durationMs", toJson b.durationMs),
     ("fps", toJson b.fps), ("playbackRate", toJson b.playbackRate),
     ("reducedMotion", toJson b.reducedMotion),

@@ -339,10 +339,13 @@ def isSpaEntryPath (normPath : String) : Bool :=
     false
   else
     lower == "src/main.ts" || lower == "src/main.tsx" || lower == "src/main.js" || lower == "src/main.jsx" ||
+    lower == "src/app.ts" || lower == "src/app.js" ||
     lower == "src/app.svelte" || lower == "src/app.tsx" || lower == "src/app.jsx" || lower == "src/app.vue" ||
     lower == "main.ts" || lower == "main.tsx" || lower == "main.js" || lower == "main.jsx" ||
+    lower == "app.ts" || lower == "app.js" ||
     lower == "app.svelte" || lower == "app.tsx" || lower == "app.jsx" || lower == "app.vue" ||
     lower.endsWith "/src/main.ts" || lower.endsWith "/src/main.tsx" || lower.endsWith "/src/main.js" || lower.endsWith "/src/main.jsx" ||
+    lower.endsWith "/src/app.ts" || lower.endsWith "/src/app.js" ||
     lower.endsWith "/src/app.svelte" || lower.endsWith "/src/app.tsx" || lower.endsWith "/src/app.jsx" || lower.endsWith "/src/app.vue"
 
 /-- Fallback matcher connecting a discovered location (e.g. `/about` or `board`) directly

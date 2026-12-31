@@ -104,11 +104,23 @@ def sanitizePersonaSpec (p : PersonaSpec) : PersonaSpec :=
 -- 3. Pure Verified Multi-Persona Diff Matrix & RBAC Auditor
 -- ============================================================================
 
+private def stripHttpMethodPrefix (s : String) : String :=
+  match s.splitOn " " with
+  | [m, rest] =>
+      let mu := m.toUpper
+      if ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].contains mu && rest.startsWith "/" then rest
+      else s
+  | _ => s
+
 /-- Check whether a discovered location matches an expected/forbidden pattern
-    (exact match, prefix match on segment boundary, or wildcard `*`). -/
+    (exact match, prefix match on segment boundary, wildcard `*`, or HTTP method-optional path match). -/
 def locationMatchesAccessPattern (loc pattern : String) : Bool :=
-  let l := loc.trimAscii.toString
-  let p := pattern.trimAscii.toString
+  let lRaw := loc.trimAscii.toString
+  let pRaw := pattern.trimAscii.toString
+  -- If pattern omits HTTP method (starts with `/`) while location has `"GET /..."`, compare path portions cleanly
+  let (l, p) :=
+    if pRaw.startsWith "/" && !lRaw.startsWith "/" then (stripHttpMethodPrefix lRaw, pRaw)
+    else (lRaw, pRaw)
   if p.isEmpty then false
   else if l == p then true
   else if p.endsWith "/*" then

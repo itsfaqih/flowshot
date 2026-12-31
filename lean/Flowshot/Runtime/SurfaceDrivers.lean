@@ -333,11 +333,21 @@ private def joinHttpPath (origin rawPath : String) : Option String :=
   else if p.startsWith "/" then some (origin ++ p)
   else none
 
+private def isSafeGetDiscoveryPath (raw : String) : Bool :=
+  let s := raw.trimAscii.toString
+  let lower := s.toLower
+  s.startsWith "/" && !s.contains ' ' && !s.contains '\n' &&
+  !s.contains ':' && !s.contains '{' && !s.contains '}' && !s.contains '*' &&
+  (lower.splitOn "/settle").length == 1 && (lower.splitOn "/delete").length == 1 &&
+  (lower.splitOn "/destroy").length == 1 && (lower.splitOn "/logout").length == 1 &&
+  (lower.splitOn "/cancel").length == 1 && (lower.splitOn "/dispatch").length == 1
+
 /-- Extract safe GET links from JSON HATEOAS fields (`href`, `url`, `next`, `prev`, `_links`,
-    `/api/...` paths) or OpenAPI `paths` objects. -/
+    `health`, `mcp`, `status`, `board`, `/api/...` paths) or OpenAPI `paths` objects.
+    Skips parameterized templates (`/:id`, `/{id}`) and destructive/mutation paths. -/
 private partial def extractJsonLinks (origin : String) (depth : Nat := 0) : Json → List String
   | .str s =>
-      if s.startsWith "/api/" || s.startsWith "/v1/" || s.startsWith "/v2/" then
+      if (s.startsWith "/api/" || s.startsWith "/v1/" || s.startsWith "/v2/") && isSafeGetDiscoveryPath s then
         match joinHttpPath origin s with | some u => [u] | none => []
       else []
   | .arr xs =>
@@ -348,9 +358,13 @@ private partial def extractJsonLinks (origin : String) (depth : Nat := 0) : Json
       else
         kvs.toList.flatMap fun (k, v) =>
           let kl := k.toLower
-          if kl == "href" || kl == "url" || kl == "next" || kl == "prev" || kl == "self" then
+          if kl == "href" || kl == "url" || kl == "next" || kl == "prev" || kl == "self" ||
+             kl == "health" || kl == "status" || kl == "board" || kl == "docs" || kl == "openapi" then
             match v with
-            | .str s => match joinHttpPath origin s with | some u => [u] | none => []
+            | .str s =>
+                if isSafeGetDiscoveryPath s then
+                  match joinHttpPath origin s with | some u => [u] | none => []
+                else []
             | _ => extractJsonLinks origin (depth + 1) v
           else if kl == "paths" then
             -- OpenAPI 3 / Swagger 2 `paths` object: keys are route templates!
@@ -660,7 +674,7 @@ def createMcpDriver (targetCmd : String) (extraArgs : Array String := #[]) : IO 
       let mut nextId : Nat := 1
       let initRes ← sendRpc nextId "initialize" (Json.mkObj [
         ("protocolVersion", toJson "2024-11-05"),
-        ("clientInfo", Json.mkObj [("name", toJson "flowshot-pathfinder"), ("version", toJson "0.2.0")]),
+        ("clientInfo", Json.mkObj [("name", toJson "flowshot-pathfinder"), ("version", toJson "0.3.0")]),
         ("capabilities", Json.mkObj [])
       ])
       nextId := nextId + 1
