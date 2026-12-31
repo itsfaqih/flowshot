@@ -85,9 +85,16 @@ private def disambiguateTarget (base : String) (counts : Std.HashMap String Nat)
 private def sharedDomHelpersJs : String :=
   "const isVis=(el)=>{if(!(el instanceof Element))return false;" ++
   "if(el.closest('[inert],[aria-hidden=\"true\"],dialog:not([open])'))return false;" ++
-  "let a=el;while(a&&a instanceof Element){const s=getComputedStyle(a);if(s.display==='none'||s.visibility==='hidden'||parseFloat(s.opacity||'1')===0)return false;a=a.parentElement;}" ++
-  "if(getComputedStyle(el).pointerEvents==='none')return false;" ++
-  "const r=el.getBoundingClientRect();return r.width>1&&r.height>1;};" ++
+  "const csEl=getComputedStyle(el);if(csEl.pointerEvents==='none')return false;" ++
+  "const r=el.getBoundingClientRect();if(r.width<=1||r.height<=1)return false;" ++
+  "const inVp=r.bottom>0&&r.top<innerHeight&&r.right>0&&r.left<innerWidth;" ++
+  "let a=el;while(a&&a instanceof Element){const s=getComputedStyle(a);" ++
+  "if(s.display==='none'||s.visibility==='hidden')return false;" ++
+  "if(parseFloat(s.opacity||'1')===0){" ++
+  "const tl=s.animationTimeline||'auto';const hasScrollTl=(tl!=='auto'&&tl!=='none');" ++
+  "if(inVp&&!hasScrollTl)return false;}" ++
+  "a=a.parentElement;}" ++
+  "return true;};" ++
   "const unocc=(el)=>{const r=el.getBoundingClientRect();" ++
   "const l=Math.max(0,r.left),t=Math.max(0,r.top),ri=Math.min(innerWidth,r.right),b=Math.min(innerHeight,r.bottom);" ++
   "if(ri-l<=1||b-t<=1)return true;" ++
@@ -107,6 +114,7 @@ private def sharedDomHelpersJs : String :=
   "if(tag==='input'){const t=(el.type||'text').toLowerCase();if(t==='checkbox')return 'checkbox';if(t==='radio')return 'radio';if(t==='password')return 'passwordbox';if(t==='submit'||t==='button')return 'button';return 'textbox';}" ++
   "if(/^h[1-6]$/.test(tag))return 'heading';return 'generic';};" ++
   "const normTx=(s)=>(s||'').trim().replace(/\\s+/g,' ').slice(0,80);" ++
+  "const sel='a[href],button,[role=\"button\"],[role=\"tab\"],[role=\"link\"],[role=\"menuitem\"],[role=\"menuitemcheckbox\"],[role=\"menuitemradio\"],[role=\"option\"],[role=\"switch\"],[role=\"checkbox\"],[role=\"radio\"],[role=\"combobox\"],[role=\"treeitem\"],[aria-haspopup]:not([aria-haspopup=\"false\"]),[aria-expanded],[aria-controls],button[popovertarget],details>summary,input[type=\"radio\"],input[type=\"checkbox\"],select';" ++
   "const nameOf=(el)=>{const lb=el.getAttribute('aria-labelledby');" ++
   "if(lb){const t=normTx(lb.split(/\\s+/).map(id=>{const n=document.getElementById(id);return n?((n instanceof HTMLElement?n.innerText:n.textContent)||''):'';}).join(' '));if(t)return t;}" ++
   "const al=el.getAttribute('aria-label');if(al&&al.trim())return normTx(al);" ++
@@ -114,52 +122,103 @@ private def sharedDomHelpersJs : String :=
   "const cl=el.closest('label');if(cl&&cl!==el){const lt=normTx(cl.innerText||cl.textContent||'');if(lt)return lt;}" ++
   "if(el.tagName.toLowerCase()==='a'){const h=el.querySelector('h1,h2,h3,h4,h5,h6');if(h){const ht=normTx((h instanceof HTMLElement?h.innerText:h.textContent)||'');if(ht)return ht;}}" ++
   "const tx=normTx((el instanceof HTMLElement?el.innerText:el.textContent)||'');if(tx)return tx;" ++
-  "const ti=el.getAttribute('title');if(ti&&ti.trim())return normTx(ti);return '';};" ++
-  "const sel='a[href],button,[role=\"button\"],[role=\"tab\"],[role=\"link\"],[role=\"menuitem\"],[role=\"option\"],[role=\"switch\"],[role=\"checkbox\"],[role=\"radio\"],[aria-haspopup]:not([aria-haspopup=\"false\"]),[aria-expanded],button[popovertarget],details>summary,input[type=\"radio\"],input[type=\"checkbox\"],select';"
+  "const ti=el.getAttribute('title');if(ti&&ti.trim())return normTx(ti);" ++
+  "const ph=el.getAttribute('placeholder');if(ph&&ph.trim())return normTx(ph);" ++
+  "const ro=roleOf(el);" ++
+  "if((ro==='switch'||ro==='checkbox'||ro==='radio'||ro==='combobox')&&el.parentElement){" ++
+  "const p=el.parentElement;if(p.querySelectorAll(sel).length===1){const pt=normTx(p.innerText||p.textContent||'');if(pt)return pt;}}" ++
+  "return '';};" ++
+  "const isDisclose=(el,role,name)=>{" ++
+  "const hp=el.getAttribute('aria-haspopup');if(hp&&hp!=='false')return true;" ++
+  "if(el.hasAttribute('aria-expanded')||el.hasAttribute('aria-controls')||el.hasAttribute('popovertarget'))return true;" ++
+  "if(el.tagName.toLowerCase()==='summary')return true;" ++
+  "if(role==='combobox'||role==='tab'||role==='switch'||role==='treeitem')return true;" ++
+  "if(el.getAttribute('aria-pressed')!==null)return true;" ++
+  "const nl=(name||'').toLowerCase();" ++
+  "if(nl==='close'||nl.startsWith('close '))return true;" ++
+  "return false;};" ++
+  "const getActiveScope=()=>{" ++
+  "const modals=[...document.querySelectorAll('dialog[open],[role=\"dialog\"][aria-modal=\"true\"],[role=\"alertdialog\"][aria-modal=\"true\"]')].filter(isVis);" ++
+  "if(modals.length)return modals[modals.length-1];" ++
+  "const popups=[...document.querySelectorAll('[role=\"menu\"],[role=\"listbox\"]')].filter(e=>{if(!isVis(e))return false;if(e.closest('nav'))return false;return e.querySelectorAll(sel).length>0;});" ++
+  "if(popups.length)return popups[popups.length-1];" ++
+  "const dialogs=[...document.querySelectorAll('[role=\"dialog\"]:not([aria-modal=\"true\"])')].filter(e=>{if(!isVis(e))return false;const r=e.getBoundingClientRect();return (r.width<innerWidth*0.88||r.height<innerHeight*0.88)&&e.querySelectorAll(sel).length>0;});" ++
+  "if(dialogs.length)return dialogs[dialogs.length-1];" ++
+  "return null;};"
 
 /-- Self-contained JS snippet evaluated inside the page via `agent-browser eval` to capture
     the current URL, title, semantic ARIA accessibility tree, and visible unoccluded interactive controls. -/
 def domCollectJs : String :=
   "(function(){" ++ sharedDomHelpersJs ++
-  "const modals=[...document.querySelectorAll('dialog[open],[role=\"dialog\"][aria-modal=\"true\"],[role=\"alertdialog\"][aria-modal=\"true\"]')].filter(isVis);" ++
-  "const activeModal=modals.length?modals[modals.length-1]:null;" ++
+  "const activeScope=getActiveScope();" ++
   "const buildTree=(el,depth)=>{if(!el||depth>14)return null;" ++
   "if(el instanceof Element&&!isVis(el))return null;" ++
   "const role=roleOf(el);const kids=[];" ++
   "if(role!=='graphics-document'){for(const c of el.children){const k=buildTree(c,depth+1);if(k)kids.push(k);}}" ++
   "if(role==='generic'&&kids.length===1)return kids[0];" ++
   "if(role==='generic'&&kids.length===0)return null;" ++
-  "const out={role};" ++
+  "const out={role};const st=[];" ++
   "if(role==='heading'){const lv=parseInt(el.tagName.slice(1),10);if(!isNaN(lv))out.level=lv;}" ++
   "if(el.getAttribute('aria-pressed')==='true')out.pressed=true;" ++
   "if(el.getAttribute('aria-selected')==='true')out.selected=true;" ++
-  "if(el.getAttribute('aria-expanded')==='true')out.expanded=true;" ++
+  "const isPop=(()=>{try{return el.matches(':popover-open');}catch(_){return false;}})();" ++
+  "const isExp=el.getAttribute('aria-expanded')==='true'||(el.tagName.toLowerCase()==='details'&&el.hasAttribute('open'))||isPop;" ++
+  "if(isExp){out.expanded=true;const nm=normTx(nameOf(el)).slice(0,24).toLowerCase();if(nm)st.push('exp:'+nm);}" ++
   "if(el.getAttribute('aria-checked')==='true'||(el instanceof HTMLInputElement&&el.checked))out.checked=true;" ++
   "if(el.hasAttribute('disabled')||el.getAttribute('aria-disabled')==='true')out.disabled=true;" ++
   "if(role==='status'||role==='alert'||role==='log'){const tx=(el.innerText||'').trim().slice(0,80);if(tx)out.text=tx;}" ++
-  "if(role==='group'||role==='radiogroup'||role==='dialog'||role==='region'){const al=(el.getAttribute('aria-label')||'').trim().slice(0,40);if(al)out.text=al;}" ++
+  "if(role==='dialog'||role==='alertdialog'||role==='menu'||role==='listbox'||role==='tooltip'){" ++
+  "const h=el.querySelector('h1,h2,h3,h4');const lbl=normTx(el.getAttribute('aria-label')||(h?h.innerText:'')||(el.innerText||'')).slice(0,32).toLowerCase();" ++
+  "if(lbl){out.text=lbl;st.push('ov:'+lbl);}}" ++
+  "if(role==='group'||role==='radiogroup'||role==='region'){const al=(el.getAttribute('aria-label')||'').trim().slice(0,40);if(al)out.text=al;}" ++
+  "if(role==='button'||role==='switch'){const nm=nameOf(el).toLowerCase();" ++
+  "const m=nm.match(/^(play|pause|show|hide|mute|unmute|expand|collapse|open|close|dark|light|enable|disable)\\b/);" ++
+  "if(m)st.push('tog:'+m[1]);}" ++
+  "if(st.length)out.states=st;" ++
   "if(kids.length)out.children=kids;return out;};" ++
   "const els=[...document.querySelectorAll(sel)];const ctrls=[];" ++
-  "els.forEach((el)=>{if(!isVis(el))return;if(activeModal&&!activeModal.contains(el))return;if(!unocc(el))return;" ++
+  "const bulkMap=new Map();" ++
+  "els.forEach((el)=>{if(!isVis(el))return;if(activeScope&&!activeScope.contains(el))return;if(!unocc(el))return;" ++
   "const dis=el.hasAttribute('disabled')||el.getAttribute('aria-disabled')==='true'||!!el.disabled;if(dis)return;" ++
   "const tag=el.tagName.toLowerCase();const role=roleOf(el);const href=el.getAttribute('href')||'';" ++
+  "if(role==='separator'||role==='presentation'||role==='none'||role==='scrollbar'||role==='slider'||role==='region'||role==='tabpanel')return;" ++
   "if(el instanceof HTMLInputElement&&el.type==='radio'&&el.checked)return;" ++
   "if(role==='radio'&&el.getAttribute('aria-checked')==='true')return;" ++
   "if(role==='tab'&&el.getAttribute('aria-selected')==='true')return;" ++
   "if(el.getAttribute('aria-pressed')==='true'){const grp=el.closest('[role=\"group\"]');if(grp&&grp.querySelector('[aria-pressed=\"false\"]'))return;}" ++
   "const name=nameOf(el);" ++
   "if(tag==='a'&&href){ctrls.push({kind:'navigate',role:'link',name,href});}" ++
-  "else if(name){ctrls.push({kind:'click',role,name,href:''});}});" ++
+  "else if(name){" ++
+  "let kind='click';" ++
+  "if(isDisclose(el,role,name)){kind='disclose';}" ++
+  "else if(role==='button'){" ++
+  "const grp=el.closest('[role=\"region\"],section,nav,ul')||el.parentElement;" ++
+  "if(grp){const sibs=[...grp.querySelectorAll('button,[role=\"button\"]')].filter(s=>isVis(s)&&!isDisclose(s,roleOf(s),nameOf(s)));" ++
+  "if(sibs.length>=5){const cur=bulkMap.get(grp)||0;bulkMap.set(grp,cur+1);if(cur>=2)kind='bulk_click';}}}" ++
+  "ctrls.push({kind,role,name,href:''});}});" ++
+  "const forms=[...document.querySelectorAll('form')].filter(f=>isVis(f)&&(!activeScope||activeScope.contains(f)));" ++
+  "const formScopes=forms.length?forms:(document.querySelector('main')?[document.querySelector('main')]:[]);" ++
+  "formScopes.forEach((fm)=>{" ++
+  "if(!isVis(fm)||(activeScope&&!activeScope.contains(fm)))return;" ++
+  "const inps=[...fm.querySelectorAll('input:not([type=\"hidden\"]):not([type=\"submit\"]):not([type=\"button\"]):not([type=\"radio\"]):not([disabled]),textarea:not([disabled])')].filter(isVis);" ++
+  "const needsFill=inps.some(i=>(i.type==='checkbox'&&!i.checked)||(i.type!=='checkbox'&&(i.required||i.type==='email'||i.type==='password')&&!(i.value||'').trim()));" ++
+  "if(!needsFill)return;" ++
+  "const btns=[...fm.querySelectorAll('button[type=\"submit\"],button:not([type]),input[type=\"submit\"]')].filter(b=>isVis(b)&&!b.disabled&&!b.hasAttribute('disabled')&&!isDisclose(b,roleOf(b),nameOf(b)));" ++
+  "const sub=btns[0];if(!sub)return;" ++
+  "const bName=nameOf(sub);if(!bName)return;" ++
+  "ctrls.push({kind:'submit_form',role:'form',name:'Fill & '+bName,href:''});});" ++
   "const nav=performance.getEntriesByType('navigation')[0];" ++
   "const status=(nav&&typeof nav.responseStatus==='number'&&nav.responseStatus>0)?nav.responseStatus:200;" ++
   "const root=document.body?buildTree(document.body,0):null;" ++
-  "const isDark=document.documentElement.classList.contains('dark')||document.documentElement.dataset.theme==='dark';" ++
-  "if(root&&isDark){root.text=(root.text?root.text+' ':'')+'theme:dark';}" ++
+  "const dt=(document.documentElement.dataset&&document.documentElement.dataset.theme)||(document.body&&document.body.dataset&&document.body.dataset.theme)||'';" ++
+  "const isDark=document.documentElement.classList.contains('dark')||dt.toLowerCase()==='dark';" ++
+  "if(root){const rs=root.states||[];if(dt)rs.push('theme:'+dt.toLowerCase());else if(isDark)rs.push('theme:dark');if(rs.length)root.states=rs;}" ++
   "return JSON.stringify({url:location.href,title:document.title||'',status,tree:root?[root]:[],controls:ctrls});" ++
   "})()"
 
 /-- Stable semantic control locator: finds the exact control by `(role, name, occurrence)` at click time,
-    eliminating DOM-index ref-shift bugs after reloads or dynamic banners. -/
+    eliminating DOM-index ref-shift bugs after reloads or dynamic banners. Handles scroll-reveal,
+    `<select>`, `treeitem` expansion, and standard clicks. -/
 def clickByTargetJs (target : String) : String :=
   let (base, occIdx) :=
     match target.splitOn "#" with
@@ -172,30 +231,94 @@ def clickByTargetJs (target : String) : String :=
   let roleJson := (toJson wantRole).compress
   let nameJson := (toJson wantName).compress
   "(function(){" ++ sharedDomHelpersJs ++
-  "const modals=[...document.querySelectorAll('dialog[open],[role=\"dialog\"][aria-modal=\"true\"],[role=\"alertdialog\"][aria-modal=\"true\"]')].filter(isVis);" ++
-  "const activeModal=modals.length?modals[modals.length-1]:null;" ++
+  "const activeScope=getActiveScope();" ++
   s!"const wantRole={roleJson};const wantName={nameJson};const wantOcc={occIdx};" ++
   "const els=[...document.querySelectorAll(sel)];let seen=0;" ++
-  "for(const el of els){if(!isVis(el))continue;if(activeModal&&!activeModal.contains(el))continue;if(!unocc(el))continue;" ++
+  "for(const el of els){if(!isVis(el))continue;if(activeScope&&!activeScope.contains(el))continue;if(!unocc(el))continue;" ++
   "const dis=el.hasAttribute('disabled')||el.getAttribute('aria-disabled')==='true'||!!el.disabled;if(dis)continue;" ++
   "const tag=el.tagName.toLowerCase();const role=roleOf(el);const href=el.getAttribute('href')||'';" ++
+  "if(role==='separator'||role==='presentation'||role==='none'||role==='scrollbar'||role==='slider'||role==='region'||role==='tabpanel')continue;" ++
   "if(tag==='a'&&href)continue;" ++
   "if(el instanceof HTMLInputElement&&el.type==='radio'&&el.checked)continue;" ++
   "if(role==='radio'&&el.getAttribute('aria-checked')==='true')continue;" ++
   "if(role==='tab'&&el.getAttribute('aria-selected')==='true')continue;" ++
   "if(el.getAttribute('aria-pressed')==='true'){const grp=el.closest('[role=\"group\"]');if(grp&&grp.querySelector('[aria-pressed=\"false\"]'))continue;}" ++
   "const name=nameOf(el);" ++
-  "if(role===wantRole&&name===wantName){if(seen===wantOcc){try{el.scrollIntoView({block:'center',inline:'nearest'});}catch(_){}el.click();return 'OK';}seen++;}}" ++
+  "if(role===wantRole&&name===wantName){if(seen===wantOcc){" ++
+  "const u0=location.href;" ++
+  "try{el.scrollIntoView({block:'center',inline:'nearest'});}catch(_){}" ++
+  "if(tag==='select'&&el.options&&el.options.length>1){" ++
+  "el.selectedIndex=(el.selectedIndex+1)%el.options.length;" ++
+  "el.dispatchEvent(new Event('input',{bubbles:true}));" ++
+  "el.dispatchEvent(new Event('change',{bubbles:true}));" ++
+  "return 'OK:'+u0;}" ++
+  "try{el.focus({preventScroll:true});}catch(_){}" ++
+  "if(role==='treeitem'&&el.hasAttribute('aria-expanded')){" ++
+  "const before=el.getAttribute('aria-expanded');" ++
+  "const tog=el.querySelector('button,[data-toggle]');" ++
+  "if(tog)tog.click();else el.click();" ++
+  "if(el.getAttribute('aria-expanded')===before){el.dispatchEvent(new KeyboardEvent('keydown',{key:before==='true'?'ArrowLeft':'ArrowRight',bubbles:true}));}" ++
+  "return 'OK:'+u0;}" ++
+  "el.click();return 'OK:'+u0;}seen++;}}" ++
   "return 'ERR:not_found:' + wantRole + ':' + wantName + '#' + wantOcc;" ++
   "})()"
 
-/-- Check whether the current page has settled past SPA loading skeletons and `aria-busy`. -/
+/-- Safely fill visible empty required inputs and consent checkboxes in a form and submit it
+    using React-compatible value setters + synthetic input/change events. -/
+def submitFormByTargetJs (target : String) (seedValuesJson : String := "{}") : String :=
+  let (base, occIdx) :=
+    match target.splitOn "#" with
+    | [b, nStr] => (b, nStr.toNat?.getD 0)
+    | _ => (target, 0)
+  let rawName :=
+    match base.splitOn ":" with
+    | _ :: rest => String.intercalate ":" rest
+    | [] => base
+  let wantBtn :=
+    if rawName.startsWith "Fill & " then (rawName.drop 7).toString else rawName
+  let btnJson := (toJson wantBtn).compress
+  "(function(){" ++ sharedDomHelpersJs ++
+  "const activeScope=getActiveScope();" ++
+  s!"const wantBtn={btnJson};const wantOcc={occIdx};const seedVals={seedValuesJson};" ++
+  "const setVal=(el,val)=>{try{const proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;" ++
+  "const d=Object.getOwnPropertyDescriptor(proto,'value');if(d&&d.set)d.set.call(el,val);else el.value=val;}catch(_){el.value=val;}" ++
+  "el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));};" ++
+  "const forms=[...document.querySelectorAll('form')].filter(f=>isVis(f)&&(!activeScope||activeScope.contains(f)));" ++
+  "const scopes=forms.length?forms:(document.querySelector('main')?[document.querySelector('main')]:[]);" ++
+  "let seen=0;" ++
+  "for(const fm of scopes){" ++
+  "const btns=[...fm.querySelectorAll('button[type=\"submit\"],button:not([type]),input[type=\"submit\"]')].filter(b=>isVis(b)&&!b.disabled&&!b.hasAttribute('disabled'));" ++
+  "const sub=btns.find(b=>nameOf(b)===wantBtn);if(!sub)continue;" ++
+  "if(seen!==wantOcc){seen++;continue;}" ++
+  "const u0=location.href;" ++
+  "const inps=[...fm.querySelectorAll('input:not([type=\"hidden\"]):not([type=\"submit\"]):not([type=\"button\"]):not([type=\"radio\"]):not([disabled]),textarea:not([disabled])')].filter(isVis);" ++
+  "for(const i of inps){" ++
+  "if(i.type==='checkbox'){if(!i.checked)i.click();continue;}" ++
+  "if((i.value||'').trim())continue;" ++
+  "const nm=(i.name||i.id||i.type||'').toLowerCase();" ++
+  "const lbl=(nameOf(i)||i.placeholder||'').toLowerCase();" ++
+  "const fromSeed=seedVals[i.name]||seedVals[i.id]||seedVals[i.type];" ++
+  "let v=fromSeed||'';" ++
+  "if(!v){if(i.type==='email'||nm.includes('email')||lbl.includes('email'))v='qa@example.test';" ++
+  "else if(i.type==='password'||nm.includes('pass'))v='FlowshotQA!2026';" ++
+  "else if(i.type==='number')v='42';" ++
+  "else if(i.type==='url')v='https://example.test';" ++
+  "else v='QA Learner';}" ++
+  "setVal(i,v);}" ++
+  "try{sub.scrollIntoView({block:'center',inline:'nearest'});}catch(_){}" ++
+  "sub.click();return 'OK:'+u0;}" ++
+  "return 'ERR:form_not_found:' + wantBtn + '#' + wantOcc;" ++
+  "})()"
+
+/-- Check whether the current page has settled past SPA loading skeletons, chunk fetches, and `aria-busy`. -/
 private def pageSettleProbeJs : String :=
   "(function(){" ++
   "const busy=!!document.querySelector('[aria-busy=\"true\"],.skeleton,[data-skeleton=\"true\"]');" ++
   "const ready=document.readyState==='complete';" ++
-  "const count=document.querySelectorAll('a[href],button,[role=\"button\"],[role=\"tab\"],[role=\"switch\"]').length;" ++
-  "return JSON.stringify({ready,busy,count,title:document.title||'',len:(document.body&&document.body.innerText?document.body.innerText.trim().length:0)});" ++
+  "const a=document.querySelectorAll('a[href]').length;" ++
+  "const btn=document.querySelectorAll('button,[role=\"button\"],[role=\"tab\"],[role=\"switch\"],[role=\"combobox\"],[role=\"radio\"],[role=\"checkbox\"],input,select').length;" ++
+  "const res=(performance.getEntriesByType?performance.getEntriesByType('resource').length:0);" ++
+  "return JSON.stringify({ready,busy,a,btn,res,url:location.href,title:document.title||'',len:(document.body&&document.body.innerText?document.body.innerText.trim().length:0)});" ++
   "})()"
 
 /-- Inject non-intrusive Motion (WAAPI/CSS animations, CLS, LoAF) + WebSocket/SSE telemetry probe. -/
@@ -242,8 +365,8 @@ def runAgentBrowser (session? cdp? : Option String) (subArgs : Array String) :
   args := args ++ subArgs
   runCmd "agent-browser" args
 
-/-- Wait deterministically for SPA hydration / loading skeletons to settle (bounded to ~900ms). -/
-def waitForPageSettle (session? cdp? : Option String) (maxTicks : Nat := 7) : IO Unit := do
+/-- Wait deterministically for SPA hydration, lazy route chunks, and loading skeletons to settle. -/
+def waitForPageSettle (session? cdp? : Option String) (maxTicks : Nat := 14) : IO Unit := do
   let mut prevSig := ""
   let mut stableTicks : Nat := 0
   for _ in [0:maxTicks] do
@@ -253,19 +376,60 @@ def waitForPageSettle (session? cdp? : Option String) (maxTicks : Nat := 7) : IO
       | .ok j =>
           let ready := (j.getObjVal? "ready").bind Json.getBool? |>.toOption |>.getD false
           let busy := (j.getObjVal? "busy").bind Json.getBool? |>.toOption |>.getD false
-          let cnt := (j.getObjVal? "count").bind Json.getNat? |>.toOption |>.getD 0
+          let aCnt := (j.getObjVal? "a").bind Json.getNat? |>.toOption |>.getD 0
+          let btnCnt := (j.getObjVal? "btn").bind Json.getNat? |>.toOption |>.getD 0
+          let resCnt := (j.getObjVal? "res").bind Json.getNat? |>.toOption |>.getD 0
           let len := (j.getObjVal? "len").bind Json.getNat? |>.toOption |>.getD 0
           let ttl := (j.getObjVal? "title").bind Json.getStr? |>.toOption |>.getD ""
-          let sig := s!"{cnt}:{len}:{ttl}"
+          let sig := s!"{resCnt}:{aCnt}:{btnCnt}:{len}:{ttl}"
+          let needTicks : Nat := if btnCnt == 0 && len < 140 then 4 else 2
           if ready && !busy && len > 0 && sig == prevSig then
             stableTicks := stableTicks + 1
-            if stableTicks >= 1 then break
+            if stableTicks >= needTicks then break
           else
             stableTicks := 0
             prevSig := sig
       | .error _ => pure ()
-    let _ ← runAgentBrowser session? cdp? #["wait", "120"]
+    let _ ← runAgentBrowser session? cdp? #["wait", "160"]
     pure ()
+
+private def captureOriginStorageJs (expectedOrigin : String) : String :=
+  let origJson := (toJson expectedOrigin).compress
+  "(async function(){" ++
+  s!"const exp={origJson};" ++
+  "if(exp&&location.origin!==exp)return JSON.stringify({matched:false,ls:{},ss:{},idbs:[]});" ++
+  "const ls={};try{for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k!==null)ls[k]=localStorage.getItem(k);}}catch(_){}" ++
+  "const ss={};try{for(let i=0;i<sessionStorage.length;i++){const k=sessionStorage.key(i);if(k!==null)ss[k]=sessionStorage.getItem(k);}}catch(_){}" ++
+  "let idbs=[];try{if(indexedDB&&indexedDB.databases){const d=await indexedDB.databases();idbs=d.map(x=>x.name).filter(Boolean);}}catch(_){}" ++
+  "return JSON.stringify({matched:true,ls,ss,idbs});" ++
+  "})()"
+
+private def restoreOriginStorageJs (expectedOrigin lsJson ssJson idbsJson : String) : String :=
+  let origJson := (toJson expectedOrigin).compress
+  "(async function(){" ++
+  s!"const exp={origJson};const initLs={lsJson};const initSs={ssJson};const keepIdbs=new Set({idbsJson});" ++
+  "if(exp&&location.origin!==exp)return 'SKIP';" ++
+  "try{localStorage.clear();for(const [k,v] of Object.entries(initLs)){if(typeof v==='string')localStorage.setItem(k,v);}}catch(_){}" ++
+  "try{sessionStorage.clear();for(const [k,v] of Object.entries(initSs)){if(typeof v==='string')sessionStorage.setItem(k,v);}}catch(_){}" ++
+  "try{if(indexedDB&&indexedDB.databases){const dbs=await indexedDB.databases();" ++
+  "const dels=dbs.filter(d=>d&&d.name&&!keepIdbs.has(d.name)).map(d=>new Promise(r=>{try{const req=indexedDB.deleteDatabase(d.name);req.onsuccess=req.onerror=req.onblocked=r;}catch(_){r();}}));" ++
+  "if(dels.length)await Promise.race([Promise.all(dels),new Promise(r=>setTimeout(r,300))]);}}catch(_){}" ++
+  "return 'OK';" ++
+  "})()"
+
+private def navQueryGroupKey (href curUrl : String) : Option String :=
+  match parseHref href curUrl with
+  | none => none
+  | some p =>
+      let qPart := (href.splitOn "?").drop 1 |>.headD ""
+      let qClean := (qPart.splitOn "#").headD ""
+      if qClean.isEmpty then none
+      else
+        let keys := (qClean.splitOn "&").filterMap fun kv =>
+          let k := (kv.splitOn "=").headD ""
+          if k.isEmpty then none else some k
+        let sortedKeys := dedupSorted keys
+        some (p.pathname ++ "?" ++ String.intercalate "&" sortedKeys)
 
 /-- Parse `agent-browser console --json` and `agent-browser errors --json` into unified `ConsoleEntry` records. -/
 def collectBrowserConsole (session? cdp? : Option String) (tOffsetMs : Nat := 0) (clearAfter : Bool := false) :
@@ -440,11 +604,52 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
     (keepSessionOpen : Bool := false) : IO AppDriver := do
   let session := sessionName?.orElse (fun _ => some "flowshot-lean")
   let t0 ← IO.monoMsNow
+  let startOriginStr := (parseHref startTarget startTarget).map (·.origin) |>.getD ""
+  let initStorageRef ← IO.mkRef (none : Option (String × String × String × Bool))
+  let seedFormJson : String :=
+    match seed? with
+    | none => "{}"
+    | some sd =>
+        let pairs := sd.formValues.map fun fv => (fv.matchPattern, toJson fv.value)
+        (Json.mkObj pairs).compress
+
+  let restoreStorageIfNeeded : IO Unit := do
+    if let some (lsJ, ssJ, idbsJ, clearCookies) ← initStorageRef.get then
+      let _ ← runAgentBrowser session cdpUrl? #["eval", restoreOriginStorageJs startOriginStr lsJ ssJ idbsJ]
+      if clearCookies then
+        let _ ← runAgentBrowser session cdpUrl? #["cookies", "clear"]
 
   let reset : IO Unit := do
     let _ ← runAgentBrowser session cdpUrl? #["console", "--clear"]
     let _ ← runAgentBrowser session cdpUrl? #["errors", "--clear"]
     let _ ← runAgentBrowser session cdpUrl? #["network", "requests", "--clear"]
+    if (← initStorageRef.get).isNone then
+      -- Capture any pre-loaded auth storage & cookies on the same origin (e.g. via `state load`)
+      -- before first open; fresh unauthenticated sessions start empty and reset hermetically.
+      let mut lsJ := "{}"
+      let mut ssJ := "{}"
+      let mut idbsJ := "[]"
+      let mut clearCookies := true
+      let (ckCode, ckOut, _) ← runAgentBrowser session cdpUrl? #["cookies", "get", "--json"]
+      if ckCode == 0 then
+        if let .ok ckj := Json.parse ckOut.trimAscii.toString then
+          let ckArr? : Option (Array Json) :=
+            ((ckj.getObjVal? "data").bind (·.getObjVal? "cookies") |>.bind Json.getArr?).toOption
+            |>.orElse fun _ => ((ckj.getObjVal? "cookies").bind Json.getArr?).toOption
+            |>.orElse fun _ => ckj.getArr?.toOption
+          if let some arr := ckArr? then
+            if !arr.isEmpty then clearCookies := false
+      let (cCode, cOut, _) ← runAgentBrowser session cdpUrl? #["eval", captureOriginStorageJs startOriginStr]
+      if cCode == 0 then
+        if let .ok cj := parseEvalJsonOutput cOut then
+          let matched := (cj.getObjVal? "matched").bind Json.getBool? |>.toOption |>.getD false
+          if matched then
+            lsJ := (cj.getObjVal? "ls").toOption.map Json.compress |>.getD "{}"
+            ssJ := (cj.getObjVal? "ss").toOption.map Json.compress |>.getD "{}"
+            idbsJ := (cj.getObjVal? "idbs").toOption.map Json.compress |>.getD "[]"
+      initStorageRef.set (some (lsJ, ssJ, idbsJ, clearCookies))
+    else
+      restoreStorageIfNeeded
     let (code, _, err) ← runAgentBrowser session cdpUrl? #["open", startTarget]
     if code != 0 then
       throw (IO.userError s!"agent-browser open failed ({code}): {err.trimAscii}")
@@ -476,6 +681,7 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
     let curCanon := canonicalNavHref curUrl curUrl
     let mut actions : Array Action := #[]
     let mut counts : Std.HashMap String Nat := {}
+    let mut queryGroupCounts : Std.HashMap String Nat := {}
     if let .ok (.arr ctrls) := j.getObjVal? "controls" then
       for c in ctrls do
         let kind := (c.getObjVal? "kind").bind Json.getStr? |>.toOption |>.getD "click"
@@ -488,12 +694,23 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
             if sameOrigin then
               if let some navHref := canonicalNavHref href curUrl then
                 if some navHref != curCanon then
-                  let lbl := if name.isEmpty then parsed.pathname else name
-                  actions := actions.push { kind := "navigate", role := "link", name := lbl, target := navHref }
+                  let mut allowByQuery := true
+                  if let some qk := navQueryGroupKey navHref curUrl then
+                    let seenQ := queryGroupCounts.getD qk 0
+                    if seenQ < 2 then
+                      queryGroupCounts := queryGroupCounts.insert qk (seenQ + 1)
+                    else
+                      allowByQuery := false
+                  if allowByQuery then
+                    let lbl := if name.isEmpty then parsed.pathname else name
+                    actions := actions.push { kind := "navigate", role := "link", name := lbl, target := navHref }
         else if !name.isEmpty then
           let (tgt, c') := disambiguateTarget (role ++ ":" ++ name) counts
           counts := c'
-          actions := actions.push { kind := "click", role, name, target := tgt }
+          let actKind :=
+            if kind == "disclose" || kind == "submit_form" || kind == "bulk_click" then kind
+            else "click"
+          actions := actions.push { kind := actKind, role, name, target := tgt }
     if let some seed := seed? then
       for extra in seed.extraUrls do
         if let some navHref := canonicalNavHref extra curUrl then
@@ -511,6 +728,27 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
       tree, actions := actions.toList, errors := errLines,
       consoleEntries, networkEntries := networkEntries ++ wsEntries, motionSamples, httpStatus
     }
+
+  let settleAfterClick (beforeUrl : String) : IO Unit := do
+    let _ ← runAgentBrowser session cdpUrl? #["wait", "180"]
+    let (pCode, pOut, _) ← runAgentBrowser session cdpUrl? #["eval", pageSettleProbeJs]
+    if pCode == 0 then
+      if let .ok pj := parseEvalJsonOutput pOut then
+        let nowUrl := (pj.getObjVal? "url").bind Json.getStr? |>.toOption |>.getD ""
+        let busy := (pj.getObjVal? "busy").bind Json.getBool? |>.toOption |>.getD false
+        let btn := (pj.getObjVal? "btn").bind Json.getNat? |>.toOption |>.getD 0
+        if (!beforeUrl.isEmpty && nowUrl != beforeUrl) || busy || btn == 0 then
+          waitForPageSettle session cdpUrl? 12
+          let _ ← runAgentBrowser session cdpUrl? #["eval", motionAndWsProbeInitJs]
+          pure ()
+
+  let extractBeforeUrl (rawOut : String) : String :=
+    let trimmed := rawOut.trimAscii.toString
+    let unwrapped :=
+      match Json.parse trimmed with
+      | .ok (.str s) => s
+      | _ => trimmed
+    if unwrapped.startsWith "OK:" then (unwrapped.drop 3).toString else ""
 
   let perform (action : Action) : IO Unit := do
     if action.kind == "navigate" then
@@ -546,16 +784,29 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
       if code != 0 then throw (IO.userError s!"scroll failed: {err.trimAscii}")
       let _ ← runAgentBrowser session cdpUrl? #["wait", "120"]
       pure ()
+    else if action.kind == "submit_form" then
+      let (code, out, _) ← runAgentBrowser session cdpUrl? #["eval", submitFormByTargetJs action.target seedFormJson]
+      if code != 0 || (out.splitOn "ERR:").length > 1 then
+        waitForPageSettle session cdpUrl? 4
+        let (code2, out2, err2) ← runAgentBrowser session cdpUrl? #["eval", submitFormByTargetJs action.target seedFormJson]
+        if code2 != 0 || (out2.splitOn "ERR:").length > 1 then
+          throw (IO.userError s!"submit_form failed for {action.target}: {err2.trimAscii} {out2.trimAscii}")
+        settleAfterClick (extractBeforeUrl out2)
+      else
+        settleAfterClick (extractBeforeUrl out)
+      pure ()
     else
       -- Stable semantic control lookup eliminates DOM-index ref-shift across reloads
       let (code, out, _) ← runAgentBrowser session cdpUrl? #["eval", clickByTargetJs action.target]
       if code != 0 || (out.splitOn "ERR:").length > 1 then
         -- Retry once after a brief settle in case a SPA transition just rendered the control
-        waitForPageSettle session cdpUrl? 3
+        waitForPageSettle session cdpUrl? 4
         let (code2, out2, err2) ← runAgentBrowser session cdpUrl? #["eval", clickByTargetJs action.target]
         if code2 != 0 || (out2.splitOn "ERR:").length > 1 then
           throw (IO.userError s!"click failed for {action.target}: {err2.trimAscii} {out2.trimAscii}")
-      let _ ← runAgentBrowser session cdpUrl? #["wait", "100"]
+        settleAfterClick (extractBeforeUrl out2)
+      else
+        settleAfterClick (extractBeforeUrl out)
       pure ()
 
   let screenshot (filePath : System.FilePath) : IO Unit := do

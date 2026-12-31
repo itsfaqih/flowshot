@@ -10,7 +10,13 @@ const bin = resolve(root, "lean/.lake/build/bin/flowshot");
 
 const QaReport = z.object({
   discovered: z.array(z.object({ id: z.string(), location: z.string() })),
-  transitions: z.array(z.object({ fromState: z.string(), toState: z.string() })),
+  transitions: z.array(
+    z.object({
+      fromState: z.string(),
+      toState: z.string(),
+      action: z.object({ kind: z.string(), role: z.string(), name: z.string() }),
+    }),
+  ),
   errors: z.array(z.string()),
 });
 
@@ -836,8 +842,136 @@ try {
     fixtureSrv.close();
   }
 
+  // 7. Exhaustive Interactive UI Discovery E2E (hermetic port-0 fixture testing:
+  //    dropdown menu, sidebar collapse, details+ARIA accordion, scroll-reveal opacity:0 below fold,
+  //    bulk sibling template grid prioritization, unnamed parent-labeled switch, toggle-verb label,
+  //    hermetic localStorage reset, and required email form crossing)
+  const uiFixtureSrv = createServer((req, res) => {
+    const u = new URL(req.url ?? "/", "http://127.0.0.1");
+
+    if (u.pathname === "/portal") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(
+        "<!doctype html><html><head><title>Portal</title></head><body><h1>Member Portal</h1></body></html>",
+      );
+
+      return;
+    }
+
+    if (u.pathname === "/hidden-footer") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(
+        "<!doctype html><html><head><title>Footer Page</title></head><body><h1>Footer Route</h1></body></html>",
+      );
+
+      return;
+    }
+
+    if (u.pathname === "/menu-dest") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(
+        "<!doctype html><html><head><title>Menu Destination</title></head><body><h1>Menu Target</h1></body></html>",
+      );
+
+      return;
+    }
+
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(`<!doctype html>
+<html>
+<head><title>UI Discovery Fixture</title>
+<style>
+  .bulk-grid { display: flex; flex-wrap: wrap; gap: 4px; }
+  .below-fold { margin-top: 1800px; opacity: 0; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+  <div id="root">
+    <header>
+      <button id="sidebar-btn" aria-expanded="true" onclick="this.setAttribute('aria-expanded', this.getAttribute('aria-expanded')==='true'?'false':'true'); document.getElementById('sb').hidden = this.getAttribute('aria-expanded')==='false';">Sidebar</button>
+      <button id="menu-btn" aria-haspopup="menu" aria-expanded="false" onclick="const m=document.getElementById('dd-menu'); const open=m.hidden; m.hidden=!open; this.setAttribute('aria-expanded', String(open));">More</button>
+      <div id="dd-menu" role="menu" aria-label="More actions" hidden>
+        <a role="menuitem" href="/menu-dest">Menu Destination</a>
+      </div>
+      <button id="pause-btn" onclick="this.textContent = this.textContent.trim()==='Pause demo' ? 'Play demo' : 'Pause demo';">Pause demo</button>
+      <div class="sw-row"><span>Sound FX</span><button role="switch" aria-checked="false" onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked')==='true'?'false':'true');"></button></div>
+    </header>
+    <aside id="sb"><p>Sidebar Panel</p></aside>
+    <main>
+      <section class="bulk-grid" aria-label="Templates">
+        <button onclick="localStorage.setItem('picked','1'); document.getElementById('root').innerHTML='<h1>Picked T1</h1><button>Only In T1</button>';">A Template 1</button>
+        <button onclick="localStorage.setItem('picked','2');">A Template 2</button>
+        <button onclick="localStorage.setItem('picked','3');">A Template 3</button>
+        <button onclick="localStorage.setItem('picked','4');">A Template 4</button>
+        <button onclick="localStorage.setItem('picked','5');">A Template 5</button>
+        <button onclick="localStorage.setItem('picked','6');">A Template 6</button>
+      </section>
+      <details><summary>FAQ Accordion</summary><p>Expanded FAQ content</p></details>
+      <form onsubmit="event.preventDefault(); if(this.email.value.includes('@')) location.href='/portal';">
+        <input name="email" type="email" required placeholder="Email" />
+        <button type="submit">Enter Portal</button>
+      </form>
+      <section class="below-fold">
+        <a href="/hidden-footer">Hidden Footer Link</a>
+      </section>
+    </main>
+  </div>
+  <script>
+    if (localStorage.getItem('picked')) {
+      document.getElementById('root').innerHTML = '<h1>Contaminated Storage</h1>';
+    }
+  </script>
+</body>
+</html>`);
+  });
+
+  await new Promise<void>((resolve) => uiFixtureSrv.listen(0, "127.0.0.1", resolve));
+  const uiAddr = z.object({ port: z.number() }).parse(uiFixtureSrv.address());
+  const uiUrl = `http://127.0.0.1:${uiAddr.port}/`;
+
+  try {
+    const uiOut = join(tmp, "ui-discovery-out");
+    await runBinAsync([
+      "explore",
+      uiUrl,
+      "--platform",
+      "web",
+      "--session",
+      `flowshot-ui-disc-${process.pid}`,
+      "-o",
+      uiOut,
+      "--max-depth",
+      "2",
+      "--max-states",
+      "30",
+      "--max-steps",
+      "28",
+    ]);
+    const qaUi = readQa(uiOut);
+    const locs = new Set(qaUi.discovered.map((s) => s.location));
+    const names = new Set(qaUi.transitions.map((t) => t.action.name));
+    assert(qaUi.errors.length === 0, `UI discovery had errors: ${qaUi.errors.join("; ")}`);
+    assert(
+      locs.has("/hidden-footer"),
+      "Missed below-fold opacity:0 scroll-reveal link /hidden-footer",
+    );
+    assert(locs.has("/portal"), "Missed required-email submit_form transition to /portal");
+    assert(locs.has("/menu-dest"), "Missed dropdown menu -> /menu-dest transition");
+    assert(names.has("More"), "Missed dropdown menu trigger 'More'");
+    assert(names.has("Sidebar"), "Missed sidebar toggle 'Sidebar'");
+    assert(names.has("FAQ Accordion"), "Missed <details><summary> accordion 'FAQ Accordion'");
+    assert(names.has("Sound FX"), "Missed parent-labeled unnamed role=switch 'Sound FX'");
+    assert(
+      qaUi.transitions.some((t) => t.action.name === "Pause demo" && t.fromState !== t.toState),
+      "Toggle-verb 'Pause demo' collapsed onto same StateId",
+    );
+  } finally {
+    uiFixtureSrv.close();
+  }
+
   process.stdout.write(
-    `5-surface + Flight Recorder + Multi-Persona E2E PASS: CLI (${qaCli.discovered.length} states), TUI (${qaTui.discovered.length} states), HTTP, WebSocket, MCP (${toolsList.result.tools.length} tools + ${promptsList.result.prompts.length} prompts + video/slow-mo/filmstrip/HAR/console/motion/bug-bundles/RBAC).\n`,
+    `5-surface + Flight Recorder + Multi-Persona + Exhaustive UI Discovery E2E PASS: CLI (${qaCli.discovered.length} states), TUI (${qaTui.discovered.length} states), HTTP, WebSocket, MCP (${toolsList.result.tools.length} tools + ${promptsList.result.prompts.length} prompts + video/slow-mo/filmstrip/HAR/console/motion/bug-bundles/RBAC + dropdown/sidebar/accordion/scroll-reveal/form/hermetic-reset).\n`,
   );
 } finally {
   rmSync(tmp, { recursive: true, force: true });

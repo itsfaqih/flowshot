@@ -446,6 +446,7 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
       IO.println s!"state[d=0] {startId} {startSnap.location} \"{startSnap.title}\""
 
     -- Deterministic Lean 4 BFS exploration loop
+    let mut dirtyFromClick := false
     while !sess.queue.isEmpty && sess.stepsExecuted < sess.config.maxSteps do
       let (cmd, sessNext) := popNext sess
       sess := sessNext
@@ -454,12 +455,16 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
       | .execute work =>
           let stepIdx := traceSteps.size
           let tStepStart := (← IO.monoMsNow) - startMonoMs
+          let isPureNav := work.action.kind == "navigate" && work.replayPath.all (fun a => a.kind == "navigate")
           let stepResult? : Except String DriverSnapshot ←
             try
               match driver.runPath with
               | some rp => Except.ok <$> rp work.replayPath work.action
               | none =>
-                  if work.action.kind == "navigate" then
+                  if isPureNav then
+                    if dirtyFromClick then
+                      driver.reset
+                      dirtyFromClick := false
                     driver.perform work.action
                     Except.ok <$> driver.snapshot
                   else
@@ -467,6 +472,7 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
                     for stepAct in work.replayPath do
                       driver.perform stepAct
                     driver.perform work.action
+                    dirtyFromClick := true
                     Except.ok <$> driver.snapshot
             catch err =>
               pure (Except.error (toString err))
@@ -504,7 +510,9 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
               let isNew := !sessionHasState sess toId
               let fromTitle := titleByState.getD work.fromState startSnap.title
               let displayTitle :=
-                if work.action.kind != "navigate" && nextSnap.title == fromTitle && toId != work.fromState then
+                if work.action.kind != "navigate" &&
+                   (nextSnap.title == fromTitle || fromTitle.startsWith (nextSnap.title ++ " · ")) &&
+                   toId != work.fromState then
                   nextSnap.title ++ " · " ++ work.action.name
                 else nextSnap.title
               examplesByState := addExample examplesByState toId nextSnap.url true

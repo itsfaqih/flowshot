@@ -250,6 +250,11 @@ private def performRecordAction (session? cdp? : Option String) (act : Action) :
     pure ()
   else if act.kind == "mark" then
     pure ()
+  else if act.kind == "submit_form" then
+    let (code, out, err) ← runAgentBrowser session? cdp? #["eval", submitFormByTargetJs act.target]
+    if code != 0 || (out.splitOn "ERR:").length > 1 then
+      throw (IO.userError s!"submit_form failed for {act.target}: {err.trimAscii} {out.trimAscii}")
+    waitForPageSettle session? cdp? 8
   else
     -- Support both Flowshot semantic target (`button:Save`) and CSS/ref selectors (`#btn`, `@e1`)
     if act.target.contains ':' && !act.target.startsWith "http" && !act.target.startsWith "#" && !act.target.startsWith "." then

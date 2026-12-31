@@ -434,7 +434,25 @@ private def runSelfTest : IO UInt32 := do
   if (runeScr.splitOn "\"type\":\"tap\"").length <= 1 || (runeScr.splitOn "\"key\":\"btn-retry\"").length <= 1 || runeAt.isEmpty then
     IO.eprintln "self-test failed: Anomaly Rune headless script format"; return 1
 
-  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (79 theorems, Engine, Pathfind, Trace, Persona/RBAC, RFC 6455 WS, ANSI/TUI, CLI/HTTP/MCP, 16 languages)"
+  -- Exhaustive UI discovery ranking & semantic state differentiation checks
+  let ranked := canonicalizeActions [] [
+    { kind := "bulk_click", role := "button", name := "Template 1", target := "button:Template 1" },
+    { kind := "click", role := "button", name := "Regular Action", target := "button:Regular Action" },
+    { kind := "disclose", role := "button", name := "More menu", target := "button:More menu" },
+    { kind := "navigate", role := "link", name := "Settings", target := "http://local/settings" }
+  ]
+  if (ranked.map (·.kind)) != ["navigate", "disclose", "click", "bulk_click"] then
+    IO.eprintln s!"self-test failed: expected navigate < disclose < click < bulk_click, got {repr (ranked.map (·.kind))}"; return 1
+  let pauseTree := [A11yNode.node "button" none ["tog:pause"] []]
+  let playTree := [A11yNode.node "button" none ["tog:play"] []]
+  if structureOf pauseTree == structureOf playTree then
+    IO.eprintln "self-test failed: toggle-verb state labels collided"; return 1
+  let menuOv := [A11yNode.node "menu" none ["ov:account"] []]
+  let themeOv := [A11yNode.node "dialog" none ["ov:theme"] []]
+  if structureOf menuOv == structureOf themeOv then
+    IO.eprintln "self-test failed: distinct overlay states collided"; return 1
+
+  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (82 theorems, Engine, Pathfind, Trace, Persona/RBAC, Discovery, RFC 6455 WS, ANSI/TUI, CLI/HTTP/MCP, 16 languages)"
   return 0
 
 private def printUsage : IO Unit := do

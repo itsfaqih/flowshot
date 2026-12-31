@@ -11,6 +11,9 @@ import Flowshot
 #print axioms Flowshot.Tree.radiogroup_selection_distinguished
 #print axioms Flowshot.Tree.tablist_middle_options_distinguished
 #print axioms Flowshot.Tree.radiogroup_middle_options_distinguished
+#print axioms Flowshot.Graph.actionKindRank_navigate_before_disclose
+#print axioms Flowshot.Graph.actionKindRank_disclose_before_click
+#print axioms Flowshot.Graph.actionKindRank_click_before_bulk
 #print axioms Flowshot.Graph.canonicalizeActions_mem_iff
 #print axioms Flowshot.Graph.canonicalizeActions_safe
 #print axioms Flowshot.Graph.bfs_replay_sound

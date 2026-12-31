@@ -55,12 +55,29 @@ def optionStringLt : Option String → Option String → Bool
   | some a, some b => a < b
   | _, _ => false
 
-/-- Prioritize route/endpoint navigation actions before intra-page widget clicks so BFS
-    covers all reachable routes before spending remaining budget on intra-page permutations. -/
+/-- Prioritize route/endpoint navigation (`0`), then state-revealing disclosures
+    (dropdowns, menus, popovers, sidebars, accordions, comboboxes, tabs, switches,
+    treeitems, modal close = `1`), then primary actions & safe form submissions (`2`),
+    and finally repetitive bulk sibling items (`3`) so large template/card grids never
+    starve UI chrome. -/
 def actionKindRank (k : String) : Nat :=
   if k == "navigate" || k == "http" || k == "subcommand" then 0
-  else if k == "click" || k == "key" || k == "ws_send" || k == "mcp_call" then 1
-  else 2
+  else if k == "disclose" then 1
+  else if k == "click" || k == "submit_form" || k == "key" || k == "ws_send" || k == "mcp_call" then 2
+  else if k == "bulk_click" then 3
+  else 4
+
+theorem actionKindRank_navigate_before_disclose :
+    actionKindRank "navigate" < actionKindRank "disclose" := by
+  decide
+
+theorem actionKindRank_disclose_before_click :
+    actionKindRank "disclose" < actionKindRank "click" := by
+  decide
+
+theorem actionKindRank_click_before_bulk :
+    actionKindRank "click" < actionKindRank "bulk_click" := by
+  decide
 
 def actionLt (a b : Action) : Bool :=
   let ra := actionKindRank a.kind
