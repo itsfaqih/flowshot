@@ -328,11 +328,25 @@ private def extractOpenApiTargets (rel content : String) : List StaticTarget :=
             | none => walk true none acc rest
     walk false none [] lines
 
+private def isTestOrFakeSource (rel : String) : Bool :=
+  let lower := ("/" ++ rel).toLower
+  lower.endsWith "_test.go" || lower.endsWith ".test.ts" || lower.endsWith ".test.tsx" ||
+  lower.endsWith ".spec.ts" || lower.endsWith ".spec.tsx" || lower.endsWith ".test.js" ||
+  hasSubstr lower "/fakes/" || hasSubstr lower "/testkit/" || hasSubstr lower "/mocks/" ||
+  hasSubstr lower "/__tests__/" || hasSubstr lower "/fixtures/"
+
 private def extractProtocolTargets (rel content : String) : List StaticTarget :=
+  if isTestOrFakeSource rel then []
+  else
   let httpMethodMarkers : List (String × String) := [
     (".get(\"", "GET"), (".post(\"", "POST"), (".put(\"", "PUT"), (".patch(\"", "PATCH"), (".delete(\"", "DELETE"),
     (".Get(\"", "GET"), (".Post(\"", "POST"), (".Put(\"", "PUT"), (".Patch(\"", "PATCH"), (".Delete(\"", "DELETE"),
     ("HandleFunc(\"", "GET"), ("Handle(\"", "GET"),
+    ("http.MethodGet+\" \"+options.BaseURL+\"", "GET"),
+    ("http.MethodPost+\" \"+options.BaseURL+\"", "POST"),
+    ("http.MethodPut+\" \"+options.BaseURL+\"", "PUT"),
+    ("http.MethodPatch+\" \"+options.BaseURL+\"", "PATCH"),
+    ("http.MethodDelete+\" \"+options.BaseURL+\"", "DELETE"),
     ("@GetMapping(\"", "GET"), ("@PostMapping(\"", "POST"), ("#[get(\"", "GET"), ("#[post(\"", "POST"),
     ("pathname == \"/api/", "GET"), ("pathname === \"/api/", "GET"),
     ("pathname === '/api/", "GET"), ("pathname.startsWith(\"/api/", "GET")

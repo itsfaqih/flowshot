@@ -490,7 +490,13 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
               for c in nextSnap.consoleEntries do traceConsole := traceConsole.push { c with stepIndex := some stepIdx }
               for n in nextSnap.networkEntries do traceNetwork := traceNetwork.push { n with stepIndex := some stepIdx }
               for m in nextSnap.motionSamples do traceMotion := traceMotion.push { m with stepIndex := some stepIdx }
-              if nextSnap.httpStatus >= 400 then
+              -- On HTTP APIs, 400/401/403/405/422 are legitimate auth/validation boundary states,
+              -- not crawl crashes; only 500+ (or 404 on guessed routes) are recorded as errors.
+              let isFatalHttp :=
+                if driver.platform == "http" then
+                  nextSnap.httpStatus >= 500 || nextSnap.httpStatus == 404
+                else nextSnap.httpStatus >= 400
+              if isFatalHttp then
                 let msg := s!"HTTP {nextSnap.httpStatus}"
                 traceSteps := traceSteps.push {
                   stepIndex := stepIdx, action := work.action, label := work.action.name,

@@ -150,6 +150,7 @@ try {
   assert(cliTopo.totalStates === qaCli.discovered.length, "CLI topology count");
 
   // 2. TUI Path-Finding (dogfooding `flowshot tui` inside a POSIX PTY)
+  //    Verify All Paths [a], Shortest Path [g], and Topo [t] resolve to 3 distinct states!
   const tuiOut = join(tmp, "tui-out");
   runBin([
     "explore",
@@ -161,10 +162,20 @@ try {
     "--max-depth",
     "1",
     "--max-steps",
-    "8",
+    "12",
   ]);
   const qaTui = readQa(tuiOut);
-  assert(qaTui.discovered.length >= 3 && qaTui.errors.length === 0, "TUI exploration");
+  assert(qaTui.discovered.length >= 4 && qaTui.errors.length === 0, "TUI exploration");
+  const tuiAllPaths = qaTui.transitions.find((t) => t.action.name.includes("[a]"))?.toState;
+  const tuiShortPath = qaTui.transitions.find((t) => t.action.name.includes("[g]"))?.toState;
+  const tuiTopo = qaTui.transitions.find((t) => t.action.name.includes("[t]"))?.toState;
+  assert(
+    tuiAllPaths !== undefined &&
+      tuiShortPath !== undefined &&
+      tuiTopo !== undefined &&
+      new Set([tuiAllPaths, tuiShortPath, tuiTopo]).size === 3,
+    "TUI views [a]/[g]/[t] collapsed onto the same StateId",
+  );
 
   // 3 & 4. HTTP + RFC 6455 WebSocket Path-Finding against live Lean `flowshot view` server
   const srv = spawn(bin, ["view", cliOut, "--port", "0"], {
@@ -245,23 +256,45 @@ try {
       wsUrl,
       "--platform",
       "ws",
-      "--ws-msg",
-      '{"op":"ping"}',
-      "--ws-msg",
-      '{"op":"topology"}',
-      "--ws-msg",
-      JSON.stringify({ op: "path", to: goalId }),
       "-o",
       wsOut,
       "--max-depth",
-      "1",
+      "2",
       "--max-steps",
-      "6",
+      "28",
     ]);
     const qaWs = readQa(wsOut);
     assert(
-      qaWs.discovered.length >= 3 && qaWs.errors.length === 0,
-      "WebSocket surface exploration",
+      qaWs.discovered.length >= 10 && qaWs.errors.length === 0,
+      `WebSocket surface exploration (got ${qaWs.discovered.length} states, ${qaWs.errors.length} errors)`,
+    );
+    assert(
+      qaWs.transitions.some((t) => t.action.name.startsWith("path(")),
+      "WebSocket driver failed to dynamically synthesize parameterized path(id) probe from states frame",
+    );
+
+    // 5b. MCP Surface Discovery (verify tools + prompts discovered with 0 errors)
+    const mcpExploreOut = join(tmp, "mcp-explore-out");
+    runBin([
+      "explore",
+      `${bin} mcp`,
+      "--platform",
+      "mcp",
+      "-o",
+      mcpExploreOut,
+      "--max-depth",
+      "1",
+      "--max-steps",
+      "30",
+    ]);
+    const qaMcp = readQa(mcpExploreOut);
+    assert(
+      qaMcp.errors.length === 0 && qaMcp.discovered.length >= 20,
+      `MCP surface exploration failed (${qaMcp.discovered.length} states, ${qaMcp.errors.length} errors)`,
+    );
+    assert(
+      qaMcp.discovered.some((s) => s.location.startsWith("mcp:/prompt/")),
+      "MCP driver failed to discover prompts via prompts/list + prompts/get",
     );
 
     // Streamable HTTP MCP endpoint (`POST /mcp`) + CSRF/Origin/read-only/path-pinning security guards

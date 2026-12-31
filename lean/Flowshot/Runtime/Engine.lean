@@ -317,6 +317,7 @@ structure ExploreRequest where
   size : String := "1280x800"
   driverCmd? : Option String := none
   driverArgs : Array String := #[]
+  agentDeviceBin? : Option String := none
   extraArgs : Array String := #[]
   wsMessages : List String := []
   seedFile? : Option System.FilePath := none
@@ -347,6 +348,10 @@ def runExplore (ctx : EngineContext) (req : ExploreRequest) : IO ExploreSummary 
           createHttpDriver req.target seed? staticRoutes
         else if req.platform == "ws" then createWsDriver req.target req.wsMessages
         else if req.platform == "mcp" then createMcpDriver req.target req.extraArgs
+        else if req.platform == "mobile" || req.platform == "ios" || req.platform == "android" then
+          createAgentDeviceMobileDriver req.target req.platform req.agentDeviceBin?
+        else if req.platform == "desktop" then
+          createMacOsDesktopDriver req.target
         else
           createAgentBrowserDriver req.target req.platform req.session? req.cdp? seed?
             (req.keepSession || req.session?.isSome)

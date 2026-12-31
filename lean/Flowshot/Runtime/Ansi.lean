@@ -188,66 +188,110 @@ private def normalizeKeyHint (rawKey : String) : Option (String × String) :=
     else none
   else none
 
-/-- Extract bracketed keybinding hints from TUI lines such as `[s] Settings`, `[Enter] Open`,
-    `[Tab] Switch`, `[1] Overview`, `[?] Help`. -/
+private def isTuiDisclosureKey (keyName : String) : Bool :=
+  let kl := keyName.toLower
+  kl == "tab" || kl == "enter" || kl == "space" || kl == "escape" ||
+  kl == "arrowright" || kl == "arrowleft" || kl == "?" || kl == "/" ||
+  (kl.length == 1 && kl != "j" && kl != "k" && kl != "q")
+
+/-- Extract keybinding hints from TUI lines supporting `[k] Label`, `<k> Label`,
+    and status-bar `k: Label` conventions (e.g. `[s] Settings`, `<Tab> Switch`, `?: help`). -/
 def extractKeyHintActions (lines : List String) : List Action :=
   Id.run do
     let mut actions : Array Action := #[]
     let mut seen : List String := []
+    let pushHint := fun (keyName payload lbl : String) (acts : Array Action) (sn : List String) =>
+      let tgt := "key:" ++ payload
+      if sn.contains tgt || keyName.toLower == "q" then (acts, sn)
+      else
+        let actionName := if lbl.isEmpty then keyName else s!"{lbl} [{keyName}]"
+        let actKind := if isTuiDisclosureKey keyName then "disclose" else "key"
+        (acts.push { kind := actKind, role := "keybinding", name := actionName, target := tgt }, tgt :: sn)
+
     for line in lines do
       let chars := line.toList.toArray
       let n := chars.size
       let mut i : Nat := 0
+      -- 1. Bracketed `[k] Label` and angle-bracketed `<k> Label`
       while i < n do
-        if chars[i]! == '[' then
+        if chars[i]! == '[' || chars[i]! == '<' then
+          let closeCh := if chars[i]! == '[' then ']' else '>'
           let mut j := i + 1
-          while j < n && chars[j]! != ']' && j - i <= 12 do j := j + 1
-          if j < n && chars[j]! == ']' then
+          while j < n && chars[j]! != closeCh && j - i <= 12 do j := j + 1
+          if j < n && chars[j]! == closeCh then
             let keyText := String.ofList ((chars.extract (i + 1) j).toList)
             if let some (keyName, payload) := normalizeKeyHint keyText then
-              -- Read following label up to next `[`, `|`, `•`, or two spaces
               let mut k := j + 1
               while k < n && chars[k]! == ' ' do k := k + 1
               let mut lblChars : Array Char := #[]
-              while k < n && chars[k]! != '[' && chars[k]! != '|' && chars[k]! != '│' && chars[k]! != '•' do
+              while k < n && chars[k]! != '[' && chars[k]! != '<' && chars[k]! != '|' && chars[k]! != '│' && chars[k]! != '•' do
                 if chars[k]! == ' ' && k + 1 < n && chars[k + 1]! == ' ' then break
                 lblChars := lblChars.push chars[k]!
                 k := k + 1
               let lbl := (String.ofList lblChars.toList).trimAscii.toString
-              let actionName := if lbl.isEmpty then keyName else s!"{lbl} [{keyName}]"
-              let tgt := "key:" ++ payload
-              if !seen.contains tgt && keyName.toLower != "q" then
-                seen := tgt :: seen
-                actions := actions.push { kind := "key", role := "keybinding", name := actionName, target := tgt }
+              let (a', s') := pushHint keyName payload lbl actions seen
+              actions := a'; seen := s'
             i := j + 1
           else i := i + 1
         else i := i + 1
+
+      -- 2. Status-bar `k: Label` pairs separated by `│`, `|`, `•`, or two+ spaces
+      let parts := (line.replace "│" "|").replace "•" "|" |>.splitOn "|"
+      for seg in parts do
+        let st := seg.trimAscii.toString
+        if let [kPart, lblPart] := st.splitOn ":" then
+          let kt := kPart.trimAscii.toString
+          let lt := lblPart.trimAscii.toString
+          if !lt.isEmpty && lt.length <= 28 then
+            if let some (keyName, payload) := normalizeKeyHint kt then
+              let (a', s') := pushHint keyName payload lt actions seen
+              actions := a'; seen := s'
     actions.toList
 
 /-- Project a parsed ANSI terminal screen into a canonical `List A11yNode` (compatible with
-    Lean 4 `structureOf`) + extracted safe interactive TUI `Action`s. -/
+    Lean 4 `structureOf`) + extracted safe interactive TUI `Action`s.
+    Retains header/mode/tab bar labels (`idx <= 3`), selected items, box titles,
+    and expand/collapse/checkbox states so distinct TUI views never collapse. -/
 def ansiScreenToTreeAndActions (screen : ParsedAnsiScreen) : List A11yNode × List Action :=
   let nonEmpty := screen.lines.zipIdx.filter (fun (ln, _) => !ln.trimAscii.toString.isEmpty)
   let selIndices := screen.selectedLines.map (·.1)
+  let hasExpandable := nonEmpty.any fun (ln, _) =>
+    let t := ln.trimAscii.toString
+    t.startsWith "▸ " || t.startsWith "▶ " || t.startsWith "▾ " || t.startsWith "▼ " ||
+    (t.splitOn "[+]").length > 1 || (t.splitOn "[-]").length > 1
+  let hasCheckbox := nonEmpty.any fun (ln, _) =>
+    let t := ln.trimAscii.toString
+    (t.splitOn "[ ]").length > 1 || (t.splitOn "[x]").length > 1 || (t.splitOn "[*]").length > 1
+
   let nodes := nonEmpty.map fun (ln, idx) =>
     let t := ln.trimAscii.toString
     let isSel := selIndices.contains idx
     let isBox := t.startsWith "┌" || t.startsWith "╭" || t.startsWith "╔" || t.startsWith "+-"
-    let isDivider := t.startsWith "─" || t.startsWith "═" || t.startsWith "──"
+    let isDivider := t.startsWith "─" || t.startsWith "═" || t.startsWith "──" || t.startsWith "├"
+    let isExpanded := t.startsWith "▾ " || t.startsWith "▼ " || (t.splitOn "[-]").length > 1
+    let isChecked := (t.splitOn "[x]").length > 1 || (t.splitOn "[*]").length > 1
     let isOption :=
       t.startsWith "> " || t.startsWith "▸ " || t.startsWith "▶ " ||
+      t.startsWith "▾ " || t.startsWith "▼ " ||
       t.startsWith "• " || t.startsWith "- " || t.startsWith "[ ]" || t.startsWith "[x]" ||
-      t.startsWith "[*]" || t.startsWith "  "
+      t.startsWith "[*]" || t.startsWith "[+]" || t.startsWith "[-]" || t.startsWith "  "
     let role :=
       if idx == 0 then "banner"
+      else if idx <= 3 && !isDivider then "heading"
       else if isBox then "region"
       else if isDivider then "separator"
       else if isOption || isSel then "option"
       else "listitem"
-    let states := if isSel then ["selected"] else []
-    -- Include stable label marker on headings/selected items so different views/tabs stay distinct
+    let states :=
+      (if isSel then ["selected"] else []) ++
+      (if isExpanded then ["expanded"] else []) ++
+      (if isChecked then ["checked"] else [])
+    -- Retain structural labels on top mode/tab bars (`idx <= 3`), selected items, box headers,
+    -- and expanded/checked toggles so distinct views/modes/accordions never collapse.
     let labelNode :=
-      if idx == 0 || isSel || isBox then [A11yNode.node ("label:" ++ (t.take 40).toString) none [] []]
+      if idx <= 3 || isSel || isBox || isExpanded || isChecked then
+        if isDivider then []
+        else [A11yNode.node ("label:" ++ (t.take 48).toString) none [] []]
       else []
     A11yNode.node role none states labelNode
 
@@ -255,15 +299,22 @@ def ansiScreenToTreeAndActions (screen : ParsedAnsiScreen) : List A11yNode × Li
   let hasList := !screen.selectedLines.isEmpty || nonEmpty.any (fun (ln, _) =>
     let t := ln.trimAscii.toString
     t.startsWith "> " || t.startsWith "▸ " || t.startsWith "[ ]")
-  let navDefaults : List Action :=
+  let baseNav : List Action :=
     if hasList then
-      [ { kind := "key", role := "navigation", name := "ArrowDown", target := "key:\x1b[B" }
-      , { kind := "key", role := "navigation", name := "Enter", target := "key:\r" }
-      , { kind := "key", role := "navigation", name := "Tab", target := "key:\t" }
-      , { kind := "key", role := "navigation", name := "Escape", target := "key:\x1b" } ]
+      [ { kind := "disclose", role := "navigation", name := "Tab", target := "key:\t" }
+      , { kind := "disclose", role := "navigation", name := "Enter", target := "key:\r" }
+      , { kind := "disclose", role := "navigation", name := "Escape", target := "key:\x1b" }
+      , { kind := "key", role := "navigation", name := "ArrowDown", target := "key:\x1b[B" } ]
     else
-      [ { kind := "key", role := "navigation", name := "Tab", target := "key:\t" }
-      , { kind := "key", role := "navigation", name := "Enter", target := "key:\r" } ]
+      [ { kind := "disclose", role := "navigation", name := "Tab", target := "key:\t" }
+      , { kind := "disclose", role := "navigation", name := "Enter", target := "key:\r" } ]
+  let navDefaults :=
+    baseNav ++
+    (if hasCheckbox then [{ kind := "disclose", role := "navigation", name := "Space", target := "key: " }] else []) ++
+    (if hasExpandable then
+      [ { kind := "disclose", role := "navigation", name := "ArrowRight", target := "key:\x1b[C" }
+      , { kind := "disclose", role := "navigation", name := "ArrowLeft", target := "key:\x1b[D" } ]
+     else [])
   let existingTargets := hintActions.map (·.target)
   let merged := hintActions ++ navDefaults.filter (fun a => !existingTargets.contains a.target)
   ([A11yNode.node "terminal" none [] nodes], merged)

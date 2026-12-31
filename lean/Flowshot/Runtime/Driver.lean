@@ -856,7 +856,31 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
 -- ============================================================================
 
 private def runeInteractiveRoles : List String :=
-  ["button", "tab", "link", "checkbox", "radio", "switch", "menuitem", "combobox", "option"]
+  ["button", "tab", "link", "checkbox", "radio", "switch", "menuitem", "combobox", "option", "treeitem", "disclosure"]
+
+private def runeDisclosureRoles : List String :=
+  ["tab", "switch", "menuitem", "combobox", "treeitem", "disclosure"]
+
+private def jsonToFloat (j : Json) : Option Float :=
+  match j with
+  | .num n => some n.toFloat
+  | _ => none
+
+private def runeKeyGroupPrefix (key : String) : String :=
+  let parts := key.splitOn "-"
+  match parts with
+  | a :: b :: _ :: _ => a ++ "-" ++ b ++ "-"
+  | _ => ""
+
+private def isRuneDisclosureKey (key label : String) : Bool :=
+  let kl := key.toLower
+  let ll := label.toLower
+  (kl.splitOn "menu").length > 1 || (kl.splitOn "picker").length > 1 ||
+  (kl.splitOn "dropdown").length > 1 || (kl.splitOn "tab-").length > 1 ||
+  (kl.splitOn "toggle").length > 1 || (kl.splitOn "collapse").length > 1 ||
+  (kl.splitOn "expand").length > 1 || (kl.splitOn "close").length > 1 ||
+  (kl.splitOn "fold").length > 1 || ll.startsWith "collapse" || ll.startsWith "expand" ||
+  ll.startsWith "close" || ll.startsWith "open "
 
 private def flattenRuneElements (j : Json) : List Json :=
   let rec go (fuel : Nat) (node : Json) : List Json :=
@@ -874,32 +898,98 @@ private def flattenRuneElements (j : Json) : List Json :=
       | .ok r => go 24 r
       | .error _ => go 24 j
 
-private def parseRuneTreeJson (raw : String) (sceneName : String) : Except String DriverSnapshot := do
+/-- Parse an Anomaly Rune `--tree` JSON snapshot into a canonical `DriverSnapshot`,
+    filtering out off-viewport / zero-opacity elements that cannot be tapped,
+    prioritizing disclosure controls (`combobox`, `tab`, `switch`, menus, accordions)
+    before regular buttons and bulk sibling lists, and emitting explicit state markers. -/
+def parseRuneTreeJson (raw : String) (sceneName : String) : Except String DriverSnapshot := do
   let j ← Json.parse raw
+  let (vpW, vpH) : Float × Float :=
+    match (j.getObjVal? "viewport").bind Json.getArr? with
+    | .ok arr =>
+        if h : arr.size >= 2 then
+          ((jsonToFloat arr[0]).getD 1280.0, (jsonToFloat arr[1]).getD 800.0)
+        else (1280.0, 800.0)
+    | .error _ => (1280.0, 800.0)
   let elems := flattenRuneElements j
+  -- Collect bounding rects of scroll containers by path prefix so children clipped outside
+  -- an inner scroll viewport are not emitted as untappable actions.
+  let mut scrollClips : Array (String × Float × Float × Float × Float) := #[]
+  for el in elems do
+    let p := (el.getObjVal? "path").bind Json.getStr? |>.toOption |>.getD ""
+    let pl := p.toLower
+    if !p.isEmpty && (pl.endsWith "scroll" || (pl.splitOn "-scroll").length > 1) then
+      if let .ok arr := (el.getObjVal? "rect").bind Json.getArr? then
+        if h : arr.size >= 4 then
+          let sx := (jsonToFloat arr[0]).getD 0.0
+          let sy := (jsonToFloat arr[1]).getD 0.0
+          let sw := (jsonToFloat arr[2]).getD 0.0
+          let sh := (jsonToFloat arr[3]).getD 0.0
+          if sw > 1.0 && sh > 1.0 then
+            scrollClips := scrollClips.push (p ++ "/", sx, sy, sw, sh)
   let mut treeNodes : Array A11yNode := #[]
   let mut actions : Array Action := #[]
   let mut counts : Std.HashMap String Nat := {}
+  let mut prefixCounts : Std.HashMap String Nat := {}
   for el in elems do
     let inert := (el.getObjVal? "inert").bind Json.getBool? |>.toOption |>.getD false
     if inert then continue
+    let opacity := (el.getObjVal? "opacity").toOption.bind jsonToFloat |>.getD 1.0
+    let layerOpacity := (el.getObjVal? "layerOpacity").toOption.bind jsonToFloat |>.getD 1.0
+    if opacity <= 0.01 || layerOpacity <= 0.01 then continue
+    let elPath := (el.getObjVal? "path").bind Json.getStr? |>.toOption |>.getD ""
+    let inViewport : Bool :=
+      match (el.getObjVal? "rect").bind Json.getArr? with
+      | .ok arr =>
+          if h : arr.size >= 4 then
+            let x := (jsonToFloat arr[0]).getD 0.0
+            let y := (jsonToFloat arr[1]).getD 0.0
+            let w := (jsonToFloat arr[2]).getD 0.0
+            let hRect := (jsonToFloat arr[3]).getD 0.0
+            let inRoot := w > 1.0 && hRect > 1.0 && x + w > 0.0 && y + hRect > 0.0 && x < vpW && y < vpH
+            let inClips := scrollClips.all fun (pref, sx, sy, sw, sh) =>
+              if elPath.startsWith pref then
+                x + w > sx && y + hRect > sy && x < sx + sw && y < sy + sh
+              else true
+            inRoot && inClips
+          else true
+      | .error _ => true
     let role := (el.getObjVal? "role").bind Json.getStr? |>.toOption |>.getD "generic"
     let key := (el.getObjVal? "key").bind Json.getStr? |>.toOption |>.getD ""
     let label := (el.getObjVal? "label").bind Json.getStr? |>.toOption |>.getD ""
     let text := (el.getObjVal? "text").bind Json.getStr? |>.toOption |>.getD ""
     let disabled := (el.getObjVal? "disabled").bind Json.getBool? |>.toOption |>.getD false
+    let hasExpandedAttr := (el.getObjVal? "expanded").isOk
+    let isPressed := (el.getObjVal? "pressed").bind Json.getBool? |>.toOption |>.getD false
+    let isSelected := (el.getObjVal? "selected").bind Json.getBool? |>.toOption |>.getD false
+    let isChecked := (el.getObjVal? "checked").bind Json.getBool? |>.toOption |>.getD false
+    let isExpanded := (el.getObjVal? "expanded").bind Json.getBool? |>.toOption |>.getD false
     let mut states : List String := []
-    if ((el.getObjVal? "pressed").bind Json.getBool? |>.toOption |>.getD false) then states := states ++ ["pressed"]
-    if ((el.getObjVal? "selected").bind Json.getBool? |>.toOption |>.getD false) then states := states ++ ["selected"]
-    if ((el.getObjVal? "checked").bind Json.getBool? |>.toOption |>.getD false) then states := states ++ ["checked"]
-    if ((el.getObjVal? "expanded").bind Json.getBool? |>.toOption |>.getD false) then states := states ++ ["expanded"]
+    if isPressed then states := states ++ ["pressed"]
+    if isSelected then states := states ++ ["selected", "sel:" ++ (key.take 28).toString]
+    if isChecked then states := states ++ ["checked", "chk:" ++ (key.take 28).toString]
+    if isExpanded then states := states ++ ["expanded", "exp:" ++ (key.take 28).toString]
     if disabled then states := states ++ ["disabled"]
-    treeNodes := treeNodes.push (.node role none states [])
-    if !disabled && runeInteractiveRoles.contains role && !key.isEmpty then
+    if (role == "menu" || role == "dialog" || role == "listbox" || role == "popover") && !key.isEmpty then
+      states := states ++ ["ov:" ++ (key.take 28).toString]
+    if inViewport then
+      treeNodes := treeNodes.push (.node role none states [])
+    if inViewport && !disabled && runeInteractiveRoles.contains role && !key.isEmpty then
+      -- Skip already-selected tabs or external URL keys that cannot be tapped in headless Rune
+      if role == "tab" && isSelected then continue
+      if key.startsWith "http://" || key.startsWith "https://" then continue
       let displayName := if !label.isEmpty then label else if !text.isEmpty then text else key
       let (tgt, c') := disambiguateTarget key counts
       counts := c'
-      actions := actions.push { kind := "click", role, name := displayName, target := tgt }
+      let isDisc := runeDisclosureRoles.contains role || hasExpandedAttr || isRuneDisclosureKey key displayName
+      let mut actKind := if isDisc then "disclose" else "click"
+      if !isDisc then
+        let pref := runeKeyGroupPrefix key
+        if !pref.isEmpty then
+          let seenP := prefixCounts.getD pref 0
+          prefixCounts := prefixCounts.insert pref (seenP + 1)
+          if seenP >= 2 then actKind := "bulk_click"
+      actions := actions.push { kind := actKind, role, name := displayName, target := tgt }
   pure {
     location := sceneName, url := "rune://" ++ sceneName, title := sceneName,
     tree := treeNodes.toList, actions := actions.toList
@@ -917,21 +1007,30 @@ def buildRuneScriptJson (acts : List Action) : String × String :=
   ((Json.arr steps.toArray).compress, endSec)
 
 /-- Create a native Anomaly Rune desktop driver (`--rune-bin`) in pure Lean 4,
-    passing `--tree OUT.json` and `--script FILE.json` via temporary files per Rune CLI contract. -/
+    passing `--tree OUT.json` and `--script FILE.json` via temporary files per Rune CLI contract.
+    Supports single-scene exploration (`--scene board`) and multi-scene discovery (`--scene all`). -/
 def createRuneDesktopDriver (runeBin sceneName : String) (theme : String := "dark")
     (size : String := "1280x800") : IO AppDriver := do
   let currentPathRef ← IO.mkRef ([] : List Action)
   let counterRef ← IO.mkRef (0 : Nat)
   let runStamp ← IO.monoMsNow
+  let multiSceneMode := sceneName.isEmpty || sceneName == "all" || sceneName == "*"
 
-  let runRune (acts : List Action) (snapPath? : Option System.FilePath) : IO DriverSnapshot := do
+  let listScenes : IO (List String) := do
+    let (code, out, _) ← runCmd runeBin #["--list-scenes"]
+    if code != 0 then pure []
+    else pure ((out.splitOn "\n").filterMap fun l =>
+      let t := l.trimAscii.toString
+      if t.isEmpty || t.startsWith "rune:" then none else some t)
+
+  let runRuneForScene (targetScene : String) (acts : List Action) (snapPath? : Option System.FilePath) : IO DriverSnapshot := do
     let seq ← counterRef.modifyGet fun n => (n, n + 1)
     let tmpDir := System.FilePath.mk s!"/tmp/flowshot-rune-{runStamp}-{seq}"
     IO.FS.createDirAll tmpDir
     let treePath := tmpDir / "tree.json"
     let scriptPath := tmpDir / "script.json"
     try
-      let mut args : Array String := #["--scene", sceneName, "--theme", theme, "--size", size, "--settle", "--tree", treePath.toString]
+      let mut args : Array String := #["--scene", targetScene, "--theme", theme, "--size", size, "--settle", "--tree", treePath.toString]
       if !acts.isEmpty then
         let (scriptJson, atSec) := buildRuneScriptJson acts
         IO.FS.writeFile scriptPath scriptJson
@@ -944,7 +1043,7 @@ def createRuneDesktopDriver (runeBin sceneName : String) (theme : String := "dar
       let rawTree ←
         if ← treePath.pathExists then IO.FS.readFile treePath
         else pure stdoutOut
-      match parseRuneTreeJson rawTree sceneName with
+      match parseRuneTreeJson rawTree targetScene with
       | .ok snap =>
           let stderrEntries : List ConsoleEntry :=
             (err.splitOn "\n").filterMap fun ln =>
@@ -962,9 +1061,27 @@ def createRuneDesktopDriver (runeBin sceneName : String) (theme : String := "dar
       try IO.FS.removeFile scriptPath catch _ => pure ()
       try IO.FS.removeDir tmpDir catch _ => pure ()
 
+  let runRune (acts : List Action) (snapPath? : Option System.FilePath) : IO DriverSnapshot := do
+    if multiSceneMode then
+      match acts with
+      | [] =>
+          let scenes ← listScenes
+          let sceneActions := (scenes.take 40).map fun sc =>
+            { kind := "navigate", role := "scene", name := sc, target := "scene:" ++ sc : Action }
+          let sceneNodes := (scenes.take 40).map fun sc => A11yNode.node ("scene:" ++ sc) none [] []
+          pure {
+            location := "rune:/scenes", url := "rune://scenes", title := "Rune Scenes",
+            tree := [.node "scenes" none [] sceneNodes], actions := sceneActions
+          }
+      | first :: rest =>
+          let sc := if first.target.startsWith "scene:" then (first.target.drop 6).toString else first.name
+          runRuneForScene sc rest snapPath?
+    else
+      runRuneForScene sceneName acts snapPath?
+
   pure {
     platform := "desktop"
-    startTarget := sceneName
+    startTarget := if multiSceneMode then "all" else sceneName
     reset := currentPathRef.set []
     snapshot := do
       let p ← currentPathRef.get
@@ -974,8 +1091,10 @@ def createRuneDesktopDriver (runeBin sceneName : String) (theme : String := "dar
       currentPathRef.set (p ++ [act])
     screenshot := fun filePath => do
       let p ← currentPathRef.get
-      let _ ← runRune p (some filePath)
-      pure ()
+      if multiSceneMode && p.isEmpty then pure ()
+      else
+        let _ ← runRune p (some filePath)
+        pure ()
     close := pure ()
     runPath := some fun replay act => do
       let next := replay ++ [act]
@@ -984,7 +1103,277 @@ def createRuneDesktopDriver (runeBin sceneName : String) (theme : String := "dar
   }
 
 -- ============================================================================
--- 3. External `--driver-cmd` JSON Stdio Bridge (Mobile / Native Desktop)
+-- 3. Built-In Native macOS Accessibility Desktop Driver (`--platform desktop`)
+-- ============================================================================
+
+private def macOsAxSnapshotJxa (appName : String) : String :=
+  let appJson := (toJson appName).compress
+  "const se = Application('System Events');" ++
+  s!"const appName = {appJson};" ++
+  "const app = Application(appName); app.activate(); delay(0.2);" ++
+  "const proc = se.processes.byName(appName);" ++
+  "const win = proc.windows.length > 0 ? proc.windows[0] : null;" ++
+  "const title = win ? String(win.name() || appName) : appName;" ++
+  "const interactiveRoles = new Set(['AXButton','AXPopUpButton','AXMenuButton','AXDisclosureTriangle','AXCheckBox','AXRadioButton','AXTab','AXMenuItem','AXComboBox','AXOutlineRow']);" ++
+  "const nodes = []; const ctrls = []; let count = 0;" ++
+  "function walk(el, depth) {" ++
+  "  if (!el || depth > 6 || count > 220) return null;" ++
+  "  count++;" ++
+  "  let role = 'AXUnknown', name = '', enabled = true, val = null;" ++
+  "  try { role = String(el.role() || 'AXUnknown'); } catch(_) {}" ++
+  "  try { name = String(el.title() || el.description() || el.name() || '').trim().slice(0, 60); } catch(_) {}" ++
+  "  try { enabled = Boolean(el.enabled()); } catch(_) {}" ++
+  "  try { val = el.value(); } catch(_) {}" ++
+  "  const kids = [];" ++
+  "  try { const ch = el.uiElements(); for (let i = 0; i < Math.min(ch.length, 40); i++) { const k = walk(ch[i], depth + 1); if (k) kids.push(k); } } catch(_) {}" ++
+  "  const st = [];" ++
+  "  if (!enabled) st.push('disabled');" ++
+  "  if (role === 'AXCheckBox' || role === 'AXRadioButton' || role === 'AXDisclosureTriangle') { if (val === 1 || val === true) st.push(role === 'AXDisclosureTriangle' ? 'expanded' : 'checked'); }" ++
+  "  if (enabled && interactiveRoles.has(role) && name) {" ++
+  "    const isDisc = role === 'AXPopUpButton' || role === 'AXMenuButton' || role === 'AXDisclosureTriangle' || role === 'AXTab' || role === 'AXComboBox';" ++
+  "    ctrls.push({ kind: isDisc ? 'disclose' : 'click', role: role.replace(/^AX/, '').toLowerCase(), name });" ++
+  "  }" ++
+  "  return { role: role.replace(/^AX/, '').toLowerCase(), states: st, children: kids };" ++
+  "}" ++
+  "const root = win ? walk(win, 0) : null;" ++
+  "JSON.stringify({ title, tree: root ? [root] : [], controls: ctrls });"
+
+private def macOsAxClickJxa (appName wantRole wantName : String) (wantOcc : Nat) : String :=
+  let appJson := (toJson appName).compress
+  let roleJson := (toJson wantRole).compress
+  let nameJson := (toJson wantName).compress
+  "const se = Application('System Events');" ++
+  s!"const appName = {appJson}; const wantRole = {roleJson}; const wantName = {nameJson}; const wantOcc = {wantOcc};" ++
+  "const proc = se.processes.byName(appName);" ++
+  "const win = proc.windows.length > 0 ? proc.windows[0] : null;" ++
+  "let seen = 0; let done = false;" ++
+  "function walk(el, depth) {" ++
+  "  if (!el || depth > 6 || done) return;" ++
+  "  let role = '', name = '', enabled = true;" ++
+  "  try { role = String(el.role() || '').replace(/^AX/, '').toLowerCase(); } catch(_) {}" ++
+  "  try { name = String(el.title() || el.description() || el.name() || '').trim().slice(0, 60); } catch(_) {}" ++
+  "  try { enabled = Boolean(el.enabled()); } catch(_) {}" ++
+  "  if (enabled && role === wantRole && name === wantName) {" ++
+  "    if (seen === wantOcc) { try { el.click(); } catch(_) { el.actions.byName('AXPress').perform(); } done = true; return; }" ++
+  "    seen++;" ++
+  "  }" ++
+  "  try { const ch = el.uiElements(); for (let i = 0; i < Math.min(ch.length, 40); i++) walk(ch[i], depth + 1); } catch(_) {}" ++
+  "}" ++
+  "if (win) walk(win, 0);" ++
+  "done ? 'OK' : 'ERR:not_found';"
+
+/-- Built-in native macOS Desktop driver using System Events Accessibility (JXA `osascript`). -/
+def createMacOsDesktopDriver (appName : String) : IO AppDriver := do
+  let snapshot : IO DriverSnapshot := do
+    let (code, out, err) ← runCmd "osascript" #["-l", "JavaScript", "-e", macOsAxSnapshotJxa appName]
+    if code != 0 then
+      throw (IO.userError s!"macOS Accessibility snapshot failed for `{appName}` (grant Accessibility permission or pass --rune-bin / --driver-cmd): {err.trimAscii}")
+    let j ← match Json.parse out.trimAscii.toString with
+      | .ok v => pure v
+      | .error e => throw (IO.userError s!"macOS AX JSON parse error: {e}")
+    let title := (j.getObjVal? "title").bind Json.getStr? |>.toOption |>.getD appName
+    let tree := match j.getObjVal? "tree" with | .ok tj => (parseA11yTree tj).toOption.getD [] | .error _ => []
+    let mut actions : Array Action := #[]
+    let mut counts : Std.HashMap String Nat := {}
+    if let .ok (.arr ctrls) := j.getObjVal? "controls" then
+      for c in ctrls do
+        let kind := (c.getObjVal? "kind").bind Json.getStr? |>.toOption |>.getD "click"
+        let role := (c.getObjVal? "role").bind Json.getStr? |>.toOption |>.getD "button"
+        let name := (c.getObjVal? "name").bind Json.getStr? |>.toOption |>.getD ""
+        if !name.isEmpty then
+          let (tgt, c') := disambiguateTarget (role ++ ":" ++ name) counts
+          counts := c'
+          actions := actions.push { kind, role, name, target := tgt }
+    pure {
+      location := "desktop:/" ++ (title.replace " " "-").toLower
+      url := "macos://" ++ appName
+      title, tree, actions := actions.toList
+    }
+
+  pure {
+    platform := "desktop"
+    startTarget := appName
+    reset := do
+      let _ ← runCmd "osascript" #["-l", "JavaScript", "-e", s!"Application({(toJson appName).compress}).activate();"]
+      IO.sleep 250
+    snapshot
+    perform := fun act => do
+      let (base, occIdx) := match act.target.splitOn "#" with | [b, nStr] => (b, nStr.toNat?.getD 0) | _ => (act.target, 0)
+      let (wantRole, wantName) := match base.splitOn ":" with | r :: rest => (r, String.intercalate ":" rest) | [] => ("button", base)
+      let (code, out, err) ← runCmd "osascript" #["-l", "JavaScript", "-e", macOsAxClickJxa appName wantRole wantName occIdx]
+      if code != 0 || (out.splitOn "ERR:").length > 1 then
+        throw (IO.userError s!"macOS AX click failed for {act.target}: {err.trimAscii} {out.trimAscii}")
+      IO.sleep 200
+    screenshot := fun filePath => do
+      let _ ← runCmd "screencapture" #["-x", filePath.toString]
+      pure ()
+    close := pure ()
+  }
+
+-- ============================================================================
+-- 4. Built-In Native Mobile Driver (`agent-device` for iOS & Android)
+-- ============================================================================
+
+private def mobileInteractiveKinds : List String :=
+  ["button", "toggle", "switch", "checkbox", "radio", "tab", "link", "menuitem",
+   "menu", "picker", "combobox", "disclosure", "option", "cell"]
+
+private def mobileDisclosureKinds : List String :=
+  ["toggle", "switch", "tab", "menu", "picker", "combobox", "disclosure", "menuitem"]
+
+/-- Parse an `agent-device snapshot -i --json` payload into a canonical `DriverSnapshot`
+    plus a map from stable semantic target `(role:key#occ)` to live `@eN` ref. -/
+def parseAgentDeviceSnapshotJson (raw : String) (bundleId : String) :
+    Except String (DriverSnapshot × List (String × String)) := do
+  let j ← Json.parse raw
+  let nodesArr : Array Json :=
+    ((j.getObjVal? "data").bind (·.getObjVal? "nodes") |>.bind Json.getArr?).toOption
+    |>.orElse (fun _ => ((j.getObjVal? "nodes").bind Json.getArr?).toOption)
+    |>.getD #[]
+  let mut treeNodes : Array A11yNode := #[]
+  let mut actions : Array Action := #[]
+  let mut refMap : Array (String × String) := #[]
+  let mut counts : Std.HashMap String Nat := {}
+  let mut headingTexts : Array String := #[]
+  let mut hasHiddenBelow := false
+  let mut appName := bundleId
+
+  for n in nodesArr do
+    let kind := ((n.getObjVal? "kind").bind Json.getStr?).toOption
+      |>.orElse (fun _ => ((n.getObjVal? "type").bind Json.getStr?).toOption.map String.toLower)
+      |>.getD "other"
+    let label := ((n.getObjVal? "label").bind Json.getStr?).toOption
+      |>.orElse (fun _ => ((n.getObjVal? "value").bind Json.getStr?).toOption)
+      |>.getD "" |>.trimAscii.toString
+    let ident := (n.getObjVal? "identifier").bind Json.getStr? |>.toOption |>.getD "" |>.trimAscii.toString
+    let ref := (n.getObjVal? "ref").bind Json.getStr? |>.toOption |>.getD ""
+    let enabled := (n.getObjVal? "enabled").bind Json.getBool? |>.toOption |>.getD true
+    let hittable := (n.getObjVal? "hittable").bind Json.getBool? |>.toOption |>.getD true
+    let hiddenBelow := (n.getObjVal? "hiddenContentBelow").bind Json.getBool? |>.toOption |>.getD false
+    if hiddenBelow then hasHiddenBelow := true
+    let isChecked :=
+      ((n.getObjVal? "checked").bind Json.getBool? |>.toOption |>.getD false) ||
+      (((n.getObjVal? "value").bind Json.getStr?).toOption == some "1")
+    let isSelected := (n.getObjVal? "selected").bind Json.getBool? |>.toOption |>.getD false
+    let isExpanded := (n.getObjVal? "expanded").bind Json.getBool? |>.toOption |>.getD false
+
+    if kind == "application" && !label.isEmpty then appName := label
+    if (kind == "heading" || kind == "text" || kind == "navigation-bar") && !label.isEmpty && !label.startsWith "_Tt" then
+      if headingTexts.size < 3 then headingTexts := headingTexts.push (label.take 40).toString
+
+    let mut states : List String := []
+    if !enabled then states := states ++ ["disabled"]
+    if isChecked then states := states ++ ["checked"]
+    if isSelected then states := states ++ ["selected"]
+    if isExpanded then states := states ++ ["expanded"]
+    if kind == "application" && !label.isEmpty then states := states ++ ["app:" ++ label.toLower]
+    if (kind == "heading" || kind == "text") && !label.isEmpty && headingTexts.size <= 2 then
+      states := states ++ ["txt:" ++ (label.take 32).toString.toLower]
+    if (kind == "button" || kind == "toggle" || kind == "switch" || kind == "tab") && !label.isEmpty then
+      states := states ++ ["lbl:" ++ (label.take 24).toString.toLower]
+
+    treeNodes := treeNodes.push (.node kind none states [])
+
+    if enabled && hittable && mobileInteractiveKinds.contains kind && !ref.isEmpty then
+      let displayName := if !label.isEmpty then label else ident
+      if !displayName.isEmpty then
+        let stableKey := if !ident.isEmpty then ident else displayName
+        let (tgt, c') := disambiguateTarget (kind ++ ":" ++ stableKey) counts
+        counts := c'
+        let actKind := if mobileDisclosureKinds.contains kind then "disclose" else "click"
+        actions := actions.push { kind := actKind, role := kind, name := displayName, target := tgt }
+        refMap := refMap.push (tgt, "@" ++ ref)
+
+  if hasHiddenBelow then
+    actions := actions.push { kind := "bulk_click", role := "scroll", name := "Scroll down", target := "scroll:down" }
+
+  let screenLabel := headingTexts.toList.headD appName
+  let cleanSlugChars := screenLabel.toLower.toList.filter fun c => c.isAlphanum || c == ' ' || c == '-'
+  let slugParts := ((String.ofList cleanSlugChars).splitOn " ").filter (!·.isEmpty)
+  let slug := if slugParts.isEmpty then "screen" else String.intercalate "-" (slugParts.take 5)
+  let snap : DriverSnapshot := {
+    location := s!"mobile:/{bundleId}/{slug}"
+    url := s!"mobile://{bundleId}/{slug}"
+    title := screenLabel
+    tree := [.node "screen" none [] treeNodes.toList]
+    actions := actions.toList
+  }
+  pure (snap, refMap.toList)
+
+/-- Resolve the `agent-device` CLI executable (`--agent-device`, `FLOWSHOT_AGENT_DEVICE`, or `PATH`). -/
+def resolveAgentDeviceBin (explicit? : Option String) : IO String := do
+  if let some p := explicit? then
+    let t := p.trimAscii.toString
+    if !t.isEmpty then return t
+  if let some envP ← IO.getEnv "FLOWSHOT_AGENT_DEVICE" then
+    let t := envP.trimAscii.toString
+    if !t.isEmpty then return t
+  pure "agent-device"
+
+/-- Built-in native Mobile explorer driver (`--platform mobile|ios|android`) powered by `agent-device`.
+    Handles cold-relaunch hermetic resets, JSON accessibility tree fingerprinting,
+    stable semantic-to-`@eN` ref resolution, disclosure prioritization, and scroll discovery. -/
+def createAgentDeviceMobileDriver (bundleId : String) (platform : String := "mobile")
+    (agentDeviceBin? : Option String := none) : IO AppDriver := do
+  let bin ← resolveAgentDeviceBin agentDeviceBin?
+  let lastRefMapRef ← IO.mkRef ([] : List (String × String))
+
+  let runAd (args : Array String) : IO (UInt32 × String × String) := do
+    try
+      runCmd bin args
+    catch err =>
+      throw (IO.userError s!"agent-device (`{bin}`) failed — pass --agent-device <path> or set FLOWSHOT_AGENT_DEVICE: {err}")
+
+  let snapshot : IO DriverSnapshot := do
+    let (code, out, err) ← runAd #["snapshot", "-i", "--json"]
+    if code != 0 then
+      throw (IO.userError s!"agent-device snapshot failed ({code}): {err.trimAscii}")
+    match parseAgentDeviceSnapshotJson out bundleId with
+    | .ok (snap, refMap) =>
+        lastRefMapRef.set refMap
+        pure snap
+    | .error e =>
+        throw (IO.userError s!"agent-device snapshot JSON parse error: {e}")
+
+  pure {
+    platform := if platform == "ios" || platform == "android" then platform else "mobile"
+    startTarget := bundleId
+    viewportWidth := 402
+    viewportHeight := 874
+    reset := do
+      let (code, _, err) ← runAd #["open", bundleId, "--relaunch"]
+      if code != 0 then
+        throw (IO.userError s!"agent-device open `{bundleId}` failed ({code}): {err.trimAscii}")
+      IO.sleep 900
+    snapshot
+    perform := fun act => do
+      if act.target == "scroll:down" then
+        let (code, _, err) ← runAd #["scroll", "down"]
+        if code != 0 then throw (IO.userError s!"agent-device scroll failed: {err.trimAscii}")
+        IO.sleep 400
+      else
+        -- Refresh snapshot to resolve the live `@eN` ref deterministically from semantic target
+        let _ ← snapshot
+        let refMap ← lastRefMapRef.get
+        let ref ← match refMap.lookup act.target with
+          | some r => pure r
+          | none => throw (IO.userError s!"Mobile control not found on current screen: {act.target}")
+        if act.kind == "fill" then
+          let (code, _, err) ← runAd #["fill", ref, act.value.getD "qa@example.test", "--settle"]
+          if code != 0 then throw (IO.userError s!"agent-device fill {ref} failed: {err.trimAscii}")
+        else
+          let (code, _, err) ← runAd #["press", ref, "--settle"]
+          if code != 0 then throw (IO.userError s!"agent-device press {ref} ({act.name}) failed: {err.trimAscii}")
+        IO.sleep 450
+    screenshot := fun filePath => do
+      let (code, _, err) ← runAd #["screenshot", filePath.toString]
+      if code != 0 then
+        throw (IO.userError s!"agent-device screenshot failed: {err.trimAscii}")
+    close := pure ()
+  }
+
+-- ============================================================================
+-- 5. External `--driver-cmd` JSON Stdio Bridge (Custom Native Drivers)
 -- ============================================================================
 
 /-- Create an external JSON-over-stdio driver (`--driver-cmd <bin> [--driver-arg <arg>]...`). -/

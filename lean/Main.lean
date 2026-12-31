@@ -452,7 +452,69 @@ private def runSelfTest : IO UInt32 := do
   if structureOf menuOv == structureOf themeOv then
     IO.eprintln "self-test failed: distinct overlay states collided"; return 1
 
-  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (82 theorems, Engine, Pathfind, Trace, Persona/RBAC, Discovery, RFC 6455 WS, ANSI/TUI, CLI/HTTP/MCP, 16 languages)"
+  -- 7-Surface Discovery Regression Checks (CLI, TUI, HTTP, Rune Desktop, Mobile)
+  let (cliSubs, _) := parseCliHelp "vp" "Usage: vp [COMMAND]\n\nStart:\n  install, i   Install deps\n\nDevelop:\n  fmt, format  Format code\n  test         Run tests\n\nCore Commands:\n  open <url>   Navigate\n"
+  if !cliSubs.contains "install" || !cliSubs.contains "fmt" || !cliSubs.contains "test" || !cliSubs.contains "open" then
+    IO.eprintln s!"self-test failed: grouped CLI help parser missed commands: {repr cliSubs}"; return 1
+
+  let tuiModeA := parseAnsiScreen "┌─ App ───┐\n│ Mode: all_paths │\n│ > item 1\n│ ?: help │ <Tab> Switch\n" 10 40
+  let tuiModeT := parseAnsiScreen "┌─ App ───┐\n│ Mode: topology  │\n│ > item 1\n│ ?: help │ <Tab> Switch\n" 10 40
+  let (tuiTreeA, tuiActsA) := ansiScreenToTreeAndActions tuiModeA
+  let (tuiTreeT, _) := ansiScreenToTreeAndActions tuiModeT
+  if structureOf tuiTreeA == structureOf tuiTreeT then
+    IO.eprintln "self-test failed: TUI mode bar lines collapsed onto same StateId"; return 1
+  if !tuiActsA.any (fun a => a.kind == "disclose" && a.target == "key:?") ||
+     !tuiActsA.any (fun a => a.kind == "disclose" && a.target == "key:\t") then
+    IO.eprintln "self-test failed: TUI status-bar `?: help` or `<Tab>` disclosure key missed"; return 1
+  let tuiFolded := parseAnsiScreen "┌─ Tree ─┐\n▸ Section A\n" 6 30
+  let tuiOpened := parseAnsiScreen "┌─ Tree ─┐\n▾ Section A\n" 6 30
+  if structureOf (ansiScreenToTreeAndActions tuiFolded).1 == structureOf (ansiScreenToTreeAndActions tuiOpened).1 then
+    IO.eprintln "self-test failed: TUI accordion ▸ vs ▾ collapsed"; return 1
+
+  if instantiateHttpTemplate "/v1/courses/{courseId}/items/:slug" != "/v1/courses/1/items/sample" then
+    IO.eprintln "self-test failed: HTTP template instantiation mismatch"; return 1
+  let goInv := extractStaticInventoryFromFiles [
+    ("internal/httpapi/api.gen.go", "m.HandleFunc(http.MethodGet+\" \"+options.BaseURL+\"/v1/courses\", w.List)"),
+    ("internal/fakes/workos/workos.go", "m.HandleFunc(\"GET /_inbox\", f.inbox)")
+  ]
+  if !goInv.any (fun t => t.pattern == "GET /v1/courses") || goInv.any (fun t => t.pattern == "GET /_inbox") then
+    IO.eprintln s!"self-test failed: Go oapi-codegen inventory or fake-file filter mismatch: {repr goInv}"; return 1
+
+  let runeSample := "{\"viewport\":[1280,800],\"elements\":[" ++
+    "{\"path\":\"root/chat-scroll\",\"role\":\"group\",\"rect\":[860,250,400,400],\"opacity\":1,\"inert\":false}," ++
+    "{\"path\":\"root/chat-scroll/clipped\",\"role\":\"button\",\"key\":\"btn-clipped\",\"label\":\"Clipped\",\"rect\":[880,40,100,40],\"opacity\":1,\"inert\":false}," ++
+    "{\"path\":\"root/offscreen\",\"role\":\"button\",\"key\":\"btn-off\",\"label\":\"Off\",\"rect\":[10,1900,100,40],\"opacity\":1,\"inert\":false}," ++
+    "{\"path\":\"root/hover\",\"role\":\"button\",\"key\":\"btn-hov\",\"label\":\"Hover\",\"rect\":[10,10,40,40],\"opacity\":0,\"inert\":false}," ++
+    "{\"path\":\"root/combo\",\"role\":\"combobox\",\"key\":\"btn-model-picker\",\"label\":\"Model\",\"rect\":[100,100,120,30],\"opacity\":1,\"inert\":false}," ++
+    "{\"path\":\"root/c1\",\"role\":\"button\",\"key\":\"btn-copy-1\",\"label\":\"Copy 1\",\"rect\":[10,50,60,24],\"opacity\":1,\"inert\":false}," ++
+    "{\"path\":\"root/c2\",\"role\":\"button\",\"key\":\"btn-copy-2\",\"label\":\"Copy 2\",\"rect\":[80,50,60,24],\"opacity\":1,\"inert\":false}," ++
+    "{\"path\":\"root/c3\",\"role\":\"button\",\"key\":\"btn-copy-3\",\"label\":\"Copy 3\",\"rect\":[150,50,60,24],\"opacity\":1,\"inert\":false}]}"
+  match Flowshot.Runtime.Driver.parseRuneTreeJson runeSample "board" with
+  | .error e => IO.eprintln s!"self-test failed: parseRuneTreeJson error: {e}"; return 1
+  | .ok rSnap =>
+      if rSnap.actions.any (fun a => a.name == "Clipped" || a.name == "Off" || a.name == "Hover") then
+        IO.eprintln "self-test failed: Rune parser failed to filter clipped/offscreen/zero-opacity elements"; return 1
+      if !rSnap.actions.any (fun a => a.name == "Model" && a.kind == "disclose") ||
+         !rSnap.actions.any (fun a => a.name == "Copy 3" && a.kind == "bulk_click") then
+        IO.eprintln "self-test failed: Rune parser disclosure or bulk_click ranking mismatch"; return 1
+
+  let mobJsonOff := "{\"success\":true,\"data\":{\"nodes\":[" ++
+    "{\"kind\":\"scroll-area\",\"hiddenContentBelow\":true,\"enabled\":true,\"hittable\":true,\"ref\":\"e1\"}," ++
+    "{\"kind\":\"toggle\",\"label\":\"Accept terms\",\"identifier\":\"termsToggle\",\"checked\":false,\"enabled\":true,\"hittable\":true,\"ref\":\"e2\"}," ++
+    "{\"kind\":\"button\",\"label\":\"Continue\",\"identifier\":\"btnCont\",\"enabled\":true,\"hittable\":true,\"ref\":\"e3\"}]}}"
+  let mobJsonOn := mobJsonOff.replace "\"checked\":false" "\"checked\":true"
+  match Flowshot.Runtime.Driver.parseAgentDeviceSnapshotJson mobJsonOff "app.demo.ios",
+        Flowshot.Runtime.Driver.parseAgentDeviceSnapshotJson mobJsonOn "app.demo.ios" with
+  | .ok (mOff, mRefs), .ok (mOn, _) =>
+      if structureOf mOff.tree == structureOf mOn.tree then
+        IO.eprintln "self-test failed: Mobile toggle checked vs unchecked collapsed"; return 1
+      if !mOff.actions.any (fun a => a.name == "Accept terms" && a.kind == "disclose") ||
+         !mOff.actions.any (fun a => a.target == "scroll:down") ||
+         mRefs.lookup "toggle:termsToggle" != some "@e2" then
+        IO.eprintln "self-test failed: Mobile parser disclosure, scroll, or ref map mismatch"; return 1
+  | _, _ => IO.eprintln "self-test failed: parseAgentDeviceSnapshotJson failed"; return 1
+
+  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (82 theorems, Engine, Pathfind, Trace, Persona/RBAC, 8-Surface Discovery, RFC 6455 WS, ANSI/TUI, CLI/HTTP/MCP/Desktop/Mobile, 16 languages)"
   return 0
 
 private def printUsage : IO Unit := do
@@ -460,10 +522,10 @@ private def printUsage : IO Unit := do
   IO.println ""
   IO.println "Commands:"
   IO.println "  flowshot mcp                          Primary Agent MCP stdio JSON-RPC server (26 tools + 4 prompts)"
-  IO.println "  flowshot explore <target> [--platform web|electron|mobile|desktop|cli|tui|http|ws|mcp]"
+  IO.println "  flowshot explore <target> [--platform web|electron|mobile|ios|android|desktop|cli|tui|http|ws|mcp]"
   IO.println "                            [--source <dir>] [-o <dir>] [--max-depth N] [--max-states N] [--max-steps N]"
   IO.println "                            [--session <name>] [--cdp <ws-url>] [--rune-bin <path>] [--scene <name>]"
-  IO.println "                            [--driver-cmd <bin>] [--arg <arg>] [--ws-msg <json>] [--seed <file>]"
+  IO.println "                            [--agent-device <path>] [--driver-cmd <bin>] [--arg <arg>] [--ws-msg <json>] [--seed <file>]"
   IO.println "  flowshot crawl <url> [options]        Template-deduplicated web crawl"
   IO.println "  flowshot record <target> [-o <dir>] [--platform web|electron|ios|android|desktop] [--fps N] [--slow-mo 0.25|0.5]"
   IO.println "                           [--workspace <dir> --from <id> --to <id>] [--playback-rate R] [--reduced-motion]"
@@ -632,7 +694,7 @@ def main (args : List String) : IO UInt32 := do
   | "explore" :: rest =>
       let valFlags := ["-o", "--output", "--source", "--platform", "--max-depth", "--max-states", "--max-steps",
         "--samples", "--session", "--cdp", "--rune-bin", "--scene", "--theme", "--size",
-        "--driver-cmd", "--driver-arg", "--arg", "--ws-msg", "--seed"]
+        "--agent-device", "--driver-cmd", "--driver-arg", "--arg", "--ws-msg", "--seed"]
       let pos := positionalArgs rest valFlags
       match pos.head? with
       | none => IO.eprintln "Missing required target URL, WS endpoint, command, or scene name"; pure 2
@@ -651,6 +713,7 @@ def main (args : List String) : IO UInt32 := do
             keepSession := hasFlag rest "--keep-session"
             runeBin? := parseFlagValue rest "--rune-bin", scene? := parseFlagValue rest "--scene"
             theme := (parseFlagValue rest "--theme").getD "dark", size := (parseFlagValue rest "--size").getD "1280x800"
+            agentDeviceBin? := parseFlagValue rest "--agent-device"
             driverCmd? := parseFlagValue rest "--driver-cmd", driverArgs := (parseMultiFlag rest "--driver-arg").toArray
             extraArgs := (parseMultiFlag rest "--arg").toArray, wsMessages := parseMultiFlag rest "--ws-msg"
             seedFile? := (parseFlagValue rest "--seed").map System.FilePath.mk

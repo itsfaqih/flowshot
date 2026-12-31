@@ -73,8 +73,25 @@ private def splitCommandString (raw : String) : String × Array String :=
 private def isCliTokenChar (c : Char) : Bool :=
   c.isAlphanum || c == '-' || c == '_' || c == ':'
 
+private def isCliNonCmdHeader (lower : String) : Bool :=
+  lower.startsWith "usage:" || lower.startsWith "options:" || lower.startsWith "flags:" ||
+  lower.startsWith "arguments:" || lower.startsWith "global options:" || lower.startsWith "global flags:" ||
+  lower.startsWith "examples:" || lower.startsWith "environment:" || lower.startsWith "notes:" ||
+  lower.startsWith "migration:" || lower.startsWith "see also:" || lower.startsWith "learn more:" ||
+  lower.startsWith "debug tooling options:" || lower.startsWith "start here" ||
+  lower.startsWith "cookie set options:" || lower.startsWith "unknown commands"
+
+private def isCliProseWord (w : String) : Bool :=
+  ["run", "use", "put", "for", "the", "note", "see", "this", "if", "to", "or", "and",
+   "guide", "skills", "unknown", "these", "other", "commands", "operands", "migration",
+   "usage", "examples", "showing", "default", "all", "any", "when"].contains w.toLower
+
+private def hasTwoColumnGap (line : String) : Bool :=
+  let t := line.trimAscii.toString
+  (t.splitOn "  ").length > 1 || (t.splitOn "\t").length > 1
+
 /-- Parse subcommands and flags from `--help` text (supports clap, cobra, commander,
-    yargs, argparse, and custom CLI help layouts). -/
+    yargs, argparse, Vite+, agent-browser, git, and custom grouped CLI help layouts). -/
 def parseCliHelp (binName helpText : String) : List String × List String :=
   Id.run do
     let mut subcommands : Array String := #[]
@@ -88,12 +105,19 @@ def parseCliHelp (binName helpText : String) : List String × List String :=
       let trimmed := rawLine.trimAscii.toString
       let lower := trimmed.toLower
       if trimmed.isEmpty then continue
+      let indented := rawLine.startsWith "  " || rawLine.startsWith "\t"
+      if !indented && trimmed.endsWith ":" then
+        if isCliNonCmdHeader lower then
+          inCmdSection := false
+        else
+          inCmdSection := true
+        continue
       if lower.startsWith "commands:" || lower.startsWith "subcommands:" ||
-         lower.startsWith "available commands:" || lower == "commands" || lower == "subcommands" then
+         lower.startsWith "available commands:" || lower == "commands" || lower == "subcommands" ||
+         lower.startsWith "operations:" || lower.startsWith "core commands:" then
         inCmdSection := true
         continue
-      if lower.startsWith "options:" || lower.startsWith "flags:" || lower.startsWith "arguments:" ||
-         lower.startsWith "global flags:" || lower.startsWith "examples:" then
+      if isCliNonCmdHeader lower then
         inCmdSection := false
         continue
       -- Extract `--flag` tokens anywhere
@@ -104,20 +128,24 @@ def parseCliHelp (binName helpText : String) : List String × List String :=
           if fl.length > 2 && !seenFlag.contains fl then
             seenFlag := seenFlag.insert fl
             flags := flags.push fl
-      -- Extract subcommand names inside Commands section or `  <bin> <subcmd> ...` lines
-      let indented := rawLine.startsWith "  " || rawLine.startsWith "\t"
+      -- Extract subcommand names inside command sections or two-column indented help tables
       if inCmdSection && indented && !trimmed.startsWith "-" then
         let words := (trimmed.splitOn " ").filter (!·.isEmpty)
         let candidate? :=
           match words with
           | w0 :: w1 :: _ =>
-              if w0 == baseName || w0 == "flowshot" then some w1 else some w0
+              if w0 == baseName || w0 == "flowshot" then some w1
+              else if hasTwoColumnGap rawLine then some w0
+              else none
           | [w0] => if w0 == baseName then none else some w0
           | [] => none
-        if let some cand := candidate? then
-          let clean := String.ofList (cand.toList.takeWhile isCliTokenChar)
-          if !clean.isEmpty && !clean.startsWith "-" && clean != "help" &&
-             clean.length <= 28 && !seenSub.contains clean then
+        if let some rawCand := candidate? then
+          -- Strip trailing comma on alias declarations like `install, i` or `fmt, format`
+          let noComma := if rawCand.endsWith "," then (rawCand.dropEnd 1).toString else rawCand
+          let clean := String.ofList (noComma.toList.takeWhile isCliTokenChar)
+          let startsLower := match clean.toList.head? with | some c => c.isLower | none => false
+          if startsLower && !clean.isEmpty && !clean.startsWith "-" && clean != "help" &&
+             clean.length <= 28 && !isCliProseWord clean && !seenSub.contains clean then
             seenSub := seenSub.insert clean
             subcommands := subcommands.push clean
     (subcommands.toList, flags.toList)
@@ -128,12 +156,27 @@ def createCliDriver (targetCmd : String) (extraArgs : Array String := #[]) : IO 
   let allBase := baseArgs ++ extraArgs
   let curPathRef ← IO.mkRef ([] : List String)
   let lastCaptureRef ← IO.mkRef ""
+  let rootHelpRef ← IO.mkRef ""
 
   let inspectPath (subArgs : List String) : IO DriverSnapshot := do
     let helpArgs := allBase ++ subArgs.toArray ++ #["--help"]
-    let out ← IO.Process.output { cmd, args := helpArgs }
-    let combined := (out.stdout ++ "\n" ++ out.stderr).trimAscii.toString
-    let (subs, flags) := parseCliHelp cmd combined
+    let mut out ← IO.Process.output { cmd, args := helpArgs }
+    let mut combined := (out.stdout ++ "\n" ++ out.stderr).trimAscii.toString
+    -- Fallback to `<cmd> help <subcmd...>` when `--help` exits non-zero or prints nothing
+    if !subArgs.isEmpty && (out.exitCode != 0 || combined.isEmpty) then
+      let altArgs := allBase ++ #["help"] ++ subArgs.toArray
+      let altOut ← IO.Process.output { cmd, args := altArgs }
+      let altCombined := (altOut.stdout ++ "\n" ++ altOut.stderr).trimAscii.toString
+      if altOut.exitCode == 0 && !altCombined.isEmpty then
+        out := altOut
+        combined := altCombined
+    if subArgs.isEmpty then rootHelpRef.set combined
+    let rootHelp ← rootHelpRef.get
+    -- Avoid infinite recursion when a leaf subcommand echoes the root help text verbatim
+    let (rawSubs, flags) := parseCliHelp cmd combined
+    let subs :=
+      if !subArgs.isEmpty && !rootHelp.isEmpty && combined == rootHelp then []
+      else rawSubs.filter (fun s => !subArgs.contains s)
     let loc :=
       if subArgs.isEmpty then "cli:/"
       else "cli:/" ++ String.intercalate "/" subArgs
@@ -287,11 +330,16 @@ def createTuiDriver (targetCmd : String) (extraArgs : Array String := #[])
     let screen := parseAnsiScreen stdout rows cols
     let (tree, actions) := ansiScreenToTreeAndActions screen
     let textGrid := String.intercalate "\n" screen.lines
-    lastCaptureRef.set s!"TUI: {screen.title}\nKeys: {keys.length}\n---\n{textGrid}"
+    let cleanTitleChars := screen.title.toList.filter fun c => c.isAlphanum || c == ' ' || c == '-' || c == '_'
+    let cleanTitle := (String.ofList cleanTitleChars).trimAscii.toString
+    let slugParts := (cleanTitle.toLower.splitOn " ").filter (!·.isEmpty)
+    let slug := if slugParts.isEmpty then "screen" else String.intercalate "-" (slugParts.take 6)
+    let displayT := if cleanTitle.isEmpty then "TUI" else cleanTitle
+    lastCaptureRef.set s!"TUI: {displayT}\nKeys: {keys.length}\n---\n{textGrid}"
     pure {
-      location := "tui:/" ++ (screen.title.replace " " "-").toLower
-      url := "tui://" ++ screen.title
-      title := screen.title
+      location := "tui:/" ++ slug
+      url := "tui://" ++ slug
+      title := displayT
       tree
       actions
       errors := if code != 0 && stdout.isEmpty then [s!"TUI runner exited {code}: {stderr.trimAscii}"] else []
@@ -342,9 +390,33 @@ private def isSafeGetDiscoveryPath (raw : String) : Bool :=
   (lower.splitOn "/destroy").length == 1 && (lower.splitOn "/logout").length == 1 &&
   (lower.splitOn "/cancel").length == 1 && (lower.splitOn "/dispatch").length == 1
 
+/-- Substitute parameterized route segments (`{id}`, `{slug}`, `{any}`, `:id`, `:any`)
+    with safe deterministic sample values for HTTP GET discovery. -/
+def instantiateHttpTemplate (route : String) : String :=
+  let segs := route.splitOn "/"
+  let mapped := segs.map fun s =>
+    if s.startsWith "{" && s.endsWith "}" then
+      let inner := ((s.drop 1).toString.dropEnd 1).toString.toLower
+      if inner == "id" || inner.endsWith "id" then "1" else "sample"
+    else if s.startsWith ":" && s.length > 1 then
+      let inner := (s.drop 1).toString.toLower
+      if inner == "id" || inner.endsWith "id" then "1" else "sample"
+    else s
+  String.intercalate "/" mapped
+
+private def extractRfc8288Links (origin headerVal : String) : List String :=
+  (headerVal.splitOn ",").filterMap fun part =>
+    let trimmed := part.trimAscii.toString
+    if trimmed.startsWith "<" then
+      let inside := ((trimmed.drop 1).toString.splitOn ">").headD ""
+      if isSafeGetDiscoveryPath inside || inside.startsWith origin then
+        joinHttpPath origin inside
+      else none
+    else none
+
 /-- Extract safe GET links from JSON HATEOAS fields (`href`, `url`, `next`, `prev`, `_links`,
     `health`, `mcp`, `status`, `board`, `/api/...` paths) or OpenAPI `paths` objects.
-    Skips parameterized templates (`/:id`, `/{id}`) and destructive/mutation paths. -/
+    Instantiates OpenAPI `{param}` templates and skips destructive/mutation paths. -/
 private partial def extractJsonLinks (origin : String) (depth : Nat := 0) : Json → List String
   | .str s =>
       if (s.startsWith "/api/" || s.startsWith "/v1/" || s.startsWith "/v2/") && isSafeGetDiscoveryPath s then
@@ -376,15 +448,15 @@ private partial def extractJsonLinks (origin : String) (depth : Nat := 0) : Json
                     | .ok _ => true
                     | .error _ => false
                   if hasGet && routeKey.startsWith "/" then
-                    let sampleRoute := routeKey.replace "{id}" "1" |>.replace "{slug}" "sample"
-                    joinHttpPath origin sampleRoute
+                    joinHttpPath origin (instantiateHttpTemplate routeKey)
                   else none
             | _ => []
           else extractJsonLinks origin (depth + 1) v
   | _ => []
 
 /-- Create a native Lean 4 HTTP/REST API path-finding driver (`--platform http`)
-    with optional auth headers (for multi-persona RBAC audits) and passive network trace capture. -/
+    with optional auth headers (for multi-persona RBAC audits), OpenAPI/redirect/Link discovery,
+    OPTIONS probing, and passive network trace capture. -/
 def createHttpDriver (startUrl : String) (seed? : Option SeedConfig := none)
     (extraRoutes : List String := []) (extraHeaders : List (String × String) := []) : IO AppDriver := do
   let origin := originOf startUrl
@@ -395,11 +467,13 @@ def createHttpDriver (startUrl : String) (seed? : Option SeedConfig := none)
 
   let discoverOpenApi : IO Unit := do
     let mut found : Array String := #[]
-    for specPath in ["/openapi.json", "/swagger.json", "/api/openapi.json"] do
+    for specPath in ["/openapi.json", "/swagger.json", "/api/openapi.json", "/v1/openapi.json", "/docs/openapi.json", "/healthz", "/health"] do
       if let some u := joinHttpPath origin specPath then
         try
           let resp ← httpRequest "GET" u extraHeaders
           if resp.status >= 200 && resp.status < 300 then
+            if specPath == "/healthz" || specPath == "/health" then
+              if u != startUrl && !found.contains u then found := found.push u
             if let .ok j := Json.parse resp.body then
               for link in extractJsonLinks origin 0 j do
                 if !found.contains link then found := found.push link
@@ -427,11 +501,25 @@ def createHttpDriver (startUrl : String) (seed? : Option SeedConfig := none)
             actions := actions.push { kind := "http", role := "GET", name := "GET " ++ pat, target := link }
     | .error _ =>
         bodyNodes := [.node s!"text:{baseCtype}" none [] []]
-    -- Include OpenAPI / seed / static route candidates from root
+    -- Follow same-origin HTTP redirect `Location` and RFC 8288 `Link` headers
+    if let some locHdr := resp.headers.lookup "location" then
+      if let some u := joinHttpPath origin locHdr then
+        if u != targetUrl && !seen.contains u then
+          seen := seen.insert u
+          let pat := locationPatternOf u
+          actions := actions.push { kind := "http", role := "GET", name := "GET " ++ pat, target := u }
+    if let some linkHdr := resp.headers.lookup "link" then
+      for u in extractRfc8288Links origin linkHdr do
+        if u != targetUrl && !seen.contains u then
+          seen := seen.insert u
+          let pat := locationPatternOf u
+          actions := actions.push { kind := "http", role := "GET", name := "GET " ++ pat, target := u }
+    -- Include OpenAPI / seed / static route candidates from root (instantiating `{param}` placeholders)
     if targetUrl == startUrl then
       let specRoutes ← discoveredSpecRoutesRef.get
       let seedUrls := (seed?.map (·.extraUrls)).getD []
-      for r in specRoutes ++ extraRoutes ++ seedUrls do
+      for rawR in specRoutes ++ extraRoutes ++ seedUrls do
+        let r := if rawR.startsWith "/" then instantiateHttpTemplate rawR else rawR
         if let some u := joinHttpPath origin r then
           if u != targetUrl && !seen.contains u then
             seen := seen.insert u
@@ -443,7 +531,7 @@ def createHttpDriver (startUrl : String) (seed? : Option SeedConfig := none)
     let netEntry : NetworkEntry := redactNetworkEntry {
       tStartMs := reqStart, tEndMs := reqEnd, durationMs := dur,
       method := "GET", url := targetUrl, status := resp.status,
-      resourceType := baseCtype, failed := resp.status >= 400,
+      resourceType := baseCtype, failed := resp.status >= 500 || resp.status == 404,
       resSize := resp.body.length, reqHeaders := extraHeaders, resHeaders := resp.headers,
       resBody := some ((resp.body.take 2000).toString)
     }
@@ -486,23 +574,45 @@ def createHttpDriver (startUrl : String) (seed? : Option SeedConfig := none)
 private def extractWsActionsFromJson (j : Json) : List Action :=
   Id.run do
     let mut out : Array Action := #[]
-    for key in ["commands", "methods", "actions", "events", "operations"] do
+    let isJsonRpc := (j.getObjVal? "jsonrpc").isOk
+    let isTypeProto := (j.getObjVal? "type").isOk && !(j.getObjVal? "op").isOk
+    for key in ["commands", "methods", "actions", "events", "operations", "ops", "channels"] do
       if let .ok (.arr items) := j.getObjVal? key then
         for item in items do
           match item with
           | .str opName =>
-              let msg := (Json.mkObj [("op", toJson opName)]).compress
+              let msg :=
+                if key == "channels" then
+                  (Json.mkObj [("type", toJson "subscribe"), ("channel", toJson opName)]).compress
+                else if isJsonRpc then
+                  (Json.mkObj [("jsonrpc", toJson "2.0"), ("id", toJson (2 : Nat)), ("method", toJson opName), ("params", Json.mkObj [])]).compress
+                else if isTypeProto then
+                  (Json.mkObj [("type", toJson opName)]).compress
+                else
+                  (Json.mkObj [("op", toJson opName)]).compress
               out := out.push { kind := "ws_send", role := "ws", name := opName, target := msg }
           | .obj _ =>
               let opName :=
-                ((item.getObjVal? "op").bind Json.getStr?).toOption.orElse
-                  (fun _ => ((item.getObjVal? "name").bind Json.getStr?).toOption)
+                ((item.getObjVal? "op").bind Json.getStr?).toOption
+                |>.orElse (fun _ => ((item.getObjVal? "method").bind Json.getStr?).toOption)
+                |>.orElse (fun _ => ((item.getObjVal? "type").bind Json.getStr?).toOption)
+                |>.orElse (fun _ => ((item.getObjVal? "name").bind Json.getStr?).toOption)
                 |>.getD "message"
               out := out.push { kind := "ws_send", role := "ws", name := opName, target := item.compress }
           | _ => pure ()
+    -- Dynamically synthesize parameterized follow-up probes from discovered state IDs
+    if let .ok (.arr states) := j.getObjVal? "states" then
+      let ids := states.toList.filterMap fun st => (st.getObjVal? "id").bind Json.getStr? |>.toOption
+      if let some goalId := (ids.drop 1).head? |>.orElse (fun _ => ids.head?) then
+        for pOp in ["path", "all_paths", "constrained_path"] do
+          let msg := (Json.mkObj [("op", toJson pOp), ("to", toJson goalId)]).compress
+          out := out.push { kind := "disclose", role := "ws", name := s!"{pOp}({goalId})", target := msg }
     out.toList
 
-/-- Create a native Lean 4 RFC 6455 WebSocket path-finding driver (`--platform ws`). -/
+/-- Create a native Lean 4 RFC 6455 WebSocket path-finding driver (`--platform ws`).
+    Reads server-initiated welcome frames first, supports op/type/JSON-RPC protocols,
+    synthesizes parameterized follow-up probes from discovered state IDs, and avoids
+    O(N^2) stateless re-probing. -/
 def createWsDriver (wsUrl : String) (seedMessages : List String := []) : IO AppDriver := do
   let lastCaptureRef ← IO.mkRef ""
   let defaultProbes : List Action :=
@@ -514,7 +624,11 @@ def createWsDriver (wsUrl : String) (seedMessages : List String := []) : IO AppD
       seedMessages.zipIdx.map fun (msg, idx) =>
         let nm :=
           match Json.parse msg with
-          | .ok j => (j.getObjVal? "op").bind Json.getStr? |>.toOption |>.getD s!"msg_{idx}"
+          | .ok j =>
+              ((j.getObjVal? "op").bind Json.getStr?).toOption
+              |>.orElse (fun _ => ((j.getObjVal? "method").bind Json.getStr?).toOption)
+              |>.orElse (fun _ => ((j.getObjVal? "type").bind Json.getStr?).toOption)
+              |>.getD s!"msg_{idx}"
           | .error _ => s!"msg_{idx}"
         { kind := "ws_send", role := "ws", name := nm, target := msg }
 
@@ -523,20 +637,28 @@ def createWsDriver (wsUrl : String) (seedMessages : List String := []) : IO AppD
     try
       let mut lastText := ""
       let mut lastOp := "connected"
+      -- Consume any server-initiated greeting frame already buffered during handshake
+      let preBuf ← client.bufRef.get
+      let welcome? ← if !preBuf.isEmpty then wsRecvText? client 500 else pure none
       if seq.isEmpty then
-        -- Send an initial ping/capabilities probe so servers that wait for client frames respond
-        wsSendText client "{\"op\":\"ping\"}"
-        lastText := (← wsRecvText? client).getD ""
+        match welcome? with
+        | some w =>
+            lastText := w
+        | none =>
+            wsSendText client "{\"op\":\"ping\"}"
+            lastText := (← wsRecvText? client 1500).getD ""
       else
         for act in seq do
           wsSendText client act.target
           lastOp := act.name
-          lastText := (← wsRecvText? client).getD ""
+          lastText := (← wsRecvText? client 1500).getD ""
       let mut tree : List A11yNode := [.node ("ws:" ++ lastOp) none [] []]
-      let mut discoveredActions := defaultProbes
+      let mut discoveredActions : List Action := if seq.isEmpty then defaultProbes else []
       match Json.parse lastText with
       | .ok j =>
-          tree := [.node ("ws:" ++ lastOp) none [] [jsonToShapeNode "frame" 0 j]]
+          let okFlag := (j.getObjVal? "ok").bind Json.getBool? |>.toOption
+          let stFlags := if okFlag == some false then ["error"] else []
+          tree := [.node ("ws:" ++ lastOp) none stFlags [jsonToShapeNode "frame" 0 j]]
           let dynamic := extractWsActionsFromJson j
           if !dynamic.isEmpty then
             let existing := discoveredActions.map (·.target)
@@ -579,6 +701,14 @@ def createWsDriver (wsUrl : String) (seedMessages : List String := []) : IO AppD
 -- 5. Native Lean 4 MCP Server Path-Finding Driver (`--platform mcp`)
 -- ============================================================================
 
+private def synthesizeStringArg (fieldName : String) (prop : Json) : String :=
+  let fmt := (prop.getObjVal? "format").bind Json.getStr? |>.toOption |>.getD "" |>.toLower
+  let kl := fieldName.toLower
+  if fmt == "uri" || fmt == "url" || kl == "url" || kl == "target" then "http://127.0.0.1"
+  else if fmt == "email" || kl == "email" then "qa@example.test"
+  else if kl.endsWith "dir" || kl == "dir" || kl == "path" || kl == "cwd" || kl == "workdir" then "."
+  else "sample"
+
 private def synthesizeSampleArgs (schema : Json) : Option Json :=
   let props :=
     match schema.getObjVal? "properties" with
@@ -588,11 +718,10 @@ private def synthesizeSampleArgs (schema : Json) : Option Json :=
     match (schema.getObjVal? "required").bind Json.getArr? with
     | .ok arr => arr.toList.filterMap (fun v => v.getStr?.toOption)
     | .error _ => []
-  -- Only auto-synthesize safe probes when required args have defaults/enums or are empty/simple
   let pairs? : Option (List (String × Json)) :=
     reqKeys.foldlM (fun acc k =>
       match props.lookup k with
-      | none => none
+      | none => some (acc ++ [(k, toJson (synthesizeStringArg k (Json.mkObj [])))])
       | some prop =>
           match prop.getObjVal? "default" with
           | .ok d => some (acc ++ [(k, d)])
@@ -604,14 +733,26 @@ private def synthesizeSampleArgs (schema : Json) : Option Json :=
                   if typ == "number" || typ == "integer" then some (acc ++ [(k, toJson (0 : Nat))])
                   else if typ == "boolean" then some (acc ++ [(k, toJson false)])
                   else if typ == "array" then some (acc ++ [(k, Json.arr #[])])
-                  else if k == "sourceDir" || k == "dir" then some (acc ++ [(k, toJson ".")])
-                  else none
+                  else if typ == "object" then some (acc ++ [(k, Json.mkObj [])])
+                  else some (acc ++ [(k, toJson (synthesizeStringArg k prop))])
     ) []
   pairs?.map Json.mkObj
 
+private def isSideEffectMcpTool (name : String) (toolObj : Json) : Bool :=
+  let ann := (toolObj.getObjVal? "annotations").toOption.getD (Json.mkObj [])
+  let destructive := (ann.getObjVal? "destructiveHint").bind Json.getBool? |>.toOption |>.getD false
+  let readOnly := (ann.getObjVal? "readOnlyHint").bind Json.getBool? |>.toOption |>.getD false
+  if destructive then true
+  else if readOnly then false
+  else
+    let nl := name.toLower
+    nl.startsWith "record_" || nl.startsWith "explore_" || nl.startsWith "crawl_" ||
+    nl.startsWith "delete_" || nl.startsWith "remove_" || nl.startsWith "drop_" || nl.startsWith "kill_"
+
 /-- Create a native Lean 4 MCP stdio path-finding driver (`--platform mcp`).
-    Connects to any local MCP stdio server, runs `initialize` + `tools/list`,
-    and explores safe read-only tool calls deterministically. -/
+    Connects to any local MCP stdio server, discovers ALL 3 MCP primitives (`tools/list`,
+    `prompts/list`, `resources/list`), respects `annotations.readOnlyHint`/`destructiveHint`,
+    synthesizes schema-valid arguments, and avoids O(N^2) Cartesian tool re-calls. -/
 def createMcpDriver (targetCmd : String) (extraArgs : Array String := #[]) : IO AppDriver := do
   let (cmd, baseArgs) := splitCommandString targetCmd
   let allArgs := baseArgs ++ extraArgs
@@ -643,7 +784,6 @@ def createMcpDriver (targetCmd : String) (extraArgs : Array String := #[]) : IO 
         ]
         child.stdin.putStrLn req.compress
         child.stdin.flush
-        -- Skip any JSON-RPC server notifications until a response matching `id` arrives (bounded)
         let mut attempts : Nat := 0
         let mut matched : Except String Json := .error s!"MCP server timed out waiting for response to {method}"
         while attempts < 32 do
@@ -666,9 +806,7 @@ def createMcpDriver (targetCmd : String) (extraArgs : Array String := #[]) : IO 
                       if rid == id then
                         matched := .ok j
                         break
-                  | .error _ =>
-                      -- Notification without matching numeric id; continue reading
-                      pure ()
+                  | .error _ => pure ()
         pure matched
 
       let mut nextId : Nat := 1
@@ -680,42 +818,97 @@ def createMcpDriver (targetCmd : String) (extraArgs : Array String := #[]) : IO 
       nextId := nextId + 1
       let listRes ← sendRpc nextId "tools/list" (Json.mkObj [])
       nextId := nextId + 1
+      let promptsRes ← sendRpc nextId "prompts/list" (Json.mkObj [])
+      nextId := nextId + 1
+      let resourcesRes ← sendRpc nextId "resources/list" (Json.mkObj [])
+      nextId := nextId + 1
 
-      let mut toolActions : Array Action := #[]
-      let mut toolNodes : Array A11yNode := #[]
+      let mut catalogActions : Array Action := #[]
+      let mut catalogNodes : Array A11yNode := #[]
+
+      -- 1. Tools (`tools/list`)
       if let .ok j := listRes then
         if let .ok tools := (j.getObjVal? "result").bind (·.getObjVal? "tools") |>.bind Json.getArr? then
           for t in tools do
             let tname := (t.getObjVal? "name").bind Json.getStr? |>.toOption |>.getD ""
             if !tname.isEmpty then
-              toolNodes := toolNodes.push (.node ("mcp_tool:" ++ tname) none [] [])
-              let schema := (t.getObjVal? "inputSchema").toOption.getD (Json.mkObj [])
-              if let some sampleArgs := synthesizeSampleArgs schema then
-                let callPayload := Json.mkObj [("name", toJson tname), ("arguments", sampleArgs)]
-                toolActions := toolActions.push {
-                  kind := "mcp_call", role := "tool", name := tname, target := callPayload.compress
-                }
+              catalogNodes := catalogNodes.push (.node ("mcp_tool:" ++ tname) none [] [])
+              if !isSideEffectMcpTool tname t then
+                let schema := (t.getObjVal? "inputSchema").toOption.getD (Json.mkObj [])
+                let ann := (t.getObjVal? "annotations").toOption.getD (Json.mkObj [])
+                let isReadOnly := (ann.getObjVal? "readOnlyHint").bind Json.getBool? |>.toOption |>.getD false
+                if let some sampleArgs := synthesizeSampleArgs schema then
+                  let callPayload := Json.mkObj [("name", toJson tname), ("arguments", sampleArgs)]
+                  catalogActions := catalogActions.push {
+                    kind := if isReadOnly then "disclose" else "mcp_call"
+                    role := "tool", name := tname, target := "tool:" ++ callPayload.compress
+                  }
 
-      let mut lastLoc := "mcp:/tools"
+      -- 2. Prompts (`prompts/list` -> `prompts/get`)
+      if let .ok j := promptsRes then
+        if let .ok prompts := (j.getObjVal? "result").bind (·.getObjVal? "prompts") |>.bind Json.getArr? then
+          for pr in prompts do
+            let pname := (pr.getObjVal? "name").bind Json.getStr? |>.toOption |>.getD ""
+            if !pname.isEmpty then
+              catalogNodes := catalogNodes.push (.node ("mcp_prompt:" ++ pname) none [] [])
+              let mut pArgs : List (String × Json) := []
+              if let .ok argsArr := (pr.getObjVal? "arguments").bind Json.getArr? then
+                for a in argsArr do
+                  let an := (a.getObjVal? "name").bind Json.getStr? |>.toOption |>.getD ""
+                  if !an.isEmpty then
+                    pArgs := pArgs ++ [(an, toJson (synthesizeStringArg an a))]
+              let payload := Json.mkObj [("name", toJson pname), ("arguments", Json.mkObj pArgs)]
+              catalogActions := catalogActions.push {
+                kind := "disclose", role := "prompt", name := "prompt:" ++ pname,
+                target := "prompt:" ++ payload.compress
+              }
+
+      -- 3. Resources (`resources/list` -> `resources/read`)
+      if let .ok j := resourcesRes then
+        if let .ok resources := (j.getObjVal? "result").bind (·.getObjVal? "resources") |>.bind Json.getArr? then
+          for rs in resources do
+            let uri := (rs.getObjVal? "uri").bind Json.getStr? |>.toOption |>.getD ""
+            let rname := (rs.getObjVal? "name").bind Json.getStr? |>.toOption |>.getD uri
+            if !uri.isEmpty then
+              catalogNodes := catalogNodes.push (.node ("mcp_resource:" ++ uri) none [] [])
+              let payload := Json.mkObj [("uri", toJson uri)]
+              catalogActions := catalogActions.push {
+                kind := "disclose", role := "resource", name := "resource:" ++ rname,
+                target := "resource:" ++ payload.compress
+              }
+
+      let mut lastLoc := "mcp:/catalog"
       let mut lastTitle := "MCP Server"
-      let mut lastTree : List A11yNode := [.node "mcp:catalog" none [] toolNodes.toList]
+      let mut lastTree : List A11yNode := [.node "mcp:catalog" none [] catalogNodes.toList]
       let mut errs : Array String := #[]
-      let mut capture := s!"MCP {targetCmd}\nTools: {toolNodes.size}\n"
+      let mut capture := s!"MCP {targetCmd}\nCatalog entries: {catalogNodes.size}\n"
 
       for act in seq do
-        match Json.parse act.target with
+        let (rpcMethod, jsonStr, locPrefix) :=
+          if act.target.startsWith "prompt:" then
+            ("prompts/get", (act.target.drop 7).toString, "mcp:/prompt/")
+          else if act.target.startsWith "resource:" then
+            ("resources/read", (act.target.drop 9).toString, "mcp:/resource/")
+          else if act.target.startsWith "tool:" then
+            ("tools/call", (act.target.drop 5).toString, "mcp:/tool/")
+          else
+            ("tools/call", act.target, "mcp:/tool/")
+        match Json.parse jsonStr with
         | .ok callParams =>
-            let callRes ← sendRpc nextId "tools/call" callParams
+            let callRes ← sendRpc nextId rpcMethod callParams
             nextId := nextId + 1
-            lastLoc := "mcp:/tool/" ++ act.name
+            lastLoc := locPrefix ++ act.name
             lastTitle := "MCP · " ++ act.name
             match callRes with
             | .ok rj =>
-                let isErr := ((rj.getObjVal? "result").bind (·.getObjVal? "isError") |>.bind Json.getBool?).toOption.getD false
-                if isErr then errs := errs.push s!"MCP tool {act.name} returned isError=true"
-                lastTree := [.node ("mcp_result:" ++ act.name) none (if isErr then ["error"] else [])
+                let hasRpcErr := (rj.getObjVal? "error").isOk
+                let isToolErr := ((rj.getObjVal? "result").bind (·.getObjVal? "isError") |>.bind Json.getBool?).toOption.getD false
+                if hasRpcErr then
+                  errs := errs.push s!"MCP JSON-RPC error on {act.name}"
+                let stFlags := if hasRpcErr then ["rpc_error"] else if isToolErr then ["validation_error"] else []
+                lastTree := [.node ("mcp_result:" ++ act.name) none stFlags
                   [jsonToShapeNode "result" 0 rj]]
-                capture := capture ++ s!"\n--> {act.name}\n{rj.pretty.take 2000}\n"
+                capture := capture ++ s!"\n--> {rpcMethod} {act.name}\n{rj.pretty.take 2000}\n"
             | .error e =>
                 errs := errs.push s!"MCP error on {act.name}: {e}"
         | .error e =>
@@ -723,12 +916,14 @@ def createMcpDriver (targetCmd : String) (extraArgs : Array String := #[]) : IO 
 
       if let .error e := initRes then errs := errs.push s!"MCP initialize failed: {e}"
       lastCaptureRef.set capture
+      -- Emit full catalog actions at root (`d=0`); leaf calls avoid O(N^2) Cartesian re-calls
+      let nextActions := if seq.isEmpty then catalogActions.toList else []
       pure {
         location := lastLoc
         url := "mcp://" ++ cmd
         title := lastTitle
         tree := lastTree
-        actions := toolActions.toList
+        actions := nextActions
         errors := errs.toList
       }
     finally
