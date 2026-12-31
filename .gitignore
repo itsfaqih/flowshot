@@ -10,3 +10,9 @@ playwright-report
 test-results
 .pr/
 lean/.lake/
+.env
+.env.*
+.claude/
+.codex/
+.agents/
+.t3/

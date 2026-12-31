@@ -23,7 +23,7 @@
 Install [elan](https://github.com/leanprover/elan) (which automatically fetches the pinned Lean toolchain in [`lean/lean-toolchain`](lean/lean-toolchain), `leanprover/lean4:v4.37.1`), then build:
 
 ```bash
-git clone git@github.com:itsfaqih/flowshot.git
+git clone https://github.com/itsfaqih/flowshot.git
 cd flowshot
 cd lean && lake build
 ```

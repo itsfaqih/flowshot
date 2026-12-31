@@ -2,6 +2,7 @@
   "name": "flowshot-monorepo",
   "version": "0.0.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "setup": "vp install && vp exec playwright install chromium && vp exec agent-browser install",
