@@ -43,7 +43,7 @@ const TopologyResponse = z.object({
 
 const McpToolsList = z.object({
   result: z.object({
-    tools: z.array(z.object({ name: z.string() })),
+    tools: z.array(z.object({ name: z.string(), description: z.string() })),
   }),
 });
 
@@ -281,7 +281,7 @@ try {
       "WebSocket driver failed to dynamically synthesize parameterized path(id) probe from states frame",
     );
 
-    // 5b. MCP Surface Discovery (verify tools + prompts discovered with 0 errors)
+    // 5b. MCP Surface Discovery (verify catalog + code tool + prompts discovered with 0 errors)
     const mcpExploreOut = join(tmp, "mcp-explore-out");
     runBin([
       "explore",
@@ -297,8 +297,16 @@ try {
     ]);
     const qaMcp = readQa(mcpExploreOut);
     assert(
-      qaMcp.errors.length === 0 && qaMcp.discovered.length >= 20,
-      `MCP surface exploration failed (${qaMcp.discovered.length} states, ${qaMcp.errors.length} errors)`,
+      qaMcp.errors.length === 0,
+      `MCP surface exploration had errors: ${JSON.stringify(qaMcp.errors)}`,
+    );
+    assert(
+      qaMcp.discovered.length >= 6,
+      `MCP surface exploration expected >= 6 states (catalog + code tool + 4 prompts), got ${qaMcp.discovered.length}`,
+    );
+    assert(
+      qaMcp.discovered.some((s) => s.location === "mcp:/tool/code"),
+      "MCP driver failed to discover Code Mode tool mcp:/tool/code",
     );
     assert(
       qaMcp.discovered.some((s) => s.location.startsWith("mcp:/prompt/")),
@@ -306,6 +314,33 @@ try {
     );
 
     // Streamable HTTP MCP endpoint (`POST /mcp`) + CSRF/Origin/read-only/path-pinning security guards
+    const httpToolsResp = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/list", params: {} }),
+    });
+
+    assert(
+      httpToolsResp.status === 200,
+      `Expected 200 on POST /mcp tools/list, got ${httpToolsResp.status}`,
+    );
+    const httpToolsList = McpToolsList.parse(await httpToolsResp.json());
+    assert(
+      httpToolsList.result.tools.length === 1 && httpToolsList.result.tools[0]?.name === "code",
+      `Expected exactly 1 HTTP /mcp tool named "code", got ${JSON.stringify(httpToolsList.result.tools.map((t) => t.name))}`,
+    );
+    const httpDesc = httpToolsList.result.tools[0]?.description ?? "";
+    assert(
+      httpDesc.includes("find_path") && httpDesc.includes("discover_code_flows"),
+      "HTTP /mcp code tool description missing expected read-only operations",
+    );
+    assert(
+      !httpDesc.includes("explore_app") &&
+        !httpDesc.includes("record_flow") &&
+        !httpDesc.includes("open_workspace"),
+      "HTTP /mcp code tool description leaked local-only operations",
+    );
+
     const httpMcpResp = await fetch(`${baseUrl}/mcp`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -313,15 +348,26 @@ try {
         jsonrpc: "2.0",
         id: 1,
         method: "tools/call",
-        params: { name: "find_path", arguments: { to: goalId } },
+        params: {
+          name: "code",
+          arguments: {
+            code: `async () => await codemode.find_path({ to: ${JSON.stringify(goalId)} })`,
+          },
+        },
       }),
     });
 
     assert(httpMcpResp.status === 200, `Expected 200 on POST /mcp, got ${httpMcpResp.status}`);
     const httpMcpCall = McpToolCall.parse(await httpMcpResp.json());
-    assert(!httpMcpCall.result.isError, "HTTP POST /mcp find_path isError");
+    assert(!httpMcpCall.result.isError, "HTTP POST /mcp Code Mode find_path isError");
+    const httpPathText = httpMcpCall.result.content.find((c) => c.type === "text")?.text ?? "{}";
+    const httpMcpPath = PathResponse.parse(JSON.parse(httpPathText));
+    assert(
+      httpMcpPath.found && httpMcpPath.length >= 1,
+      "HTTP POST /mcp Code Mode find_path did not return a valid path",
+    );
 
-    // Block arbitrary workspace path overrides on HTTP /mcp (pinned to active workspace)
+    // Block arbitrary workspace path overrides inside Code Mode on HTTP /mcp
     const overridePathResp = await fetch(`${baseUrl}/mcp`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -329,17 +375,78 @@ try {
         jsonrpc: "2.0",
         id: 11,
         method: "tools/call",
-        params: { name: "list_screens", arguments: { outputDir: "/tmp" } },
+        params: {
+          name: "code",
+          arguments: {
+            code: "async () => await codemode.list_screens({ outputDir: '/tmp' })",
+          },
+        },
       }),
     });
 
-    const overridePathJson = z
-      .object({ error: z.object({ code: z.number() }) })
-      .parse(await overridePathResp.json());
+    const overridePathCall = McpToolCall.parse(await overridePathResp.json());
+
+    const overridePathText =
+      overridePathCall.result.content.find((c) => c.type === "text")?.text ?? "";
 
     assert(
-      overridePathJson.error.code === -32602,
-      "Expected -32602 for outputDir override over HTTP /mcp",
+      overridePathCall.result.isError &&
+        overridePathText.includes("path override") &&
+        overridePathText.includes("disabled on HTTP"),
+      `Expected path override error over HTTP /mcp Code Mode, got: ${JSON.stringify(overridePathCall.result)}`,
+    );
+
+    // Block forbidden local-only ops inside Code Mode on HTTP /mcp
+    const blockedCodeExploreResp = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: {
+          name: "code",
+          arguments: {
+            code: `async () => await codemode.explore_app({ target: ${JSON.stringify(bin)}, platform: "cli" })`,
+          },
+        },
+      }),
+    });
+
+    const blockedCodeExploreCall = McpToolCall.parse(await blockedCodeExploreResp.json());
+
+    const blockedCodeExploreText =
+      blockedCodeExploreCall.result.content.find((c) => c.type === "text")?.text ?? "";
+
+    assert(
+      blockedCodeExploreCall.result.isError && blockedCodeExploreText.includes("disabled on HTTP"),
+      `Expected explore_app disabled on HTTP error, got: ${JSON.stringify(blockedCodeExploreCall.result)}`,
+    );
+
+    const blockedCodeRecResp = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 13,
+        method: "tools/call",
+        params: {
+          name: "code",
+          arguments: {
+            code: `async () => await codemode.record_flow({ target: ${JSON.stringify(baseUrl)} })`,
+          },
+        },
+      }),
+    });
+
+    const blockedCodeRecCall = McpToolCall.parse(await blockedCodeRecResp.json());
+
+    const blockedCodeRecText =
+      blockedCodeRecCall.result.content.find((c) => c.type === "text")?.text ?? "";
+
+    assert(
+      blockedCodeRecCall.result.isError && blockedCodeRecText.includes("disabled on HTTP"),
+      `Expected record_flow disabled on HTTP error, got: ${JSON.stringify(blockedCodeRecCall.result)}`,
     );
 
     // Block cross-origin WebSocket hijacking (CSWSH) on `/ws`
@@ -443,7 +550,7 @@ try {
     srv.kill("SIGTERM");
   }
 
-  // 5. MCP Path-Finding + stdio MCP server (15 tools, prompts, inline PNG image block, stdio purity)
+  // 5. MCP Path-Finding + stdio Code Mode MCP server (1 code tool, 27 ops, prompts, inline PNG image block, sandbox limits, stdio purity)
   const mcpOut = join(tmp, "mcp-out");
   runBin([
     "explore",
@@ -462,65 +569,15 @@ try {
 
   const mcpExploreOut = join(tmp, "mcp-explore-via-stdio");
 
-  const mcpInput =
-    [
-      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
-      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }),
-      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 3,
-        method: "tools/call",
-        params: { name: "open_workspace", arguments: { outputDir: cliOut, sourceDir: "." } },
-      }),
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 4,
-        method: "tools/call",
-        params: { name: "find_path", arguments: { to: goalId } },
-      }),
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 5,
-        method: "tools/call",
-        params: { name: "get_screen", arguments: { stateId: goalId } },
-      }),
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 6,
-        method: "tools/call",
-        params: {
-          name: "explore_app",
-          arguments: {
-            target: bin,
-            platform: "cli",
-            outputDir: mcpExploreOut,
-            maxDepth: 1,
-            maxSteps: 4,
-          },
-        },
-      }),
-      JSON.stringify({ jsonrpc: "2.0", id: 7, method: "prompts/list", params: {} }),
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 8,
-        method: "prompts/get",
-        params: {
-          name: "qa_audit_app",
-          arguments: { target: bin, sourceDir: ".", platform: "cli" },
-        },
-      }),
-    ].join("\n") + "\n";
+  const codeCall = (id: number, code: string): string =>
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name: "code", arguments: { code } },
+    });
 
-  const mcpLines = runBin(["mcp"], mcpInput).trim().split("\n");
-  assert(
-    mcpLines.length === 8,
-    `Expected 8 pure JSON-RPC lines (excluding notification), got ${mcpLines.length}`,
-  );
-  const toolsList = McpToolsList.parse(JSON.parse(mcpLines[1] ?? "{}"));
-  const toolNames = new Set(toolsList.result.tools.map((t) => t.name));
-
-  for (const required of [
+  const codeModeOps = [
     "open_workspace",
     "explore_app",
     "crawl_site",
@@ -530,9 +587,14 @@ try {
     "analyze_topology",
     "list_screens",
     "get_screen",
+    "get_qa_checklist",
     "audit_coverage",
-    "link_code",
+    "get_inventory",
+    "analyze_code",
     "discover_code_flows",
+    "link_code",
+    "get_screen_code",
+    "get_code_impact",
     "record_flow",
     "record_start",
     "record_mark",
@@ -543,41 +605,209 @@ try {
     "assert_trace",
     "explore_personas",
     "diff_personas",
-  ]) {
-    assert(toolNames.has(required), `MCP missing tool ${required}`);
+  ] as const;
+
+  const mcpInput =
+    [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+      codeCall(
+        3,
+        `async () => {
+          await codemode.open_workspace({ outputDir: ${JSON.stringify(cliOut)}, sourceDir: "." });
+          const path = await codemode.find_path({ to: ${JSON.stringify(goalId)} });
+          const traceOps = await codemode.search("trace");
+          const findPathDoc = await codemode.describe("find_path");
+          return { path, traceOps, findPathDoc };
+        }`,
+      ),
+      codeCall(4, `async () => await codemode.get_screen({ stateId: ${JSON.stringify(goalId)} })`),
+      codeCall(
+        5,
+        `async () => {
+          const screen = await codemode.get_screen({ stateId: ${JSON.stringify(goalId)} });
+          const emitted = codemode.emitImage(screen.image);
+          return { emitted };
+        }`,
+      ),
+      codeCall(
+        6,
+        `async () => await codemode.explore_app({
+          target: ${JSON.stringify(bin)},
+          platform: "cli",
+          outputDir: ${JSON.stringify(mcpExploreOut)},
+          maxDepth: 1,
+          maxSteps: 4,
+        })`,
+      ),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "find_path", arguments: { to: goalId } },
+      }),
+      codeCall(8, 'fetch("http://127.0.0.1")'),
+      codeCall(9, "while (true) {}"),
+      codeCall(10, '"x".repeat(30000)'),
+      JSON.stringify({ jsonrpc: "2.0", id: 11, method: "prompts/list", params: {} }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 12,
+        method: "prompts/get",
+        params: {
+          name: "qa_audit_app",
+          arguments: { target: bin, sourceDir: ".", platform: "cli" },
+        },
+      }),
+    ].join("\n") + "\n";
+
+  const mcpLines = runBin(["mcp"], mcpInput).trim().split("\n");
+  assert(
+    mcpLines.length === 12,
+    `Expected 12 pure JSON-RPC lines (excluding notification), got ${mcpLines.length}`,
+  );
+  const toolsList = McpToolsList.parse(JSON.parse(mcpLines[1] ?? "{}"));
+  assert(
+    toolsList.result.tools.length === 1 && toolsList.result.tools[0]?.name === "code",
+    `Expected exactly 1 stdio MCP tool named "code", got ${JSON.stringify(toolsList.result.tools.map((t) => t.name))}`,
+  );
+  const codeToolDesc = toolsList.result.tools[0]?.description ?? "";
+  assert(
+    codeToolDesc.includes("declare const codemode:"),
+    "Code Mode tool description missing `declare const codemode:`",
+  );
+  assert(
+    codeToolDesc.length < 8000,
+    `Expected compact Code Mode tool description (< 8000 chars), got ${codeToolDesc.length}`,
+  );
+
+  for (const required of codeModeOps) {
+    assert(codeToolDesc.includes(required), `Code Mode declaration missing op ${required}`);
   }
 
-  const wsOpenCall = McpToolCall.parse(JSON.parse(mcpLines[2] ?? "{}"));
-  assert(!wsOpenCall.result.isError, "MCP open_workspace isError");
+  // Multi-step Cloudflare-style composition using active session workspace + search + describe
+  const composedCall = McpToolCall.parse(JSON.parse(mcpLines[2] ?? "{}"));
+  assert(!composedCall.result.isError, "MCP Code Mode multi-step composition isError");
+  const composedText = composedCall.result.content.find((c) => c.type === "text")?.text ?? "{}";
 
-  // find_path & get_screen omit outputDir and inherit the active session workspace
-  const mcpPathCall = McpToolCall.parse(JSON.parse(mcpLines[3] ?? "{}"));
-  assert(!mcpPathCall.result.isError, "MCP find_path (session workspace) isError");
-  const firstText = mcpPathCall.result.content.find((c) => c.type === "text");
-  const mcpPath = PathResponse.parse(JSON.parse(firstText?.text ?? "{}"));
-  assert(mcpPath.found && mcpPath.length >= 1, "MCP find_path result");
+  const composedJson = z
+    .object({
+      path: PathResponse,
+      traceOps: z.array(z.object({ name: z.string() })),
+      findPathDoc: z.object({ name: z.string(), params: z.array(z.unknown()) }),
+    })
+    .parse(JSON.parse(composedText));
 
-  const screenCall = McpToolCall.parse(JSON.parse(mcpLines[4] ?? "{}"));
-  assert(!screenCall.result.isError, "MCP get_screen isError");
+  assert(
+    composedJson.path.found && composedJson.path.length >= 1,
+    "MCP Code Mode composed find_path result",
+  );
+  assert(
+    composedJson.traceOps.some((o) => o.name === "inspect_trace"),
+    "MCP Code Mode search('trace') missing inspect_trace",
+  );
+  assert(
+    composedJson.findPathDoc.name === "find_path" && composedJson.findPathDoc.params.length >= 2,
+    "MCP Code Mode describe('find_path') mismatch",
+  );
+
+  // Inline PNG auto-materialization (opaque handle in text, no base64, PNG image content block)
+  const screenCall = McpToolCall.parse(JSON.parse(mcpLines[3] ?? "{}"));
+  assert(!screenCall.result.isError, "MCP Code Mode get_screen isError");
+  const screenText = screenCall.result.content.find((c) => c.type === "text")?.text ?? "{}";
+  assert(!screenText.includes("iVBORw0"), "MCP Code Mode get_screen leaked base64 PNG into text");
+
+  const screenMeta = z
+    .object({ image: z.object({ handle: z.string(), mimeType: z.literal("image/png") }) })
+    .parse(JSON.parse(screenText));
+
+  assert(screenMeta.image.handle.length > 0, "MCP Code Mode get_screen missing image handle");
   const imgBlock = screenCall.result.content.find((c) => c.type === "image");
   assert(
     imgBlock !== undefined &&
       imgBlock.mimeType === "image/png" &&
       imgBlock.data.startsWith("iVBORw0"),
-    "MCP get_screen inline PNG base64 image block",
+    "MCP Code Mode get_screen inline PNG base64 image block",
   );
 
-  const exploreCall = McpToolCall.parse(JSON.parse(mcpLines[5] ?? "{}"));
-  assert(!exploreCall.result.isError, "MCP explore_app stdio purity");
+  // Explicit codemode.emitImage(ref) returns compact metadata while attaching PNG image block
+  const emitCall = McpToolCall.parse(JSON.parse(mcpLines[4] ?? "{}"));
+  assert(!emitCall.result.isError, "MCP Code Mode emitImage isError");
+  const emitText = emitCall.result.content.find((c) => c.type === "text")?.text ?? "{}";
+  assert(!emitText.includes("iVBORw0"), "MCP Code Mode emitImage leaked base64 PNG into text");
 
-  const promptsList = McpPromptsList.parse(JSON.parse(mcpLines[6] ?? "{}"));
+  const emitMeta = z
+    .object({ emitted: z.object({ emitted: z.string() }) })
+    .parse(JSON.parse(emitText));
+
+  assert(emitMeta.emitted.emitted.length > 0, "MCP Code Mode emitImage returned empty handle");
+  assert(
+    emitCall.result.content.some(
+      (c) => c.type === "image" && c.mimeType === "image/png" && c.data.startsWith("iVBORw0"),
+    ),
+    "MCP Code Mode emitImage did not attach inline PNG image block",
+  );
+
+  // explore_app via Code Mode maintains stdout purity
+  const exploreCall = McpToolCall.parse(JSON.parse(mcpLines[5] ?? "{}"));
+  assert(!exploreCall.result.isError, "MCP Code Mode explore_app stdio purity");
+
+  // Direct legacy tool call over stdio returns isError with Code Mode hint
+  const legacyCall = McpToolCall.parse(JSON.parse(mcpLines[6] ?? "{}"));
+  const legacyText = legacyCall.result.content.find((c) => c.type === "text")?.text ?? "";
+  assert(
+    legacyCall.result.isError &&
+      legacyText.includes("Code Mode") &&
+      legacyText.includes("codemode.find_path"),
+    `Expected legacy stdio tool call error with Code Mode hint, got: ${JSON.stringify(legacyCall.result)}`,
+  );
+
+  // Sandbox security & resource limits
+  const fetchSandboxCall = McpToolCall.parse(JSON.parse(mcpLines[7] ?? "{}"));
+  assert(fetchSandboxCall.result.isError, "Sandbox fetch() should fail with isError");
+
+  const loopSandboxCall = McpToolCall.parse(JSON.parse(mcpLines[8] ?? "{}"));
+  const loopSandboxText = loopSandboxCall.result.content.find((c) => c.type === "text")?.text ?? "";
+  assert(
+    loopSandboxCall.result.isError && loopSandboxText.toLowerCase().includes("fuel"),
+    `Sandbox infinite loop should terminate via fuel limit, got: ${JSON.stringify(loopSandboxCall.result)}`,
+  );
+
+  const truncCall = McpToolCall.parse(JSON.parse(mcpLines[9] ?? "{}"));
+  assert(!truncCall.result.isError, "Sandbox truncation test should succeed");
+  const truncText = truncCall.result.content.find((c) => c.type === "text")?.text ?? "";
+  const truncSuffix = "\n--- TRUNCATED ---";
+  assert(
+    truncText.endsWith(truncSuffix) && truncText.length <= 24000 + truncSuffix.length,
+    `Expected truncated output <= ${24000 + truncSuffix.length} chars ending with marker, got length=${truncText.length}`,
+  );
+
+  const promptsList = McpPromptsList.parse(JSON.parse(mcpLines[10] ?? "{}"));
   assert(promptsList.result.prompts.length >= 4, "MCP prompts/list");
 
   const promptGet = z
-    .object({ result: z.object({ messages: z.array(z.object({ role: z.string() })).min(1) }) })
-    .parse(JSON.parse(mcpLines[7] ?? "{}"));
+    .object({
+      result: z.object({
+        messages: z
+          .array(
+            z.object({
+              role: z.string(),
+              content: z.object({ type: z.literal("text"), text: z.string() }),
+            }),
+          )
+          .min(1),
+      }),
+    })
+    .parse(JSON.parse(mcpLines[11] ?? "{}"));
 
-  assert(promptGet.result.messages[0]?.role === "user", "MCP prompts/get qa_audit_app");
+  const promptText = promptGet.result.messages[0]?.content.text ?? "";
+  assert(
+    promptGet.result.messages[0]?.role === "user" &&
+      promptText.includes("codemode") &&
+      promptText.includes("`code`"),
+    "MCP prompts/get qa_audit_app should reference Code Mode `code` tool and `codemode`",
+  );
 
   // Symlink containment test in `get_screen`: symlink escaping outDir/screens must NOT be read
   const symlinkStateId = qaCli.discovered[0]?.id ?? "";
@@ -586,12 +816,10 @@ try {
   symlinkSync("/etc/hosts", escapedPng);
 
   const symReq =
-    JSON.stringify({
-      jsonrpc: "2.0",
-      id: 8,
-      method: "tools/call",
-      params: { name: "get_screen", arguments: { outputDir: cliOut, stateId: symlinkStateId } },
-    }) + "\n";
+    codeCall(
+      8,
+      `async () => await codemode.get_screen({ outputDir: ${JSON.stringify(cliOut)}, stateId: ${JSON.stringify(symlinkStateId)} })`,
+    ) + "\n";
 
   const symResp = McpToolCall.parse(JSON.parse(runBin(["mcp"], symReq).trim()));
   assert(
@@ -689,126 +917,100 @@ try {
 
     const recMcpScript =
       [
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 10,
-          method: "tools/call",
-          params: {
-            name: "record_flow",
-            arguments: {
-              target: fixUrl,
-              outputDir: cleanTraceDir,
-              fps: 15,
-              filmstrip: true,
-              steps: [
-                {
-                  kind: "click",
-                  role: "button",
-                  name: "Clean Action",
-                  target: "button:Clean Action",
-                },
-              ],
-              settleMs: 250,
-            },
-          },
-        }),
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 11,
-          method: "tools/call",
-          params: {
-            name: "record_flow",
-            arguments: {
-              target: fixUrl,
-              outputDir: bugTraceDir,
-              fps: 15,
-              slowMo: "0.5",
-              filmstrip: true,
-              har: true,
-              motionTelemetry: true,
-              baselineTraceDir: cleanTraceDir,
-              steps: [
-                {
-                  kind: "click",
-                  role: "button",
-                  name: "Trigger Bug",
-                  target: "button:Trigger Bug",
-                },
-              ],
-              settleMs: 300,
-            },
-          },
-        }),
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 12,
-          method: "tools/call",
-          params: {
-            name: "inspect_trace",
-            arguments: { traceDir: bugTraceDir, section: "bugs" },
-          },
-        }),
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 13,
-          method: "tools/call",
-          params: {
-            name: "extract_frames",
-            arguments: { traceDir: bugTraceDir, atMs: 100 },
-          },
-        }),
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 14,
-          method: "tools/call",
-          params: {
-            name: "compare_motion",
-            arguments: {
-              beforeTraceDir: cleanTraceDir,
-              afterTraceDir: bugTraceDir,
-              outputDir: diffDir,
-              stepIndex: 0,
-            },
-          },
-        }),
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 15,
-          method: "tools/call",
-          params: {
-            name: "assert_trace",
-            arguments: { baselineTraceDir: cleanTraceDir, currentTraceDir: bugTraceDir },
-          },
-        }),
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 16,
-          method: "tools/call",
-          params: {
-            name: "explore_personas",
-            arguments: {
-              target: `${fixUrl}/api/rbac`,
-              outputDir: personaDir,
-              platform: "http",
-              personas: [
-                {
-                  id: "anon",
-                  role: "anonymous",
-                  authKind: "anonymous",
-                  allowedPatterns: ["GET /api/rbac/public"],
-                  forbiddenPatterns: ["GET /api/rbac/leak", "GET /api/rbac/admin"],
-                },
-                {
-                  id: "admin",
-                  role: "admin",
-                  authKind: "headers",
-                  headers: [{ name: "Authorization", value: "Bearer $FLOWSHOT_TEST_TOKEN" }],
-                  allowedPatterns: ["GET /api/rbac/admin"],
-                },
-              ],
-            },
-          },
-        }),
+        codeCall(
+          10,
+          `async () => await codemode.record_flow(${JSON.stringify({
+            target: fixUrl,
+            outputDir: cleanTraceDir,
+            fps: 15,
+            filmstrip: true,
+            steps: [
+              {
+                kind: "click",
+                role: "button",
+                name: "Clean Action",
+                target: "button:Clean Action",
+              },
+            ],
+            settleMs: 250,
+          })})`,
+        ),
+        codeCall(
+          11,
+          `async () => await codemode.record_flow(${JSON.stringify({
+            target: fixUrl,
+            outputDir: bugTraceDir,
+            fps: 15,
+            slowMo: "0.5",
+            filmstrip: true,
+            har: true,
+            motionTelemetry: true,
+            baselineTraceDir: cleanTraceDir,
+            steps: [
+              {
+                kind: "click",
+                role: "button",
+                name: "Trigger Bug",
+                target: "button:Trigger Bug",
+              },
+            ],
+            settleMs: 300,
+          })})`,
+        ),
+        codeCall(
+          12,
+          `async () => await codemode.inspect_trace(${JSON.stringify({
+            traceDir: bugTraceDir,
+            section: "bugs",
+          })})`,
+        ),
+        codeCall(
+          13,
+          `async () => await codemode.extract_frames(${JSON.stringify({
+            traceDir: bugTraceDir,
+            atMs: 100,
+          })})`,
+        ),
+        codeCall(
+          14,
+          `async () => await codemode.compare_motion(${JSON.stringify({
+            beforeTraceDir: cleanTraceDir,
+            afterTraceDir: bugTraceDir,
+            outputDir: diffDir,
+            stepIndex: 0,
+          })})`,
+        ),
+        codeCall(
+          15,
+          `async () => await codemode.assert_trace(${JSON.stringify({
+            baselineTraceDir: cleanTraceDir,
+            currentTraceDir: bugTraceDir,
+          })})`,
+        ),
+        codeCall(
+          16,
+          `async () => await codemode.explore_personas(${JSON.stringify({
+            target: `${fixUrl}/api/rbac`,
+            outputDir: personaDir,
+            platform: "http",
+            personas: [
+              {
+                id: "anon",
+                role: "anonymous",
+                authKind: "anonymous",
+                allowedPatterns: ["GET /api/rbac/public"],
+                forbiddenPatterns: ["GET /api/rbac/leak", "GET /api/rbac/admin"],
+              },
+              {
+                id: "admin",
+                role: "admin",
+                authKind: "headers",
+                headers: [{ name: "Authorization", value: "Bearer $FLOWSHOT_TEST_TOKEN" }],
+                allowedPatterns: ["GET /api/rbac/admin"],
+              },
+            ],
+          })})`,
+        ),
       ].join("\n") + "\n";
 
     const recOut = (await runBinAsync(["mcp"], recMcpScript, { FLOWSHOT_TEST_TOKEN: secretTok }))
@@ -1203,18 +1405,32 @@ try {
     "flowshot code --mode algorithm did not emit expected Mermaid subgraphs",
   );
 
+  // Filter inside Code Mode so the full `format: "both"` report + Mermaid stays within the 24k output cap.
   const mcpCfInput =
     [
       JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 2,
-        method: "tools/call",
-        params: {
-          name: "discover_code_flows",
-          arguments: { sourceDir: cfFixtureDir, focusSymbol: "runOrderFlow", format: "both" },
-        },
-      }),
+      codeCall(
+        2,
+        `async () => {
+          const res = await codemode.discover_code_flows(${JSON.stringify({
+            sourceDir: cfFixtureDir,
+            focusSymbol: "runOrderFlow",
+            format: "both",
+          })});
+          return {
+            report: {
+              totalCallsStitched: res.report.totalCallsStitched,
+              nodeCount: res.report.graph.nodes.length,
+              edgeCount: res.report.graph.edges.length,
+              stateMachines: res.report.stateMachines,
+              executionPathCount: res.report.executionPaths.length,
+              errorPathCount: res.report.errorPaths.length,
+              deadBlocks: res.report.deadBlocks,
+            },
+            mermaid: res.mermaid,
+          };
+        }`,
+      ),
     ].join("\n") + "\n";
 
   const mcpCfLines = runBin(["mcp"], mcpCfInput).trim().split("\n");
@@ -1227,16 +1443,36 @@ try {
   }
 
   const mcpCfPayload = z
-    .object({ report: AlgReport, mermaid: z.string() })
+    .object({
+      report: z.object({
+        totalCallsStitched: z.number(),
+        nodeCount: z.number(),
+        edgeCount: z.number(),
+        stateMachines: z.array(
+          z.object({ kind: z.string(), name: z.string(), states: z.array(z.string()) }),
+        ),
+        executionPathCount: z.number(),
+        errorPathCount: z.number(),
+        deadBlocks: z.array(z.object({ nodeId: z.string(), label: z.string(), file: z.string() })),
+      }),
+      mermaid: z.string(),
+    })
     .parse(JSON.parse(firstCfBlock.text));
 
   assert(
-    mcpCfPayload.report.totalCallsStitched >= 1 && mcpCfPayload.mermaid.startsWith("flowchart TD"),
-    "MCP discover_code_flows missing stitched calls or Mermaid output",
+    mcpCfPayload.report.totalCallsStitched >= 1 &&
+      mcpCfPayload.report.nodeCount >= 1 &&
+      mcpCfPayload.report.edgeCount >= 1 &&
+      mcpCfPayload.report.stateMachines.length >= 1 &&
+      mcpCfPayload.report.executionPathCount >= 1 &&
+      mcpCfPayload.report.errorPathCount >= 1 &&
+      mcpCfPayload.report.deadBlocks.length === 1 &&
+      mcpCfPayload.mermaid.startsWith("flowchart TD"),
+    "MCP discover_code_flows missing stitched calls, FSM/path/dead-block summary, or Mermaid output",
   );
 
   process.stdout.write(
-    `6-surface + Codeflow Algorithm/FSM + Flight Recorder + Multi-Persona + Exhaustive UI Discovery E2E PASS: CLI (${qaCli.discovered.length} states), TUI (${qaTui.discovered.length} states), HTTP, WebSocket, MCP (${toolsList.result.tools.length} tools + ${promptsList.result.prompts.length} prompts), Codeflow (${qaCode.discovered.length} algorithm nodes, ${algRep.stateMachines.length} FSMs, ${algRep.totalCallsStitched} stitched calls).\n`,
+    `6-surface + Codeflow Algorithm/FSM + Flight Recorder + Multi-Persona + Exhaustive UI Discovery E2E PASS: CLI (${qaCli.discovered.length} states), TUI (${qaTui.discovered.length} states), HTTP, WebSocket, Code Mode MCP (${toolsList.result.tools.length} code tool covering ${codeModeOps.length} ops + ${promptsList.result.prompts.length} prompts), Codeflow (${qaCode.discovered.length} algorithm nodes, ${algRep.stateMachines.length} FSMs, ${algRep.totalCallsStitched} stitched calls).\n`,
   );
 } finally {
   rmSync(tmp, { recursive: true, force: true });

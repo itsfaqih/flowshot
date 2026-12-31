@@ -26,7 +26,7 @@ const installScriptPath = resolve(root, "install.sh");
 
 const McpToolsList = z.object({
   result: z.object({
-    tools: z.array(z.object({ name: z.string() })),
+    tools: z.array(z.object({ name: z.string(), description: z.string() })),
   }),
 });
 
@@ -370,8 +370,19 @@ try {
   assert(mcpLines.length >= 2, `expected 2 MCP responses, got ${mcpLines.length}`);
   const toolsList = McpToolsList.parse(JSON.parse(mcpLines[1] ?? "{}"));
   assert(
-    toolsList.result.tools.length >= 27,
-    `expected >= 27 MCP tools, got ${toolsList.result.tools.length}`,
+    toolsList.result.tools.length === 1,
+    `expected 1 Code Mode MCP tool, got ${toolsList.result.tools.length}`,
+  );
+  assert(
+    toolsList.result.tools[0]?.name === "code",
+    `expected MCP tool named "code", got ${toolsList.result.tools[0]?.name}`,
+  );
+  const codeDesc = toolsList.result.tools[0]?.description ?? "";
+  assert(
+    codeDesc.includes("declare const codemode:") &&
+      codeDesc.includes("open_workspace") &&
+      codeDesc.includes("discover_code_flows"),
+    "installed Code Mode MCP tool description missing expected TypeScript declarations",
   );
 
   const codexConfigPath = join(home1, ".codex", "config.toml");
@@ -685,7 +696,7 @@ try {
   assert(!existsSync(cursorConfigPath(home11)), "newline in --dir wrote an MCP config");
 
   process.stdout.write(
-    `Install verification PASS: curl install, SHA256 checksum rejection, idempotent codex/cursor/claude-desktop/windsurf MCP setup, auto detection, absolute paths, symlink/permission preservation, MCP stdio (${toolsList.result.tools.length} tools).\n`,
+    `Install verification PASS: curl install, SHA256 checksum rejection, idempotent codex/cursor/claude-desktop/windsurf MCP setup, auto detection, absolute paths, symlink/permission preservation, Code Mode MCP (${toolsList.result.tools.length} code tool).\n`,
   );
 } finally {
   server?.close();
