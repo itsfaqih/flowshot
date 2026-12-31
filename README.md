@@ -18,7 +18,30 @@
 
 ## Prerequisites & Installation
 
-### 1. Build the Lean 4 Binary (Required)
+### Quick Install (CLI & MCP)
+
+Install the `flowshot` CLI (which also includes the `flowshot mcp` stdio server) from the latest GitHub Release with mandatory SHA256 verification:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/itsfaqih/flowshot/main/install.sh | sh
+```
+
+Install the CLI and automatically register the MCP server for detected clients (Claude Code, Codex, Cursor, Claude Desktop, Windsurf):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/itsfaqih/flowshot/main/install.sh | sh -s -- --mcp
+```
+
+Pass options after `sh -s --`:
+
+- `--mcp claude,cursor` — target specific MCP clients (`auto`, `claude`, `codex`, `cursor`, `claude-desktop`, `windsurf`, `all`).
+- `--version v0.3.0` — pin a release tag (accepts `0.3.0` or `v0.3.0`).
+- `--dir /usr/local/bin` — choose the install directory (default: `~/.local/bin`).
+- `--from-source` — clone and build the Lean 4 binary locally with `elan` / `lake`.
+
+Release binaries are published for macOS and Linux on both `arm64` and `x86_64`, with `SHA256SUMS.txt` verified before installation.
+
+### Build from Source (Lean 4)
 
 Install [elan](https://github.com/leanprover/elan) (which automatically fetches the pinned Lean toolchain in [`lean/lean-toolchain`](lean/lean-toolchain), `leanprover/lean4:v4.37.1`), then build:
 
@@ -41,7 +64,7 @@ Verify the build and all 89 formal theorems:
 cd lean && lake env lean Flowshot/Verify.lean
 ```
 
-### 2. Optional Companion Tools (By Surface)
+### Optional Companion Tools (By Surface)
 
 | Surface / Feature                                      | Optional Tool             | Install                                                    |
 | :----------------------------------------------------- | :------------------------ | :--------------------------------------------------------- |
@@ -62,7 +85,7 @@ ln -sf "$PWD/lean/.lake/build/bin/flowshot" /usr/local/bin/flowshot
 
 `flowshot` is designed MCP-first: `flowshot mcp` runs a pure JSON-RPC 2.0 stdio MCP server exposing **27 tools** and **4 workflow prompts**, with session-level workspace memory (`open_workspace`) and cached 16-language Codeflow IR.
 
-> Replace `/ABS/PATH/TO/flowshot` below with your actual clone path (e.g. `/Users/you/projects/flowshot`).
+> The command path is `flowshot` when it is on your `PATH`, `$HOME/.local/bin/flowshot` after the Quick Install, or `/ABS/PATH/TO/flowshot/lean/.lake/build/bin/flowshot` after a source build.
 
 ### Generic `mcpServers` JSON (Cursor, Claude Desktop, Windsurf, Antigravity, etc.)
 
@@ -70,24 +93,28 @@ ln -sf "$PWD/lean/.lake/build/bin/flowshot" /usr/local/bin/flowshot
 {
   "mcpServers": {
     "flowshot": {
-      "command": "/ABS/PATH/TO/flowshot/lean/.lake/build/bin/flowshot",
+      "command": "flowshot",
       "args": ["mcp"]
     }
   }
 }
 ```
 
+Use an absolute path such as `$HOME/.local/bin/flowshot` or `/ABS/PATH/TO/flowshot/lean/.lake/build/bin/flowshot` if the client does not inherit your shell `PATH`.
+
 ### Claude Code CLI
 
 ```bash
-claude mcp add --transport stdio flowshot -- /ABS/PATH/TO/flowshot/lean/.lake/build/bin/flowshot mcp
+claude mcp add --transport stdio flowshot -- flowshot mcp
+# or, if ~/.local/bin is not on PATH:
+claude mcp add --transport stdio flowshot -- "$HOME/.local/bin/flowshot" mcp
 ```
 
 ### Codex CLI (`~/.codex/config.toml`)
 
 ```toml
 [mcp_servers.flowshot]
-command = "/ABS/PATH/TO/flowshot/lean/.lake/build/bin/flowshot"
+command = "flowshot"
 args = ["mcp"]
 ```
 
@@ -97,7 +124,7 @@ Register `flowshot` via T3 Code's MCP server manager (or `t3_mcp_server_update`)
 
 - **Name:** `flowshot`
 - **Transport:** `stdio`
-- **Command:** `/ABS/PATH/TO/flowshot/lean/.lake/build/bin/flowshot`
+- **Command:** `flowshot` (or `$HOME/.local/bin/flowshot`)
 - **Args:** `["mcp"]`
 
 ### Read-Only Streamable HTTP MCP (Optional)
