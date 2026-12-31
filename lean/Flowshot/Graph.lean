@@ -55,8 +55,18 @@ def optionStringLt : Option String → Option String → Bool
   | some a, some b => a < b
   | _, _ => false
 
+/-- Prioritize route/endpoint navigation actions before intra-page widget clicks so BFS
+    covers all reachable routes before spending remaining budget on intra-page permutations. -/
+def actionKindRank (k : String) : Nat :=
+  if k == "navigate" || k == "http" || k == "subcommand" then 0
+  else if k == "click" || k == "key" || k == "ws_send" || k == "mcp_call" then 1
+  else 2
+
 def actionLt (a b : Action) : Bool :=
-  if a.kind != b.kind then a.kind < b.kind
+  let ra := actionKindRank a.kind
+  let rb := actionKindRank b.kind
+  if ra != rb then ra < rb
+  else if a.kind != b.kind then a.kind < b.kind
   else if a.role != b.role then a.role < b.role
   else if a.name != b.name then a.name < b.name
   else if a.target != b.target then a.target < b.target

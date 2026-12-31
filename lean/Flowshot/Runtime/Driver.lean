@@ -93,13 +93,14 @@ private def domCollectJs : String :=
   "if(tag==='aside')return 'complementary';if(tag==='dialog')return 'dialog';" ++
   "if(tag==='ul'||tag==='ol')return 'list';if(tag==='li')return 'listitem';" ++
   "if(tag==='table')return 'table';if(tag==='tr')return 'row';if(tag==='td')return 'cell';if(tag==='th')return 'columnheader';" ++
-  "if(tag==='form')return 'form';if(tag==='select')return 'combobox';if(tag==='textarea')return 'textbox';" ++
-  "if(tag==='input'){const t=(el.type||'text').toLowerCase();if(t==='checkbox')return 'checkbox';if(t==='radio')return 'radio';if(t==='submit'||t==='button')return 'button';return 'textbox';}" ++
+  "if(tag==='form')return 'form';if(tag==='fieldset')return 'group';if(tag==='svg')return 'graphics-document';if(tag==='canvas')return 'canvas';" ++
+  "if(tag==='select')return 'combobox';if(tag==='textarea')return 'textbox';" ++
+  "if(tag==='input'){const t=(el.type||'text').toLowerCase();if(t==='checkbox')return 'checkbox';if(t==='radio')return 'radio';if(t==='password')return 'passwordbox';if(t==='submit'||t==='button')return 'button';return 'textbox';}" ++
   "if(/^h[1-6]$/.test(tag))return 'heading';return 'generic';};" ++
   "const buildTree=(el,depth)=>{if(!el||depth>14)return null;" ++
   "if(el instanceof HTMLElement&&!isVis(el))return null;" ++
   "const role=roleOf(el);const kids=[];" ++
-  "for(const c of el.children){const k=buildTree(c,depth+1);if(k)kids.push(k);}" ++
+  "if(role!=='graphics-document'){for(const c of el.children){const k=buildTree(c,depth+1);if(k)kids.push(k);}}" ++
   "if(role==='generic'&&kids.length===1)return kids[0];" ++
   "if(role==='generic'&&kids.length===0)return null;" ++
   "const out={role};" ++
@@ -110,6 +111,7 @@ private def domCollectJs : String :=
   "if(el.getAttribute('aria-checked')==='true'||(el instanceof HTMLInputElement&&el.checked))out.checked=true;" ++
   "if(el.hasAttribute('disabled')||el.getAttribute('aria-disabled')==='true')out.disabled=true;" ++
   "if(role==='status'||role==='alert'||role==='log'){const tx=(el.innerText||'').trim().slice(0,80);if(tx)out.text=tx;}" ++
+  "if(role==='group'||role==='radiogroup'||role==='dialog'||role==='region'){const al=(el.getAttribute('aria-label')||'').trim().slice(0,40);if(al)out.text=al;}" ++
   "if(kids.length)out.children=kids;return out;};" ++
   "const nameOf=(el)=>{const lb=el.getAttribute('aria-labelledby');" ++
   "if(lb){const t=lb.split(/\\s+/).map(id=>{const n=document.getElementById(id);return n?((n instanceof HTMLElement?n.innerText:n.textContent)||''):'';}).join(' ').trim().replace(/\\s+/g,' ');if(t)return t.slice(0,80);}" ++
@@ -124,12 +126,15 @@ private def domCollectJs : String :=
   "if(el instanceof HTMLInputElement&&el.type==='radio'&&el.checked)return;" ++
   "if(role==='radio'&&el.getAttribute('aria-checked')==='true')return;" ++
   "if(role==='tab'&&el.getAttribute('aria-selected')==='true')return;" ++
+  "if(el.getAttribute('aria-pressed')==='true'){const grp=el.closest('[role=\"group\"]');if(grp&&grp.querySelector('[aria-pressed=\"false\"]'))return;}" ++
   "const name=nameOf(el);" ++
   "if(tag==='a'&&href){ctrls.push({idx,kind:'navigate',role:'link',name,href});}" ++
   "else if(name){ctrls.push({idx,kind:'click',role,name,href:''});}});" ++
   "const nav=performance.getEntriesByType('navigation')[0];" ++
   "const status=(nav&&typeof nav.responseStatus==='number'&&nav.responseStatus>0)?nav.responseStatus:200;" ++
   "const root=document.body?buildTree(document.body,0):null;" ++
+  "const isDark=document.documentElement.classList.contains('dark')||document.documentElement.dataset.theme==='dark';" ++
+  "if(root&&isDark){root.text=(root.text?root.text+' ':'')+'theme:dark';}" ++
   "return JSON.stringify({url:location.href,title:document.title||'',status,tree:root?[root]:[],controls:ctrls});" ++
   "})()"
 
@@ -167,6 +172,7 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
     let (code, _, err) ← runAgentBrowser session cdpUrl? #["open", startTarget]
     if code != 0 then
       throw (IO.userError s!"agent-browser open failed ({code}): {err.trimAscii}")
+    let _ ← runAgentBrowser session cdpUrl? #["wait", "150"]
     pure ()
 
   let snapshot : IO DriverSnapshot := do
@@ -228,6 +234,7 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
       lastControlsRef.set {}
       let (code, _, err) ← runAgentBrowser session cdpUrl? #["open", action.target]
       if code != 0 then throw (IO.userError s!"navigate failed: {err.trimAscii}")
+      let _ ← runAgentBrowser session cdpUrl? #["wait", "150"]
       pure ()
     else
       let domMap ← lastControlsRef.get

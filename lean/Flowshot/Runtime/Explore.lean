@@ -397,11 +397,17 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
     driver.reset
     let startSnap ← driver.snapshot
     for e in startSnap.errors do errors := errors.push { url := startSnap.url, message := e }
+    let startLoc :=
+      if startSnap.httpStatus >= 400 then
+        s!"error:http_{startSnap.httpStatus}:{startSnap.location}"
+      else startSnap.location
+    if startSnap.httpStatus >= 400 then
+      errors := errors.push { url := startSnap.url, message := s!"HTTP {startSnap.httpStatus}" }
     let startStruct := structureOf startSnap.tree
-    let startId := makeStateId startSnap.location startStruct false
+    let startId := makeStateId startLoc startStruct false
     examplesByState := addExample examplesByState startId startSnap.url true
     kindByState := kindByState.insert startId "page"
-    patternByState := patternByState.insert startId startSnap.location
+    patternByState := patternByState.insert startId startLoc
     structByState := structByState.insert startId startStruct
     titleByState := titleByState.insert startId startSnap.title
     try
@@ -410,7 +416,7 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
     catch err =>
       errors := errors.push { url := startSnap.url, message := s!"screenshot {startId}: {err}" }
 
-    sess := observeStart sess startId startSnap.title startSnap.location startSnap.actions
+    sess := observeStart sess startId startSnap.title startLoc startSnap.actions
     if !opts.quiet then
       IO.println s!"state[d=0] {startId} {startSnap.location} \"{startSnap.title}\""
 

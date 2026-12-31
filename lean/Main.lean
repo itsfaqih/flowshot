@@ -292,6 +292,16 @@ private def runSelfTest : IO UInt32 := do
   if locationMatchesModulePath "/" "packages/kit/src/index.ts" ||
      isSpaEntryPath "apps/api/src/main.ts" || isSpaEntryPath "server/src/main.ts" then
     IO.eprintln "self-test failed: SPA entry filter leaked barrel/backend"; return 1
+  if symbolMatchesTrigger "act" "Activity Workflows and handoffs across swimlanes" ||
+     symbolMatchesTrigger "ranOut" "Import from Mermaid diagram" ||
+     !symbolMatchesTrigger "toggleMinimap" "Toggle minimap" then
+    IO.eprintln "self-test failed: symbolMatchesTrigger precision check"; return 1
+  if !actionLt { kind := "navigate", role := "link", name := "Z", target := "/z" }
+               { kind := "click", role := "button", name := "A", target := "btn:a" } then
+    IO.eprintln "self-test failed: actionLt should prioritize navigate before click"; return 1
+  if stateMatchesTarget { id := "c1", title := "Course 1", location := "/courses/:id", depth := 1, replayPath := [] }
+                        { id := "route:/courses", kind := "route", pattern := "/courses", sourceFile := "routes/courses.tsx" } then
+    IO.eprintln "self-test failed: /courses/:id falsely matched route:/courses"; return 1
 
   IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (65 theorems, Engine, Pathfind, RFC 6455 WS, ANSI/TUI, CLI/HTTP/MCP, 16 languages)"
   return 0

@@ -121,11 +121,20 @@ def containsIgnoreCase (haystack needle : String) : Bool :=
 def compactAlphaNum (raw : String) : String :=
   String.ofList (raw.toLower.toList.filter fun c => c.isAlpha || c.isDigit)
 
+/-- Match a code symbol name against a UI trigger label without false-positive short substring collisions
+    (e.g., `act` inside `"Activity Workflows..."` or `ranOut` inside long prose). -/
 def symbolMatchesTrigger (symName triggerName : String) : Bool :=
   let s := compactAlphaNum symName
-  let t := compactAlphaNum triggerName
-  if s.length < 3 || t.length < 3 then false
-  else containsIgnoreCase s t || containsIgnoreCase t s
+  let words := (triggerName.splitOn " ").filter (fun w => !w.trimAscii.toString.isEmpty)
+  let tFull := compactAlphaNum triggerName
+  let tShort := compactAlphaNum (String.intercalate " " (words.take 3))
+  if s.length < 5 || tShort.length < 4 then false
+  else
+    let matchStem (t : String) : Bool :=
+      t.length >= 4 &&
+        (s == t || s.endsWith t || s.startsWith t ||
+         (s.length >= 6 && (t == s || t.startsWith s)))
+    matchStem tFull || matchStem tShort
 
 -- ============================================================================
 -- Bounded BFS Graph Reachability (Forward & Reverse)
