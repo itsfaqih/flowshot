@@ -272,16 +272,17 @@ def queryCodeImpact (ctx : EngineContext) (outDir? sourceDir? : Option String)
   pure (computeCodeImpact changedPaths (irToCodeGraph ir) linkRep.links)
 
 def queryCoverage (ctx : EngineContext) (outDir? sourceDir? : Option String)
-    (platform : String := "web") : IO Json := do
+    (platform? : Option String := none) : IO Json := do
   let outDir ← resolveOutDir ctx outDir?
   let srcDir ← resolveSourceDir ctx sourceDir?
   let bundle ← loadGraphBundle outDir
   let allTargets ← extractStaticInventory srcDir
-  let targets := auditedTargets allTargets platform
   -- What the run itself reported: an audit of a run with failed steps or a spent budget is not complete
   let run ← try
       pure ((Json.parse (← IO.FS.readFile (outDir / "qa-report.json"))).toOption.getD Json.null)
     catch _ => pure Json.null
+  let platform := (platform?.orElse fun _ => (run.getObjValAs? String "platform").toOption).getD "web"
+  let targets := auditedTargets allTargets platform
   let stat (k : String) := ((run.getObjVal? "stats").bind (·.getObjVal? k)).toOption
   let failed := (stat "failedSteps").bind (·.getNat?.toOption) |>.getD 0
   let spent := (stat "budgetExhausted").bind (·.getBool?.toOption) |>.getD false

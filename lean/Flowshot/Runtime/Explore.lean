@@ -80,6 +80,11 @@ private def controlsKey (snap : DriverSnapshot) : String :=
       if c.isDigit then (if acc.head? == some '#' then acc else '#' :: acc) else c :: acc) []).reverse
   String.intercalate "\n" (dedupSorted (names.map noDigits))
 
+/-- The first words of `now` that `before` does not have. -/
+private def newWords (before now : String) : String :=
+  let known := Std.HashSet.ofList (before.splitOn " ")
+  String.intercalate " " (((now.splitOn " ").filter (!known.contains ·)).take 12)
+
 /-- What a state was not able to show or offer: transparent controls, or nothing at all. -/
 private def stateWarnings (stateId : String) (snap : DriverSnapshot) (web : Bool) : List String :=
   let blank :=
@@ -209,7 +214,7 @@ private def buildManifestJson (startTarget : String) (viewportW viewportH pagesV
 private def buildQaReportJson (platform startTarget : String) (stepsExecuted : Nat)
     (discovered : List DiscoveredState) (transitions : List Transition)
     (errors : List String) (coverage : CoverageReport) (warnings : List String := [])
-    (failedSteps : Nat := 0) (noEffect textOnly : List String := []) (isPartial : Bool := false) : Json :=
+    (failedSteps : Nat := 0) (noEffect textOnly markupOnly textVariants : List String := []) (isPartial : Bool := false) : Json :=
   Json.mkObj [
     ("version", toJson (1 : Nat)),
     ("platform", toJson platform),
@@ -230,6 +235,10 @@ private def buildQaReportJson (platform startTarget : String) (stepsExecuted : N
     -- Presses that left the page as it was, and presses that changed only its text.
     ("noEffect", toJson noEffect),
     ("textOnlyChanges", toJson textOnly),
+    -- Presses that changed neither structure nor text, only the markup: a drawing, a class, an attribute.
+    ("markupOnlyChanges", toJson markupOnly),
+    -- Presses that led to a known state with other words on it, like a checkout with another price.
+    ("textVariants", toJson textVariants),
     -- True while the run is going on, and so also after it was stopped half-way.
     ("partial", toJson isPartial),
     ("coverage", toJson coverage)
@@ -598,10 +607,13 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
   let mut maps : StateMaps := {}
   let mut titleByState : Std.HashMap String String := {}
   let mut textByState : Std.HashMap String String := {}
+  let mut markupByState : Std.HashMap String String := {}
   let mut targetsByState : Std.HashMap String (List String) := {}
   let mut warnings : List String := sourceWarnings
   let mut noEffect : Array String := #[]
   let mut textOnly : Array String := #[]
+  let mut markupOnly : Array String := #[]
+  let mut textVariants : Array String := #[]
   let mut failedSteps : Nat := 0
   let mut traceSteps : Array StepMarker := #[]
   let mut traceConsole : Array ConsoleEntry := #[]
@@ -621,7 +633,7 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
   let mut lastWriteMs := startMonoMs
 
   let write (sess : InteractiveSession) (maps : StateMaps) (errors : List CrawlErrorRecord)
-      (warnings : List String) (failedSteps : Nat) (noEffect textOnly : Array String)
+      (warnings : List String) (failedSteps : Nat) (noEffect textOnly markupOnly textVariants : Array String)
       (budgetExhausted isPartial : Bool) : IO CoverageReport := do
     let coverage := auditCoverage targets sess.discovered sess.transitions budgetExhausted
     let durationMs := (← IO.monoMsNow) - startMonoMs
@@ -633,7 +645,7 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
     writeReport (opts.outDir / "qa-report.json")
       (buildQaReportJson driver.platform driver.startTarget sess.stepsExecuted titled sess.transitions
         (errors.map fun e => s!"{e.url}: {e.message}") coverage warnings failedSteps
-        noEffect.toList textOnly.toList isPartial).pretty
+        noEffect.toList textOnly.toList markupOnly.toList textVariants.toList isPartial).pretty
     pure coverage
 
   try
@@ -656,6 +668,7 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
     maps := (maps.addState startId "page" startLoc (structureOf startSnap.tree)).addExample startId startSnap.url true
     titleByState := titleByState.insert startId startSnap.title
     textByState := textByState.insert startId startSnap.text
+    markupByState := markupByState.insert startId startSnap.markup
     targetsByState := targetsByState.insert startId (startSnap.actions.map (·.target))
     warnings := warnings ++ stateWarnings startId startSnap web
     try
@@ -680,7 +693,7 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
       let now ← IO.monoMsNow
       if now - lastWriteMs > 5000 then
         lastWriteMs := now
-        let _ ← write sess maps errors.toList warnings failedSteps noEffect textOnly true true
+        let _ ← write sess maps errors.toList warnings failedSteps noEffect textOnly markupOnly textVariants true true
       let (cmd, sessNext) := popNext sess
       let sessBefore := sess
       sess := sessNext
@@ -781,9 +794,16 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
               }
               if toId == work.fromState && web && work.action.kind != "navigate" && !isScroll then
                 let line := s!"{work.fromState} --[{work.action.role} \"{label}\"]"
-                if textByState.getD work.fromState "" == nextSnap.text then noEffect := noEffect.push line
+                if textByState.getD work.fromState "" == nextSnap.text then
+                  if markupByState.getD work.fromState "" == nextSnap.markup then noEffect := noEffect.push line
+                  else markupOnly := markupOnly.push line
                 else textOnly := textOnly.push line
               let isNew := !sessionHasState sess toId
+              if web && !isNew && toId != work.fromState then
+                let other := newWords (textByState.getD toId "") nextSnap.text
+                if !other.isEmpty then
+                  textVariants := textVariants.push
+                    s!"{work.fromState} --[{work.action.role} \"{label}\"]--> {toId} shows: {other}"
               let fromTitle := titleByState.getD work.fromState startSnap.title
               let displayTitle :=
                 if work.action.kind != "navigate" &&
@@ -799,6 +819,7 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
                   nextSnap.location (structureOf nextSnap.tree)
                 titleByState := titleByState.insert toId displayTitle
                 textByState := textByState.insert toId nextSnap.text
+                markupByState := markupByState.insert toId nextSnap.markup
                 targetsByState := targetsByState.insert toId (nextSnap.actions.map (·.target))
                 warnings := warnings ++ stateWarnings toId nextSnap web
                 try
@@ -825,7 +846,7 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
     warnings := warnings ++ [s!"{unchecked} link(s) to pages that were already explored were not opened again from a state behind a control"]
   if budgetExhausted && !sess.queue.isEmpty then
     warnings := warnings ++ [s!"the step budget ended with {sess.queue.length} action(s) not tried"]
-  let coverage ← write sess maps errors.toList warnings failedSteps noEffect textOnly budgetExhausted false
+  let coverage ← write sess maps errors.toList warnings failedSteps noEffect textOnly markupOnly textVariants budgetExhausted false
 
   -- Passive Causal Trace persisted on every explore_app run (`outDir/trace/`)
   let passiveId := (fnv1a64Hex (driver.startTarget ++ ":" ++ createdAt) |>.take 10).toString

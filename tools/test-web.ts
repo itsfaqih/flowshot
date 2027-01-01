@@ -20,6 +20,8 @@ const QaReport = z.object({
   ),
   noEffect: z.array(z.string()).default([]),
   textOnlyChanges: z.array(z.string()).default([]),
+  markupOnlyChanges: z.array(z.string()).default([]),
+  textVariants: z.array(z.string()).default([]),
   errors: z.array(z.string()),
   warnings: z.array(z.string()).default([]),
 });
@@ -124,7 +126,7 @@ document.title = [innerWidth + "x" + innerHeight, is("(prefers-color-scheme: dar
   ],
   [
     "/counter",
-    `<!doctype html><title>Counter</title><h1>Counter</h1><p id="n">0</p><button onclick="n.textContent = +n.textContent + 1">Increase</button><button>Broken</button>`,
+    `<!doctype html><title>Counter</title><h1>Counter</h1><p id="n">0</p><button onclick="n.textContent = +n.textContent + 1">Increase</button><button>Broken</button><button onclick="art.setAttribute('class', 'grown')">Grow</button><svg aria-hidden="true"><rect id="art" width="9" height="9"/></svg>`,
   ],
   [
     "/twins",
@@ -187,7 +189,24 @@ window.__flowshotControls = () => screen === "menu" ? [{ name: "Play", press() {
   [
     "/login",
     `<!doctype html><title>Login</title><form><h1>Login</h1><label>Email <input name="email"></label><label>Password <input type="password" name="password"></label><button>Sign in</button></form><p id="error"></p><script>
-document.querySelector("form").onsubmit = (e) => { e.preventDefault(); const f = new FormData(e.target); if (f.get("password") === "right") { document.cookie = "user=1"; location.href = "/account"; } else document.getElementById("error").textContent = "Wrong password"; };
+document.querySelector("form").onsubmit = (e) => { e.preventDefault(); const f = new FormData(e.target); if (f.get("password") === "right") { document.cookie = "user=1"; location.href = "/account#/home"; } else document.getElementById("error").textContent = "Wrong password"; };
+</script>`,
+  ],
+  [
+    "/slow-exit",
+    `<!doctype html><title>Invoices</title><h1>Invoices</h1><button onclick="fetch('/slow-answer').then(() => { location.href = '/portal'; })">Open portal</button>`,
+  ],
+  [
+    "/socket",
+    `<!doctype html><title>Socket</title><h1>Socket</h1><script>
+const socket = new WebSocket("ws://127.0.0.1:9/");
+document.title = [WebSocket.OPEN, WebSocket.CLOSED, EventSource.OPEN, socket instanceof WebSocket].join();
+</script>`,
+  ],
+  [
+    "/prices",
+    `<!doctype html><title>Prices</title><h1>Prices</h1><button onclick="pay(6)">Small</button><button onclick="pay(39)">Large</button><script>
+const pay = (n) => { document.body.innerHTML = "<h1>Checkout</h1><p>Total $" + n + "</p><button>Pay $" + n + "</button>"; };
 </script>`,
   ],
   ["/account", "<!doctype html><title>Account</title><h1>Your account</h1><nav>Menu</nav>"],
@@ -227,6 +246,18 @@ const server = createServer((req, res) => {
   if (path === "/cookie" && !sessionGiven) {
     sessionGiven = true;
     res.setHeader("set-cookie", "session=1; Path=/session; HttpOnly");
+  }
+
+  if (path === "/slow-answer" || path === "/portal") {
+    setTimeout(
+      () => {
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end("<!doctype html><title>Portal</title><h1>Portal</h1>");
+      },
+      path === "/portal" ? 1500 : 5000,
+    );
+
+    return;
   }
 
   const page = pages.get(path);
@@ -394,8 +425,33 @@ const cases: readonly (readonly [string, () => Promise<void>])[] = [
       const counter = await explore("/counter");
       assert(counter.qa.noEffect.join().includes("Broken"), counter.qa.noEffect.join());
       assert(!counter.qa.noEffect.join().includes("Increase"), counter.qa.noEffect.join());
+      const markupOnly = counter.qa.markupOnlyChanges.join();
+      assert(markupOnly.includes("Grow"), markupOnly);
       const textOnly = counter.qa.textOnlyChanges.join();
       assert(textOnly.includes("Increase"), textOnly);
+    },
+  ],
+  [
+    "leaves the page's own view of its sockets as it was",
+    async () => {
+      const socket = await explore("/socket");
+      assert(socket.qa.discovered[0]?.title === "1,3,1,true", socket.stdout);
+    },
+  ],
+  [
+    "waits for the next page when a press leaves slowly",
+    async () => {
+      const exit = await explore("/slow-exit");
+      assert(locations(exit) === "/slow-exit,/portal", exit.stdout);
+    },
+  ],
+  [
+    "lists presses that reach a known state with other words on it",
+    async () => {
+      const prices = await explore("/prices");
+      assert(prices.qa.discovered.length === 2, prices.stdout);
+      const variants = prices.qa.textVariants.join();
+      assert(variants.includes("$39") || variants.includes("$6"), variants);
     },
   ],
   [
@@ -531,6 +587,8 @@ const cases: readonly (readonly [string, () => Promise<void>])[] = [
     async () => {
       const right = await personas("right", { expectLocation: "/account" });
       assert(right.passed && right.findings.length === 0, JSON.stringify(right));
+      const hashed = await personas("right", { expectLocation: "/account#/home" });
+      assert(hashed.passed, JSON.stringify(hashed));
       const wrong = await personas("wrong", {});
       assert(wrong.findings.map((f) => f.kind).join() === "auth_error", JSON.stringify(wrong));
       assert(!wrong.passed, JSON.stringify(wrong));
@@ -560,7 +618,7 @@ const worker = async (): Promise<void> => {
 };
 
 try {
-  await Promise.all([worker(), worker(), worker()]);
+  await Promise.all([worker(), worker(), worker(), worker()]);
 } finally {
   server.close();
   rmSync(tmp, { recursive: true, force: true });

@@ -34,9 +34,10 @@ structure DriverSnapshot where
   httpStatus : Nat := 200
   /-- Controls left out of `actions` because only `opacity: 0` hides them, as `role:name`. -/
   transparentControls : List String := []
-  /-- Visible text with digit runs replaced, to tell a press that changed only text from one that
-      changed nothing. -/
+  /-- Visible text, to tell a press that changed only text from one that changed nothing. -/
   text : String := ""
+  /-- Hash of the page's markup, for changes that are neither text nor structure, like a drawing. -/
+  markup : String := ""
   deriving Repr, BEq, Inhabited
 
 structure AppDriver where
@@ -259,7 +260,8 @@ def domCollectJs : String :=
   "for(const c of call('__flowshotControls')||[])if(c&&c.name&&typeof c.press==='function')ctrls.push({kind:'click',role:'app',name:normTx(String(c.name)),href:''});" ++
   "const sc=activeScope?null:mainScroller();" ++
   "const text=(document.body?document.body.innerText:'').replace(/\\s+/g,' ').trim().slice(0,20000);" ++
-  "return JSON.stringify({url:location.href,title:document.title||'',status,tree:[...(root?[root]:[]),...ownKids],controls:ctrls,transparent,text,canScroll:!!sc&&sc.scrollTop<50});" ++
+  "const html=document.body?document.body.innerHTML:'';let hash=5381;for(let i=0;i<html.length;i++)hash=(hash*33^html.charCodeAt(i))|0;" ++
+  "return JSON.stringify({url:location.href,title:document.title||'',status,tree:[...(root?[root]:[]),...ownKids],controls:ctrls,transparent,text,markup:String(hash),canScroll:!!sc&&sc.scrollTop<50});" ++
   "})()"
 
 /-- Stable semantic control locator: finds the exact control by `(role, name, occurrence)` at click time,
@@ -416,6 +418,7 @@ private def pageSettleProbeJs : String :=
   "return JSON.stringify({ready,busy,blank,anim,vis,hid,a,btn,res,url:location.href,title:document.title||'',len:tx.length});" ++
   "})()"
 
+-- The sockets are wrapped in a `Proxy`, so that an app still reads `WebSocket.OPEN` and `instanceof`.
 /-- Inject non-intrusive Motion (WAAPI/CSS animations, CLS, LoAF) + WebSocket/SSE telemetry probe. -/
 def motionAndWsProbeInitJs : String :=
   "(function(){" ++
@@ -430,8 +433,8 @@ def motionAndWsProbeInitJs : String :=
   "const parseDurMs=(el)=>{try{const raw=(getComputedStyle(el).transitionDuration||'0s').split(',')[0].trim();if(raw.endsWith('ms'))return Math.round(parseFloat(raw)||0);if(raw.endsWith('s'))return Math.round((parseFloat(raw)||0)*1000);}catch(_){}return 0;};" ++
   "document.addEventListener('transitionstart',(ev)=>{const prop=(ev.propertyName||'').toLowerCase();const dur=parseDurMs(ev.target);st.motion.push({tMs:relMs(),kind:'transition',target:descEl(ev.target),property:prop,durationMs:dur,value:prop,layoutThrashing:layoutProps.has(prop)});},true);" ++
   "document.addEventListener('animationstart',(ev)=>{st.motion.push({tMs:relMs(),kind:'animation',target:descEl(ev.target),property:ev.animationName||'css-animation',durationMs:0,value:ev.animationName||'',layoutThrashing:false});},true);" ++
-  "try{const OrigWS=window.WebSocket;if(OrigWS){window.WebSocket=function(url,protos){const ws=protos!==undefined?new OrigWS(url,protos):new OrigWS(url);const rec={tStartMs:relMs(),url:String(url),resourceType:'websocket',frames:[]};st.ws.push(rec);const origSend=ws.send.bind(ws);ws.send=function(d){try{rec.frames.push('>> '+String(d).slice(0,200));}catch(_){}return origSend(d);};ws.addEventListener('message',(m)=>{try{rec.frames.push('<< '+String(m.data).slice(0,200));}catch(_){}});return ws;};window.WebSocket.prototype=OrigWS.prototype;}}catch(_){}" ++
-  "try{const OrigES=window.EventSource;if(OrigES){window.EventSource=function(url,cfg){const es=cfg!==undefined?new OrigES(url,cfg):new OrigES(url);const rec={tStartMs:relMs(),url:String(url),resourceType:'eventsource',frames:[]};st.ws.push(rec);es.addEventListener('message',(m)=>{try{rec.frames.push('<< '+String(m.data).slice(0,200));}catch(_){}});return es;};window.EventSource.prototype=OrigES.prototype;}}catch(_){}" ++
+  "try{const OrigWS=window.WebSocket;if(OrigWS){window.WebSocket=new Proxy(OrigWS,{construct(T,args,nt){const ws=Reflect.construct(T,args,nt);const rec={tStartMs:relMs(),url:String(args[0]),resourceType:'websocket',frames:[]};st.ws.push(rec);const origSend=ws.send.bind(ws);ws.send=function(d){try{rec.frames.push('>> '+String(d).slice(0,200));}catch(_){}return origSend(d);};ws.addEventListener('message',(m)=>{try{rec.frames.push('<< '+String(m.data).slice(0,200));}catch(_){}});return ws;}});}}catch(_){}" ++
+  "try{const OrigES=window.EventSource;if(OrigES){window.EventSource=new Proxy(OrigES,{construct(T,args,nt){const es=Reflect.construct(T,args,nt);const rec={tStartMs:relMs(),url:String(args[0]),resourceType:'eventsource',frames:[]};st.ws.push(rec);es.addEventListener('message',(m)=>{try{rec.frames.push('<< '+String(m.data).slice(0,200));}catch(_){}});return es;}});}}catch(_){}" ++
   "window.__flowshotTrace=st;return 'OK';" ++
   "})()"
 
@@ -483,7 +486,6 @@ def waitForSettle (cdp : CdpSession) (slowTicks : IO.Ref Nat) (maxTicks : Nat :=
   let mut stableTicks : Nat := 0
   let mut animTicks : Nat := 36
   let mut hiddenTicks : Nat := 18
-  let mut requestTicks : Nat := 18
   let mut slowLeft : Nat ← slowTicks.get
   let mut ticks : Nat := 0
   while ticks < maxTicks do
@@ -497,8 +499,7 @@ def waitForSettle (cdp : CdpSession) (slowTicks : IO.Ref Nat) (maxTicks : Nat :=
       let vis := probeNat j "vis"
       let sig := s!"{probeStr j "url"}:{resCnt}:{aCnt}:{btnCnt}:{vis}:{len}:{probeStr j "title"}"
       -- Entrance animations get their own bounded budget (about 6 s), and so do a page whose every
-      -- control is still transparent (about 3 s, for fades driven by script timers) and open
-      -- requests (about 3 s).
+      -- control is still transparent (about 3 s, for fades driven by script timers).
       if (probeBool j "blank" || probeBool j "busy" || !probeBool j "ready") && slowLeft > 0 then
         waiting := true
         slowLeft := slowLeft - 1
@@ -509,10 +510,12 @@ def waitForSettle (cdp : CdpSession) (slowTicks : IO.Ref Nat) (maxTicks : Nat :=
       else if vis == 0 && probeNat j "hid" > 0 && hiddenTicks > 0 then
         waiting := true
         hiddenTicks := hiddenTicks - 1
-      else if requestTicks > 0 then
-        if (← cdp.inflightRequests) > 0 then
-          waiting := true
-          requestTicks := requestTicks - 1
+      -- A press can ask the server and then leave the page: until the answer and the next page
+      -- are there, the old page is still shown. A request that never ends uses the budget up once.
+      else if slowLeft > 0 && (← cdp.inflightRequests) > 0 then
+        waiting := true
+        slowLeft := slowLeft - 1
+        if slowLeft == 0 then slowTicks.modify (min 12)
       let needTicks : Nat := if quick then 1 else if btnCnt == 0 && len < 140 then 4 else 3
       if !waiting && sig == prevSig then
         stableTicks := stableTicks + 1
@@ -719,14 +722,14 @@ def readWebOptions (reducedMotion : Bool) (theme? size? initScript? storageState
     an expectation, a password field that is still on screen counts as a failed login. -/
 private def checkLogin (cdp : CdpSession) (boot : WebBootstrapConfig) : IO Unit := do
   let probe := "(function(){" ++ sharedDomHelpersJs ++
-    "return JSON.stringify({url:location.href,path:location.pathname,text:document.body?document.body.innerText:''," ++
+    "return JSON.stringify({url:location.href,path:location.pathname,hashed:location.pathname+location.hash,text:document.body?document.body.innerText:''," ++
     "pw:[...document.querySelectorAll('input[type=\"password\"]')].some(isVis)});})()"
   let mut problem := ""
   for _ in [0:20] do
     let j ← try evalProbeJson cdp probe catch _ => pure (Json.mkObj [])
     let url := probeStr j "url"
     let atLocation (want : String) : Bool :=
-      [probeStr j "path", locationPatternOf url].any
+      [probeStr j "path", probeStr j "hashed", locationPatternOf url].any
         (Flowshot.Persona.locationMatchesAccessPattern · want)
     problem :=
       match boot.expectLocation?, boot.expectText? with
@@ -914,6 +917,7 @@ def createCdpWebDriver (startTarget : String) (platform : String := "web")
         | .ok arr => arr.toList.filterMap (·.getStr?.toOption)
         | .error _ => []
       text := probeStr j "text"
+      markup := probeStr j "markup"
     }
 
   let settleAfterClick : IO Unit := do

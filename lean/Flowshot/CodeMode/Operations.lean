@@ -129,7 +129,7 @@ def dispatchOperation (ctx : Flowshot.Runtime.Engine.EngineContext) (name : Stri
         | none => #[]
       pure { value := metaObj, images := images }
   | "audit_coverage" =>
-      let report ← queryCoverage ctx outDir? srcDir? ((getOptStr args "platform").getD "web")
+      let report ← queryCoverage ctx outDir? srcDir? (getOptStr args "platform")
       pure { value := report }
   | "link_code" =>
       let (_, linkRep) ← queryCodeLinks ctx outDir? srcDir? true
@@ -188,12 +188,11 @@ def dispatchOperation (ctx : Flowshot.Runtime.Engine.EngineContext) (name : Stri
   | "get_qa_checklist" =>
       let outDir ← resolveOutDir ctx outDir?
       let j ← readContainedJson outDir "qa-report.json"
-      let platform := (j.getObjVal? "platform").bind Json.getStr? |>.toOption |>.getD "web"
       -- The coverage of the report covers the source that the run was given, which may be none
       let active? ← ctx.activeSourceDir.get
       match srcDir?.orElse (fun _ => active?.map (·.toString)) with
       | some src =>
-          let audit ← queryCoverage ctx outDir? (some src) platform
+          let audit ← queryCoverage ctx outDir? (some src)
           pure { value := (j.setObjVal! "coverage" audit).setObjVal! "coverageSource" (toJson src) }
       | none =>
           let note := "the source the run was given, if any; pass sourceDir to check against the routes in your code"

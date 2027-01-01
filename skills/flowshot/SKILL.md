@@ -46,7 +46,7 @@ description: Formally verified Lean 4 universal path-finder across Web, Electron
 Read the result honestly:
 
 - `COMPLETE` means no step failed, no budget ran out, and everything found was tried. `INCOMPLETE` says what is missing. `flowshot audit` exits 1 for an incomplete run, and when it recognised no routes in the source.
-- `noEffect` in `qa-report.json` lists presses that changed nothing: a broken control, or one that only acts later. `textOnlyChanges` lists presses that changed only text, which do not make a new state.
+- `noEffect` in `qa-report.json` lists presses that changed nothing: a broken control, or one that only acts later. `textOnlyChanges` lists presses that changed only text, which do not make a new state, and `markupOnlyChanges` those that changed only a drawing, a class or an attribute. `textVariants` lists presses that reached a known state with other words on it, such as a checkout with another price: two states that differ only in text count as one.
 - `partial: true` means the run is still going or was stopped. The report is rewritten every few seconds.
 - Two controls with one name carry the nearest heading as `context`.
 - `flowshot impact`: `unmatchedPaths` are changed files that are not in the source directory, and `unknownStateCount` counts screens that could not be cleared. States with `namesChange` are the ones to look at first.

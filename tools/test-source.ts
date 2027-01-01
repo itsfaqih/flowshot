@@ -52,11 +52,16 @@ const flowshot = (args: readonly string[], input?: string) => {
 };
 
 /** The report of a run that found these locations. */
-const explored = (dir: string, locations: readonly string[], failedSteps = 0): string =>
+const explored = (
+  dir: string,
+  locations: readonly string[],
+  failedSteps = 0,
+  platform = "web",
+): string =>
   write(dir, {
     "qa-report.json": JSON.stringify({
       version: 1,
-      platform: "web",
+      platform,
       startTarget: "/",
       stats: { failedSteps, budgetExhausted: false },
       discovered: locations.map((location) => ({
@@ -120,8 +125,8 @@ const inventory = (source: string, platform: string): string =>
     .sort()
     .join(", ");
 
-const audit = (run: string, source: string, platform = "web") => {
-  const { code, out } = flowshot(["audit", run, "--source", source, "--platform", platform]);
+const audit = (run: string, source: string) => {
+  const { code, out } = flowshot(["audit", run, "--source", source]);
 
   return { code, ...Audit.parse(JSON.parse(out)) };
 };
@@ -151,7 +156,7 @@ const cases: readonly (readonly [string, () => void])[] = [
     () => {
       const web = audit(explored("run-web", ["/", "/posts/hello"]), site);
       assert(web.complete && web.code === 0, JSON.stringify(web));
-      const http = audit(explored("run-http", ["GET /api/notes/7"]), api, "http");
+      const http = audit(explored("run-http", ["GET /api/notes/7"], 0, "http"), api);
       const missing = http.uncoveredTargets.map((t) => t.pattern).join();
       assert(missing === "POST /api/notes" && http.code === 1, JSON.stringify(http));
     },
@@ -211,6 +216,16 @@ const cases: readonly (readonly [string, () => void])[] = [
       );
 
       assert(step.startsWith("error") && step.includes("click"), step);
+    },
+  ],
+  [
+    "rejects a persona key it does not know",
+    () => {
+      const personas = [{ id: "member", loginTarget: "/login" }];
+      const dir = write("persona", { "personas.json": JSON.stringify(personas) });
+      const args = ["personas", "http://127.0.0.1:9", "--file", join(dir, "personas.json")];
+      const { code, err } = flowshot([...args, "-o", join(tmp, "persona-out")]);
+      assert(code !== 0 && err.includes("`loginTarget`"), err);
     },
   ],
   [

@@ -789,7 +789,7 @@ private def printUsage : IO Unit := do
   IO.println "  flowshot code <dir> [--mode code|components|data|algorithm] [--level 0|1|2] [--focus <id>] [--format mermaid|ir]"
   IO.println "  flowshot link [dir] --source <dir>"
   IO.println "  flowshot impact [dir] --source <dir> --changed <path>..."
-  IO.println "  flowshot audit [dir] --source <dir>"
+  IO.println "  flowshot audit [dir] --source <dir> [--platform <p>]   Platform defaults to that of the run"
   IO.println "  flowshot inventory <dir> [--platform web|mobile|desktop|cli|tui|http|ws|mcp]"
   IO.println "  flowshot self-test                    Run pure Lean 4 verification self-test suite"
   IO.println "  flowshot doctor [--json] [--strict]   Probe Chromium/ffmpeg runtime dependencies (strict exits 1 unless Web/Electron ready)"
@@ -920,6 +920,9 @@ def main (args : List String) : IO UInt32 := do
       let plat := (parseFlagValue rest "--platform").getD "web"
       let all ← extractStaticInventory srcDir
       IO.println (toJson (filterInventoryForPlatform all plat)).pretty
+      let endpoints := (filterInventoryForPlatform all "http").length
+      if plat == "web" && endpoints > 0 then
+        IO.eprintln s!"{endpoints} HTTP endpoint(s) are not listed here; add --platform http to see them"
       pure 0
   | "link" :: rest =>
       let valFlags := ["--source"]
@@ -955,7 +958,7 @@ def main (args : List String) : IO UInt32 := do
         let valFlags := ["--source", "--platform"]
         let pos := positionalArgs rest valFlags
         let outDir := pos.headD "flowshot-output"
-        let plat := (parseFlagValue rest "--platform").getD "web"
+        let plat := parseFlagValue rest "--platform"
         match parseFlagValue rest "--source" with
         | none => IO.eprintln "Missing required --source <dir>"; pure 2
         | some srcStr =>

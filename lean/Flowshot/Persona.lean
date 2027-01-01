@@ -272,9 +272,18 @@ instance : ToJson PersonaSpec where
       ("forbiddenPatterns", toJson p.forbiddenPatterns)
     ]
 
+/-- Keys of a persona; `outputDir` is read by `diff_personas`. -/
+private def personaKeys : List String :=
+  ["id", "role", "authKind", "storageStatePath", "sessionName", "headers", "cookies", "loginSteps",
+   "expectLocation", "expectText", "startTarget", "allowedPatterns", "forbiddenPatterns", "outputDir"]
+
 instance : FromJson PersonaSpec where
   fromJson? j := do
     let id ← (j.getObjVal? "id").bind Json.getStr?
+    if let .obj fields := j then
+      for (key, _) in fields.toList do
+        if !personaKeys.contains key then
+          throw s!"persona `{id}` has an unknown key `{key}`. It takes: {String.intercalate ", " personaKeys}"
     let role := (j.getObjVal? "role").bind Json.getStr? |>.toOption |>.getD "user"
     let storageStatePath := (j.getObjVal? "storageStatePath").bind Json.getStr? |>.toOption
     let sessionName := (j.getObjVal? "sessionName").bind Json.getStr? |>.toOption

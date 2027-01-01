@@ -1311,11 +1311,12 @@ def CdpSession.restoreCookies (s : CdpSession) (baseline : Array Json) (host : S
   if !back.isEmpty then
     let _ ← s.call "Network.setCookies" (Json.mkObj [("cookies", Json.arr back)])
 
-/-- Count the fetch, XHR and script requests that started less than `maxAgeMs` ago and have not ended. -/
-def CdpSession.inflightRequests (s : CdpSession) (maxAgeMs : Nat := 5000) : IO Nat := do
+/-- Count the requests of these types that started less than `maxAgeMs` ago and have not ended. -/
+def CdpSession.inflightRequests (s : CdpSession) (maxAgeMs : Nat := 10000)
+    (types : List String := ["fetch", "xhr", "script", "document"]) : IO Nat := do
   let now ← relMs s
   pure <| (← s.networkMap.get).fold (init := 0) fun n _ rec =>
-    if !rec.finished && ["fetch", "xhr", "script"].contains rec.resourceType &&
+    if !rec.finished && types.contains rec.resourceType &&
         rec.tStartMs + maxAgeMs > now then n + 1 else n
 
 def CdpSession.loadStorageState (s : CdpSession) (path : System.FilePath) : IO Unit := do
