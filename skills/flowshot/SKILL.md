@@ -38,9 +38,9 @@ description: Formally verified Lean 4 universal path-finder across Web, Electron
 ## Auditing a Web App
 
 - **Start from the state you want to test**: `--theme light|dark`, `--size 390x844`, `--reduced-motion`, `--init-script <file.js>`, `--storage-state <file.json>`. An unreadable value is an error.
-- **Every replay starts clean**: cookies, localStorage and IndexedDB go back to what the first load left. Data on your server does not, so pass `--reset-cmd '<shell command>'` when presses save something there.
+- **Every replay starts clean**: cookies, localStorage and IndexedDB go back to what the first load left, and caches and service workers are removed. Data on your server does not, so pass `--reset-cmd '<shell command>'` when presses save something there.
 - **Spend the steps where they count**: `--exclude <text>` leaves alone controls and links by name or target, and `--exclude-within <css>` leaves alone a whole region such as a footer that every page shares. In `crawl`, pages come before buttons.
-- **Slow pages**: `--settle-timeout <ms>` (default 10000) is the longest wait for a page to stop changing.
+- **Slow pages**: `--settle-timeout <ms>` (default 10000) is the longest wait for a page to load and for a request to be answered. The report warns about what it stopped waiting for.
 - **Pages that draw on a canvas** have no controls to read. Define `window.__flowshotState = () => "level-2"` and `window.__flowshotControls = () => [{ name: "Play", press() { … } }]`, in the app or in an init script.
 
 Read the result honestly:

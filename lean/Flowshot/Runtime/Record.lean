@@ -83,6 +83,7 @@ structure LiveRecording where
   playbackRate : String
   reducedMotion : Bool
   cdp? : Option CdpSession
+  patience : Patience
   framesDir? : Option System.FilePath
   mockRoutes : List MockRouteRule
   offline : Bool
@@ -192,45 +193,6 @@ private def finalizeMediaArtifacts (outDir : System.FilePath) (videoPath? : Opti
               clips := clips.push (st.stepIndex, s!"media/clips/{clipName}")
       pure (some "media/recording.mp4", slowRel?, stripRel?, clips.toList)
 
-/-- Execute a single action step inside an active CDP browser session. -/
-private def performRecordActionCdp (cdp : CdpSession) (act : Action) : IO Unit := do
-  let ensureProbe : IO Unit := do
-    let _ ← try cdp.evalString motionAndWsProbeInitJs catch _ => pure ""
-  match act.kind with
-  | "navigate" =>
-      cdp.navigate act.target
-      waitForPageSettleCdp cdp
-      ensureProbe
-  | "reload" =>
-      -- Offline, the page comes back only when a service worker answers for it
-      let _ ← cdp.call "Page.reload"
-      IO.sleep 150
-      waitForPageSettleCdp cdp
-      if (← cdp.evalString "location.href").startsWith "chrome-error:" then
-        throw (IO.userError "the page did not load again (offline without a service worker, or the server is gone)")
-      ensureProbe
-  | "offline" => cdp.setOffline true
-  | "online" => cdp.setOffline false
-  | "wait" =>
-      let ms := act.target.toNat?.getD (act.value.bind String.toNat? |>.getD 300)
-      IO.sleep ms.toUInt32
-  | "press" => cdp.pressKey act.target
-  | "fill" => fillByTarget cdp act.target (act.value.getD "")
-  | "hover" => cdp.hoverSelector act.target
-  | "scroll" =>
-      let dir := if act.target.isEmpty then "down" else act.target
-      let px := (act.value.getD "400").toNat?.getD 400
-      cdp.scroll dir px
-  | "scroll_reveal" =>
-      let _ ← cdp.evalString scrollRevealJs
-  | "mark" => pure ()
-  | "submit_form" =>
-      let out ← evalActionWithRetry cdp (submitFormByTargetJs act.target "{}")
-      if out.startsWith "ERR:" then
-        throw (IO.userError s!"submit_form failed for {act.target}: {out.trimAscii}")
-      waitForPageSettleCdp cdp 8
-  | _ => clickByTarget cdp act.target
-
 -- ============================================================================
 -- 1. Live Interactive / Session Recording (`record_start` / `record_mark` / `record_stop`)
 -- ============================================================================
@@ -245,6 +207,7 @@ def startLiveRecording (req : RecordRequest) : IO LiveRecording := do
   let stepsRef ← IO.mkRef (#[] : Array StepMarker)
   let stepConRef ← IO.mkRef (#[] : Array ConsoleEntry)
   let stepNetRef ← IO.mkRef (#[] : Array NetworkEntry)
+  let patience ← Patience.new req.web.settleTimeoutMs
 
   if req.platform == "ios" || req.platform == "android" || (req.platform == "mobile" && (req.iosUdid?.isSome || req.androidSerial?.isSome)) then
     match ← startNativeCapture req.platform videoPath req.iosUdid? req.androidSerial? with
@@ -255,7 +218,7 @@ def startLiveRecording (req : RecordRequest) : IO LiveRecording := do
           createdAt, startMonoMs, fps := req.fps, cursor := false, video := req.video,
           har := false, slowMo? := req.slowMo?, filmstrip := req.filmstrip,
           filmstripFrames := req.filmstripFrames, playbackRate := "1.0",
-          reducedMotion := false, cdp? := none, framesDir? := none,
+          reducedMotion := false, cdp? := none, patience, framesDir? := none,
           mockRoutes := [], offline := false, videoPath, harPath,
           nativeHandle? := some handle, steps := stepsRef,
           stepConsole := stepConRef, stepNetwork := stepNetRef, linkedFiles := req.linkedFiles
@@ -268,12 +231,12 @@ def startLiveRecording (req : RecordRequest) : IO LiveRecording := do
   let framesDir := req.outDir / "media" / "frames"
   let cdp ← CdpSession.open req.session? req.cdp? req.web.viewportWidth req.web.viewportHeight
   try
-    -- Persist the Motion/WS telemetry probe across full page navigations, then bootstrap
+    -- Persist the Motion telemetry probe across full page navigations, then bootstrap
     -- persona auth (storage state / headers / cookies / login steps) before any reset.
-    cdp.addInitScript motionAndWsProbeInitJs
+    cdp.addInitScript motionProbeInitJs
     applyWebOptions cdp { req.web with reducedMotion := req.reducedMotion || req.web.reducedMotion }
     if let some boot := req.bootstrap? then
-      applyWebBootstrap cdp req.target boot
+      applyWebBootstrap cdp patience req.target boot
     if req.offline then
       cdp.setOffline true
     if !req.mockRoutes.isEmpty then
@@ -281,10 +244,10 @@ def startLiveRecording (req : RecordRequest) : IO LiveRecording := do
     cdp.clearBuffers
     if !req.target.isEmpty then
       cdp.navigate req.target
-      waitForPageSettleCdp cdp
+      waitForRest cdp patience
     if req.motionTelemetry then
       -- Idempotent: the probe returns 'ALREADY' if `window.__flowshotTrace` exists
-      let _ ← try cdp.evalString motionAndWsProbeInitJs catch _ => pure ""
+      let _ ← try cdp.evalString motionProbeInitJs catch _ => pure ""
       pure ()
     if let some pr := validRate? then
       let _ ← cdp.setAnimationPlaybackRate pr
@@ -298,7 +261,7 @@ def startLiveRecording (req : RecordRequest) : IO LiveRecording := do
       har := req.har, slowMo? := req.slowMo?, filmstrip := req.filmstrip,
       filmstripFrames := req.filmstripFrames, playbackRate := validRate?.getD "1.0",
       reducedMotion := req.reducedMotion,
-      cdp? := some cdp, framesDir? := (if req.video then some framesDir else none),
+      cdp? := some cdp, patience, framesDir? := (if req.video then some framesDir else none),
       mockRoutes := req.mockRoutes, offline := req.offline,
       videoPath, harPath, nativeHandle? := none, steps := stepsRef,
       stepConsole := stepConRef, stepNetwork := stepNetRef, linkedFiles := req.linkedFiles
@@ -321,7 +284,7 @@ def markLiveRecording (liveRec : LiveRecording) (label : String) (action? : Opti
     for c in preCon do liveRec.stepConsole.modify (·.push c)
     for n in preNet do liveRec.stepNetwork.modify (·.push n)
     if let some act := action? then
-      performRecordActionCdp cdp act
+      performWebAction cdp liveRec.patience act
     if settleMs > 0 then
       IO.sleep settleMs.toUInt32
     let tEnd := (← IO.monoMsNow) - liveRec.startMonoMs
@@ -394,10 +357,9 @@ def stopLiveRecording (liveRec : LiveRecording) (baselineTraceDir? : Option Syst
                   frames := [{ tMs := durationMs, path := fPath }]
           let tailCon ← cdp.drainConsole true
           let tailNet ← cdp.drainNetwork true true
-          let (mSamples, wsEntries) ← harvestMotionAndWsProbeCdp cdp
           consoleEntries := consoleEntries ++ tailCon
-          networkEntries := networkEntries ++ tailNet ++ wsEntries
-          motionSamples := mSamples
+          networkEntries := networkEntries ++ tailNet
+          motionSamples ← harvestMotionProbe cdp
           -- Encode the MP4 before teardown; the pure-CDP canvas filmstrip fallback must run
           -- while the session is still connected.
           if !frames.isEmpty then

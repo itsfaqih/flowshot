@@ -48,8 +48,13 @@ structure AppDriver where
   reset : IO Unit
   snapshot : IO DriverSnapshot
   perform : Action → IO Unit
+  /-- Bring the control of an action into view. When that alone moved the page, the page as it is
+      then: what the press itself changed shows against this one. -/
+  approach : Action → IO (Option DriverSnapshot) := fun _ => pure none
   screenshot : System.FilePath → IO Unit
   close : IO Unit
+  /-- What the driver could not do in full during the run. -/
+  warnings : IO (List String) := pure []
   runPath : Option (List Action → Action → IO DriverSnapshot) := none
 
 def runCmd (cmd : String) (args : Array String) (stdinData : Option String := none) :
@@ -91,6 +96,48 @@ private def disambiguateTarget (base : String) (counts : Std.HashMap String Nat)
 -- ============================================================================
 -- 1. Web & Electron Driver over the Pure-Lean CDP Client (Zero Node, Zero CLI!)
 -- ============================================================================
+
+/-- `listControls()`: everything on the page that flowshot can press, in page order, each with the
+    `target` that names it. Exploring, recording and logging in all find and press controls through
+    this one list, so a control that was listed is the control that is pressed. Links are numbered
+    apart from the rest, because exploring opens them by address. -/
+private def listControlsJs : String :=
+  "const listControls=()=>{const scope=getActiveScope();const inScope=(el)=>!scope||scope.contains(el);const out=[];" ++
+  "const heads=[...document.querySelectorAll('h1,h2,h3,h4,h5,h6,legend')].filter(isVis);" ++
+  "const headOf=(el)=>{let t='';for(const h of heads){if(!(h.compareDocumentPosition(el)&4))break;t=normTx(h.innerText||h.textContent||'').slice(0,40)||t;}return t;};" ++
+  "const isDis=(el)=>el.hasAttribute('disabled')||el.getAttribute('aria-disabled')==='true'||!!el.disabled;" ++
+  "const bulk=new Map();" ++
+  "for(const el of document.querySelectorAll(sel)){if(!isVis(el)||excluded(el)||!inScope(el)||!unocc(el)||isDis(el))continue;" ++
+  "const tag=el.tagName.toLowerCase();const role=roleOf(el);const href=el.getAttribute('href')||'';" ++
+  "if(['separator','presentation','none','scrollbar','slider','region','tabpanel'].includes(role))continue;" ++
+  "if(el instanceof HTMLInputElement&&el.type==='radio'&&el.checked)continue;" ++
+  "if(role==='radio'&&el.getAttribute('aria-checked')==='true')continue;" ++
+  "if(role==='tab'&&el.getAttribute('aria-selected')==='true')continue;" ++
+  "if(el.getAttribute('aria-pressed')==='true'){const grp=el.closest('[role=\"group\"]');if(grp&&grp.querySelector('[aria-pressed=\"false\"]'))continue;}" ++
+  "const name=nameOf(el);" ++
+  "if(tag==='a'&&href){out.push({el,kind:el.hasAttribute('download')?'download':'navigate',role,name,href});continue;}" ++
+  "if(!name)continue;let kind='click';" ++
+  "if(isDisclose(el,role,name))kind='disclose';" ++
+  "else if(role==='button'){" ++
+  "const grp=el.closest('[role=\"region\"],section,nav,ul')||el.parentElement;" ++
+  "if(grp){const sibs=[...grp.querySelectorAll('button,[role=\"button\"]')].filter(s=>isVis(s)&&!isDisclose(s,roleOf(s),nameOf(s)));" ++
+  "if(sibs.length>=5){const cur=bulk.get(grp)||0;bulk.set(grp,cur+1);if(cur>=2)kind='bulk_click';}}}" ++
+  "out.push({el,kind,role,name,context:headOf(el)});}" ++
+  "const forms=[...document.querySelectorAll('form')];const main=document.querySelector('main');" ++
+  "const usable=(f)=>isVis(f)&&!excluded(f)&&inScope(f);" ++
+  "for(const fm of forms.some(usable)?forms.filter(usable):main&&usable(main)?[main]:[]){" ++
+  "const inputs=[...fm.querySelectorAll('input:not([type=\"hidden\"]):not([type=\"submit\"]):not([type=\"button\"]):not([type=\"radio\"]):not([disabled]),textarea:not([disabled])')].filter(isVis);" ++
+  "if(!inputs.some(i=>(i.type==='checkbox'&&!i.checked)||(i.type!=='checkbox'&&(i.required||i.type==='email'||i.type==='password')&&!(i.value||'').trim())))continue;" ++
+  "const el=[...fm.querySelectorAll('button[type=\"submit\"],button:not([type]),input[type=\"submit\"]')].find(b=>isVis(b)&&!b.disabled&&!b.hasAttribute('disabled')&&!isDisclose(b,roleOf(b),nameOf(b)));" ++
+  "if(el&&nameOf(el))out.push({el,inputs,kind:'submit_form',role:'form',name:'Fill & '+nameOf(el)});}" ++
+  -- A page that draws itself (canvas) can describe its controls to flowshot.
+  "let own=[];try{own=window.__flowshotControls?window.__flowshotControls():[];}catch(_){}" ++
+  "for(const c of own||[])if(c&&c.name&&typeof c.press==='function')out.push({run:()=>c.press(),kind:'click',role:'app',name:normTx(String(c.name))});" ++
+  "const isLink=(c)=>c.kind==='navigate'||c.kind==='download';const seen=new Map();" ++
+  "for(const c of out){const k=isLink(c)+c.role+':'+c.name;c.isLink=isLink(c);c.nth=seen.get(k)||0;seen.set(k,c.nth+1);c.target=c.role+':'+c.name+(c.nth?'#'+c.nth:'');}" ++
+  -- Controls that share a role and name are told apart by the heading above them.
+  "for(const c of out)if(seen.get(c.isLink+c.role+':'+c.name)<2)c.context='';" ++
+  "return out;};"
 
 private def sharedDomHelpersJs : String :=
   "const isVisWith=(el,allowTransparent)=>{if(!(el instanceof Element))return false;" ++
@@ -180,7 +227,8 @@ private def sharedDomHelpersJs : String :=
   "if(popups.length)return popups[popups.length-1];" ++
   "const dialogs=[...document.querySelectorAll('[role=\"dialog\"]:not([aria-modal=\"true\"])')].filter(e=>{if(!isVis(e))return false;const r=e.getBoundingClientRect();return (r.width<innerWidth*0.88||r.height<innerHeight*0.88)&&e.querySelectorAll(sel).length>0;});" ++
   "if(dialogs.length)return dialogs[dialogs.length-1];" ++
-  "return null;};"
+  "return null;};" ++
+  listControlsJs
 
 /-- Self-contained JS snippet evaluated inside the page over CDP to capture
     the current URL, title, semantic ARIA accessibility tree, and visible unoccluded interactive controls. -/
@@ -213,108 +261,74 @@ def domCollectJs : String :=
   "if(m)st.push('tog:'+m[1]);}" ++
   "if(st.length)out.states=st;" ++
   "if(kids.length)out.children=kids;return out;};" ++
-  "const els=[...document.querySelectorAll(sel)];const ctrls=[];" ++
-  "const bulkMap=new Map();" ++
-  "const heads=[...document.querySelectorAll('h1,h2,h3,h4,h5,h6,legend')].filter(isVis);" ++
-  "const headOf=(el)=>{let t='';for(const h of heads){if(!(h.compareDocumentPosition(el)&4))break;t=normTx(h.innerText||h.textContent||'').slice(0,40)||t;}return t;};" ++
-  "els.forEach((el)=>{if(!isVis(el)||excluded(el))return;if(activeScope&&!activeScope.contains(el))return;if(!unocc(el))return;" ++
-  "const dis=el.hasAttribute('disabled')||el.getAttribute('aria-disabled')==='true'||!!el.disabled;if(dis)return;" ++
-  "const tag=el.tagName.toLowerCase();const role=roleOf(el);const href=el.getAttribute('href')||'';" ++
-  "if(role==='separator'||role==='presentation'||role==='none'||role==='scrollbar'||role==='slider'||role==='region'||role==='tabpanel')return;" ++
-  "if(el instanceof HTMLInputElement&&el.type==='radio'&&el.checked)return;" ++
-  "if(role==='radio'&&el.getAttribute('aria-checked')==='true')return;" ++
-  "if(role==='tab'&&el.getAttribute('aria-selected')==='true')return;" ++
-  "if(el.getAttribute('aria-pressed')==='true'){const grp=el.closest('[role=\"group\"]');if(grp&&grp.querySelector('[aria-pressed=\"false\"]'))return;}" ++
-  "const name=nameOf(el);" ++
-  "if(tag==='a'&&href){if(el.hasAttribute('download'))return;ctrls.push({kind:'navigate',role:'link',name,href});}" ++
-  "else if(name){" ++
-  "let kind='click';" ++
-  "if(isDisclose(el,role,name)){kind='disclose';}" ++
-  "else if(role==='button'){" ++
-  "const grp=el.closest('[role=\"region\"],section,nav,ul')||el.parentElement;" ++
-  "if(grp){const sibs=[...grp.querySelectorAll('button,[role=\"button\"]')].filter(s=>isVis(s)&&!isDisclose(s,roleOf(s),nameOf(s)));" ++
-  "if(sibs.length>=5){const cur=bulkMap.get(grp)||0;bulkMap.set(grp,cur+1);if(cur>=2)kind='bulk_click';}}}" ++
-  "ctrls.push({kind,role,name,href:'',context:headOf(el)});}});" ++
-  "const forms=[...document.querySelectorAll('form')].filter(f=>isVis(f)&&!excluded(f)&&(!activeScope||activeScope.contains(f)));" ++
-  "const formScopes=forms.length?forms:(document.querySelector('main')?[document.querySelector('main')]:[]);" ++
-  "formScopes.forEach((fm)=>{" ++
-  "if(!isVis(fm)||(activeScope&&!activeScope.contains(fm)))return;" ++
-  "const inps=[...fm.querySelectorAll('input:not([type=\"hidden\"]):not([type=\"submit\"]):not([type=\"button\"]):not([type=\"radio\"]):not([disabled]),textarea:not([disabled])')].filter(isVis);" ++
-  "const needsFill=inps.some(i=>(i.type==='checkbox'&&!i.checked)||(i.type!=='checkbox'&&(i.required||i.type==='email'||i.type==='password')&&!(i.value||'').trim()));" ++
-  "if(!needsFill)return;" ++
-  "const btns=[...fm.querySelectorAll('button[type=\"submit\"],button:not([type]),input[type=\"submit\"]')].filter(b=>isVis(b)&&!b.disabled&&!b.hasAttribute('disabled')&&!isDisclose(b,roleOf(b),nameOf(b)));" ++
-  "const sub=btns[0];if(!sub)return;" ++
-  "const bName=nameOf(sub);if(!bName)return;" ++
-  "ctrls.push({kind:'submit_form',role:'form',name:'Fill & '+bName,href:''});});" ++
   "const nav=performance.getEntriesByType('navigation')[0];" ++
   "const status=(nav&&typeof nav.responseStatus==='number'&&nav.responseStatus>0)?nav.responseStatus:200;" ++
   "const root=document.body?buildTree(document.body,0):null;" ++
   "const dt=(document.documentElement.dataset&&document.documentElement.dataset.theme)||(document.body&&document.body.dataset&&document.body.dataset.theme)||'';" ++
   "const isDark=document.documentElement.classList.contains('dark')||dt.toLowerCase()==='dark';" ++
   "if(root){const rs=root.states||[];if(dt)rs.push('theme:'+dt.toLowerCase());else if(isDark)rs.push('theme:dark');if(rs.length)root.states=rs;}" ++
-  "const transparent=els.filter(el=>isTransparent(el)&&(!activeScope||activeScope.contains(el))).map(el=>roleOf(el)+':'+(nameOf(el)||'(unnamed)'));" ++
-  -- A page that draws itself (canvas) can describe its state and controls to flowshot.
+  "const transparent=[...document.querySelectorAll(sel)].filter(el=>isTransparent(el)&&(!activeScope||activeScope.contains(el))).map(el=>roleOf(el)+':'+(nameOf(el)||'(unnamed)'));" ++
+  -- A page that draws itself (canvas) can describe its state to flowshot.
   "const call=(k)=>{try{const f=window[k];return typeof f==='function'?f():null;}catch(_){return null;}};" ++
   "const own=call('__flowshotState');" ++
   "const ownKids=own===null||own===undefined?[]:[{role:'app',states:['app:'+(typeof own==='string'?own:JSON.stringify(own))]}];" ++
-  "for(const c of call('__flowshotControls')||[])if(c&&c.name&&typeof c.press==='function')ctrls.push({kind:'click',role:'app',name:normTx(String(c.name)),href:''});" ++
+  "const ctrls=listControls().filter(c=>c.kind!=='download').map(({kind,role,name,href,context,target})=>({kind,role,name,href:href||'',context:context||'',target}));" ++
   "const sc=activeScope?null:mainScroller();" ++
   "const text=(document.body?document.body.innerText:'').replace(/\\s+/g,' ').trim().slice(0,20000);" ++
   "const html=document.body?document.body.innerHTML:'';let hash=5381;for(let i=0;i<html.length;i++)hash=(hash*33^html.charCodeAt(i))|0;" ++
   "return JSON.stringify({url:location.href,title:document.title||'',status,tree:[...(root?[root]:[]),...ownKids],controls:ctrls,transparent,text,markup:String(hash),canScroll:!!sc&&sc.scrollTop<50});" ++
   "})()"
 
-/-- Stable semantic control locator: finds the exact control by `(role, name, occurrence)` at click time,
-    eliminating DOM-index ref-shift bugs after reloads or dynamic banners. Handles scroll-reveal,
-    `<select>`, `treeitem` expansion, and standard clicks. -/
-def clickByTargetJs (target : String) : String :=
-  let (base, occIdx) :=
-    match target.splitOn "#" with
-    | [b, nStr] => (b, nStr.toNat?.getD 0)
-    | _ => (target, 0)
-  let (wantRole, wantName) :=
-    match base.splitOn ":" with
-    | r :: rest => (r, String.intercalate ":" rest)
-    | [] => ("button", base)
-  let roleJson := (toJson wantRole).compress
-  let nameJson := (toJson wantName).compress
+/-- Scroll the control named `target` into view, as a press would. Answers `MOVED` when that moved it.
+    The control is remembered for the press, because what scrolling brings up can have the same name. -/
+private def approachByTargetJs (target : String) : String :=
   "(function(){" ++ sharedDomHelpersJs ++
-  "const activeScope=getActiveScope();" ++
-  s!"const wantRole={roleJson};const wantName={nameJson};const wantOcc={occIdx};" ++
-  "if(wantRole==='app'){const c=(window.__flowshotControls?window.__flowshotControls():[]).filter(c=>normTx(String(c.name))===wantName)[wantOcc];" ++
-  "if(!c)return 'ERR:not_found:app:'+wantName;c.press();return 'OK:'+location.href;}" ++
-  -- Plain links come second: `explore` opens them by URL, so its numbering counts the rest only.
-  "const els=[...document.querySelectorAll(sel)];" ++
-  "for(const links of [false,true]){let seen=0;" ++
-  "for(const el of els){if(!isVis(el)||excluded(el))continue;if(activeScope&&!activeScope.contains(el))continue;if(!unocc(el))continue;" ++
-  "const dis=el.hasAttribute('disabled')||el.getAttribute('aria-disabled')==='true'||!!el.disabled;if(dis)continue;" ++
-  "const tag=el.tagName.toLowerCase();const role=roleOf(el);const href=el.getAttribute('href')||'';" ++
-  "if(role==='separator'||role==='presentation'||role==='none'||role==='scrollbar'||role==='slider'||role==='region'||role==='tabpanel')continue;" ++
-  "if((tag==='a'&&!!href)!==links)continue;" ++
-  "if(el instanceof HTMLInputElement&&el.type==='radio'&&el.checked)continue;" ++
-  "if(role==='radio'&&el.getAttribute('aria-checked')==='true')continue;" ++
-  "if(role==='tab'&&el.getAttribute('aria-selected')==='true')continue;" ++
-  "if(el.getAttribute('aria-pressed')==='true'){const grp=el.closest('[role=\"group\"]');if(grp&&grp.querySelector('[aria-pressed=\"false\"]'))continue;}" ++
-  "const name=nameOf(el);" ++
-  "if(role===wantRole&&name===wantName){if(seen===wantOcc){" ++
-  "const u0=location.href;" ++
+  s!"const want={(toJson target).compress};const c=listControls().find(c=>!c.isLink&&c.target===want);" ++
+  "if(!c||!c.el)return 'STAYED';const top=c.el.getBoundingClientRect().top;" ++
+  "c.el.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});window.__flowshotAim=c;" ++
+  "return Math.abs(c.el.getBoundingClientRect().top-top)>1?'MOVED':'STAYED';" ++
+  "})()"
+
+/-- Find the control named `target` in `listControls()` and press it: a form is filled first, a
+    `<select>` takes its next option, and a tree item folds or unfolds. Answers `OK:<url>` or `ERR:…`. -/
+private def pressByTargetJs (target : String) (seedValuesJson : String := "{}") : String :=
+  "(function(){" ++ sharedDomHelpersJs ++
+  s!"const want={(toJson target).compress}.replace(/#0$/,'');const seedVals={seedValuesJson};" ++
+  "const aim=window.__flowshotAim;window.__flowshotAim=undefined;const all=listControls();" ++
+  "const c=(aim&&aim.target===want&&aim.el.isConnected&&isVis(aim.el)?aim:null)||all.find(c=>!c.isLink&&c.target===want)||all.find(c=>c.isLink&&c.target===want);" ++
+  "if(!c)return 'ERR:not_found:'+want;" ++
+  "const u0=location.href;if(c.run){c.run();return 'OK:'+u0;}" ++
+  "const {el,role}=c;" ++
+  "const setVal=(i,val)=>{const proto=i.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;" ++
+  "Object.getOwnPropertyDescriptor(proto,'value').set.call(i,val);" ++
+  "i.dispatchEvent(new Event('input',{bubbles:true}));i.dispatchEvent(new Event('change',{bubbles:true}));};" ++
+  "for(const i of c.inputs||[]){" ++
+  "if(i.type==='checkbox'){if(!i.checked)i.click();continue;}" ++
+  "if((i.value||'').trim())continue;" ++
+  "const nm=(i.name||i.id||i.type||'').toLowerCase();" ++
+  "const lbl=(nameOf(i)||i.placeholder||'').toLowerCase();" ++
+  "let v=seedVals[i.name]||seedVals[i.id]||seedVals[i.type]||'';" ++
+  "if(!v){if(i.type==='email'||nm.includes('email')||lbl.includes('email'))v='qa@example.test';" ++
+  "else if(i.type==='password'||nm.includes('pass'))v='FlowshotQA!2026';" ++
+  "else if(i.type==='number')v='42';" ++
+  "else if(i.type==='url')v='https://example.test';" ++
+  "else v='QA Learner';}" ++
+  "setVal(i,v);}" ++
   "try{el.scrollIntoView({block:'center',inline:'nearest'});}catch(_){}" ++
-  "if(tag==='select'&&el.options&&el.options.length>1){" ++
+  "if(el.tagName==='SELECT'&&el.options.length>1){" ++
   "el.selectedIndex=(el.selectedIndex+1)%el.options.length;" ++
   "el.dispatchEvent(new Event('input',{bubbles:true}));" ++
   "el.dispatchEvent(new Event('change',{bubbles:true}));" ++
   "return 'OK:'+u0;}" ++
-  "try{el.focus({preventScroll:true});}catch(_){}" ++
+  "if(!c.inputs)try{el.focus({preventScroll:true});}catch(_){}" ++
   "if(role==='treeitem'&&el.hasAttribute('aria-expanded')){" ++
   "const before=el.getAttribute('aria-expanded');" ++
-  "const tog=el.querySelector('button,[data-toggle]');" ++
-  "press(tog||el);" ++
-  "if(el.getAttribute('aria-expanded')===before){el.dispatchEvent(new KeyboardEvent('keydown',{key:before==='true'?'ArrowLeft':'ArrowRight',bubbles:true}));}" ++
+  "press(el.querySelector('button,[data-toggle]')||el);" ++
+  "if(el.getAttribute('aria-expanded')===before)el.dispatchEvent(new KeyboardEvent('keydown',{key:before==='true'?'ArrowLeft':'ArrowRight',bubbles:true}));" ++
   "return 'OK:'+u0;}" ++
   -- A recording follows the page it shows, so the link opens there and not in another tab.
-  "if(links)el.removeAttribute('target');" ++
-  "press(el);return 'OK:'+u0;}seen++;}}}" ++
-  "return 'ERR:not_found:' + wantRole + ':' + wantName + '#' + wantOcc;" ++
+  "if(c.isLink)el.removeAttribute('target');" ++
+  "press(el);return 'OK:'+u0;" ++
   "})()"
 
 /-- Scroll the page to its end in steps, so lazy lists load and scroll-revealed parts appear, then
@@ -342,56 +356,6 @@ private def fillByLabelJs (label value : String) : String :=
   "el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));" ++
   "return 'OK:'+location.href;})()"
 
-/-- Safely fill visible empty required inputs and consent checkboxes in a form and submit it
-    using React-compatible value setters + synthetic input/change events. -/
-def submitFormByTargetJs (target : String) (seedValuesJson : String := "{}") : String :=
-  let (base, occIdx) :=
-    match target.splitOn "#" with
-    | [b, nStr] => (b, nStr.toNat?.getD 0)
-    | _ => (target, 0)
-  let rawName :=
-    match base.splitOn ":" with
-    | _ :: rest => String.intercalate ":" rest
-    | [] => base
-  let wantBtn :=
-    if rawName.startsWith "Fill & " then (rawName.drop 7).toString else rawName
-  let btnJson := (toJson wantBtn).compress
-  "(function(){" ++ sharedDomHelpersJs ++
-  "const activeScope=getActiveScope();" ++
-  s!"const wantBtn={btnJson};const wantOcc={occIdx};const seedVals={seedValuesJson};" ++
-  "const setVal=(el,val)=>{try{const proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;" ++
-  "const d=Object.getOwnPropertyDescriptor(proto,'value');if(d&&d.set)d.set.call(el,val);else el.value=val;}catch(_){el.value=val;}" ++
-  "el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));};" ++
-  "const forms=[...document.querySelectorAll('form')].filter(f=>isVis(f)&&!excluded(f)&&(!activeScope||activeScope.contains(f)));" ++
-  "const scopes=forms.length?forms:(document.querySelector('main')?[document.querySelector('main')]:[]);" ++
-  "let seen=0;" ++
-  "for(const fm of scopes){" ++
-  "if(!isVis(fm)||(activeScope&&!activeScope.contains(fm)))continue;" ++
-  "const inps=[...fm.querySelectorAll('input:not([type=\"hidden\"]):not([type=\"submit\"]):not([type=\"button\"]):not([type=\"radio\"]):not([disabled]),textarea:not([disabled])')].filter(isVis);" ++
-  "const needsFill=inps.some(i=>(i.type==='checkbox'&&!i.checked)||(i.type!=='checkbox'&&(i.required||i.type==='email'||i.type==='password')&&!(i.value||'').trim()));" ++
-  "if(!needsFill)continue;" ++
-  "const btns=[...fm.querySelectorAll('button[type=\"submit\"],button:not([type]),input[type=\"submit\"]')].filter(b=>isVis(b)&&!b.disabled&&!b.hasAttribute('disabled')&&!isDisclose(b,roleOf(b),nameOf(b)));" ++
-  "const sub=btns[0];if(!sub||nameOf(sub)!==wantBtn)continue;" ++
-  "if(seen!==wantOcc){seen++;continue;}" ++
-  "const u0=location.href;" ++
-  "for(const i of inps){" ++
-  "if(i.type==='checkbox'){if(!i.checked)i.click();continue;}" ++
-  "if((i.value||'').trim())continue;" ++
-  "const nm=(i.name||i.id||i.type||'').toLowerCase();" ++
-  "const lbl=(nameOf(i)||i.placeholder||'').toLowerCase();" ++
-  "const fromSeed=seedVals[i.name]||seedVals[i.id]||seedVals[i.type];" ++
-  "let v=fromSeed||'';" ++
-  "if(!v){if(i.type==='email'||nm.includes('email')||lbl.includes('email'))v='qa@example.test';" ++
-  "else if(i.type==='password'||nm.includes('pass'))v='FlowshotQA!2026';" ++
-  "else if(i.type==='number')v='42';" ++
-  "else if(i.type==='url')v='https://example.test';" ++
-  "else v='QA Learner';}" ++
-  "setVal(i,v);}" ++
-  "try{sub.scrollIntoView({block:'center',inline:'nearest'});}catch(_){}" ++
-  "press(sub);return 'OK:'+u0;}" ++
-  "return 'ERR:form_not_found:' + wantBtn + '#' + wantOcc;" ++
-  "})()"
-
 /-- Check whether the current page has settled past SPA loading skeletons, chunk fetches, `aria-busy`,
     and entrance animations. `anim` counts finite animations ending within 5 s that change whether a
     control can be seen or hit; `vis` and `hid` count the controls that are shown and the ones only
@@ -418,13 +382,13 @@ private def pageSettleProbeJs : String :=
   "return JSON.stringify({ready,busy,blank,anim,vis,hid,a,btn,res,url:location.href,title:document.title||'',len:tx.length});" ++
   "})()"
 
--- The sockets are wrapped in a `Proxy`, so that an app still reads `WebSocket.OPEN` and `instanceof`.
-/-- Inject non-intrusive Motion (WAAPI/CSS animations, CLS, LoAF) + WebSocket/SSE telemetry probe. -/
-def motionAndWsProbeInitJs : String :=
+/-- Inject non-intrusive Motion (WAAPI/CSS animations, CLS, LoAF) telemetry probe. Sockets are
+    followed through the browser (`Network.webSocket…`), so the page keeps its own. -/
+def motionProbeInitJs : String :=
   "(function(){" ++
   "if(window.__flowshotTrace)return 'ALREADY';" ++
   "const t0=performance.now();" ++
-  "const st={t0,motion:[],ws:[]};" ++
+  "const st={t0,motion:[]};" ++
   "const relMs=()=>Math.max(0,Math.round(performance.now()-t0));" ++
   "const layoutProps=new Set(['width','height','top','left','right','bottom','margin','margin-top','margin-left','margin-right','margin-bottom','padding','padding-top','padding-left','padding-right','padding-bottom','border-width','font-size','line-height','grid-template-columns','grid-template-rows']);" ++
   "const descEl=(el)=>{if(!el||!(el instanceof Element))return '';const id=el.id?'#'+el.id:'';const cls=typeof el.className==='string'&&el.className.trim()?'.'+el.className.trim().split(/\\s+/).slice(0,2).join('.'):'';return (el.tagName.toLowerCase()+id+cls).slice(0,80);};" ++
@@ -433,19 +397,17 @@ def motionAndWsProbeInitJs : String :=
   "const parseDurMs=(el)=>{try{const raw=(getComputedStyle(el).transitionDuration||'0s').split(',')[0].trim();if(raw.endsWith('ms'))return Math.round(parseFloat(raw)||0);if(raw.endsWith('s'))return Math.round((parseFloat(raw)||0)*1000);}catch(_){}return 0;};" ++
   "document.addEventListener('transitionstart',(ev)=>{const prop=(ev.propertyName||'').toLowerCase();const dur=parseDurMs(ev.target);st.motion.push({tMs:relMs(),kind:'transition',target:descEl(ev.target),property:prop,durationMs:dur,value:prop,layoutThrashing:layoutProps.has(prop)});},true);" ++
   "document.addEventListener('animationstart',(ev)=>{st.motion.push({tMs:relMs(),kind:'animation',target:descEl(ev.target),property:ev.animationName||'css-animation',durationMs:0,value:ev.animationName||'',layoutThrashing:false});},true);" ++
-  "try{const OrigWS=window.WebSocket;if(OrigWS){window.WebSocket=new Proxy(OrigWS,{construct(T,args,nt){const ws=Reflect.construct(T,args,nt);const rec={tStartMs:relMs(),url:String(args[0]),resourceType:'websocket',frames:[]};st.ws.push(rec);const origSend=ws.send.bind(ws);ws.send=function(d){try{rec.frames.push('>> '+String(d).slice(0,200));}catch(_){}return origSend(d);};ws.addEventListener('message',(m)=>{try{rec.frames.push('<< '+String(m.data).slice(0,200));}catch(_){}});return ws;}});}}catch(_){}" ++
-  "try{const OrigES=window.EventSource;if(OrigES){window.EventSource=new Proxy(OrigES,{construct(T,args,nt){const es=Reflect.construct(T,args,nt);const rec={tStartMs:relMs(),url:String(args[0]),resourceType:'eventsource',frames:[]};st.ws.push(rec);es.addEventListener('message',(m)=>{try{rec.frames.push('<< '+String(m.data).slice(0,200));}catch(_){}});return es;}});}}catch(_){}" ++
   "window.__flowshotTrace=st;return 'OK';" ++
   "})()"
 
-/-- Harvest collected Motion/WAAPI/CLS/LoAF samples and WS/SSE frame logs from the page. -/
-def motionAndWsProbeHarvestJs : String :=
+/-- Harvest collected Motion/WAAPI/CLS/LoAF samples from the page. -/
+def motionProbeHarvestJs : String :=
   "(function(){" ++
-  "const st=window.__flowshotTrace||{t0:0,motion:[],ws:[]};" ++
+  "const st=window.__flowshotTrace||{t0:0,motion:[]};" ++
   "const relMs=()=>Math.max(0,Math.round(performance.now()-(st.t0||0)));" ++
   "const layoutProps=new Set(['width','height','top','left','right','bottom','margin','margin-top','margin-left','margin-right','margin-bottom','padding','padding-top','padding-left','padding-right','padding-bottom','border-width','font-size','line-height','grid-template-columns','grid-template-rows']);" ++
   "try{if(document.getAnimations){for(const a of document.getAnimations()){const eff=a.effect;const timing=eff&&eff.getTiming?eff.getTiming():{};const dur=typeof timing.duration==='number'&&isFinite(timing.duration)?Math.round(timing.duration):0;const kf=eff&&eff.getKeyframes?eff.getKeyframes():[];const props=new Set();for(const f of kf){for(const k of Object.keys(f)){if(k!=='offset'&&k!=='easing'&&k!=='composite'&&k!=='computedOffset')props.add(k);}}const pStr=[...props].join(',')||(a.animationName||'waapi');const thrash=[...props].some(p=>layoutProps.has(p.replace(/[A-Z]/g,m=>'-'+m.toLowerCase())));const tgt=(eff&&eff.target&&eff.target.tagName)?eff.target.tagName.toLowerCase():'element';st.motion.push({tMs:relMs(),kind:'animation',target:tgt,property:pStr,durationMs:dur,value:a.playState||'running',layoutThrashing:thrash});}}}catch(_){}" ++
-  "return JSON.stringify({motion:st.motion,ws:st.ws});" ++
+  "return JSON.stringify({motion:st.motion});" ++
   "})()"
 
 def parseEvalJsonOutput (raw : String) : Except String Json := do
@@ -472,63 +434,85 @@ private def probeBool (j : Json) (k : String) : Bool :=
 private def probeStr (j : Json) (k : String) : String :=
   (j.getObjVal? k).bind Json.getStr? |>.toOption |>.getD ""
 
-/-- Ticks of 160 ms that `waitForSettle` allows a page that still loads, shows a skeleton, or has
-    nothing on it yet: about 10 s. -/
-def defaultSlowTicks : Nat := 62
+/-- What can keep a page from being at rest. -/
+inductive Unrest where
+  /-- The document still loads, shows a loading mark, or has nothing on it. -/
+  | loading
+  /-- A request is open: its answer may change the page or open another one. -/
+  | request
+  /-- An entrance animation runs that changes whether a control can be seen or hit. -/
+  | animating
+  /-- Every control is still transparent, as when a script timer fades them in. -/
+  | hidden
+  /-- The page changed since the last look. -/
+  | changing
+  deriving BEq, Hashable, Repr
 
-/-- Wait for SPA hydration, lazy route chunks, and loading skeletons to settle by watching the
-    in-page settle probe until its UI signature is stable. `slowTicks` is the extra budget for a
-    page that still loads or is blank; once a page used it up, later waits get a short one, so a
-    page that never settles costs it once. With `quick`, one unchanged probe is enough. -/
-def waitForSettle (cdp : CdpSession) (slowTicks : IO.Ref Nat) (maxTicks : Nat := 14)
-    (quick : Bool := false) : IO Unit := do
-  let mut prevSig := ""
-  let mut stableTicks : Nat := 0
-  let mut animTicks : Nat := 36
-  let mut hiddenTicks : Nat := 18
-  let mut slowLeft : Nat ← slowTicks.get
-  let mut ticks : Nat := 0
-  while ticks < maxTicks do
-    let mut waiting := false
-    let j? ← try some <$> evalProbeJson cdp pageSettleProbeJs catch _ => pure none
-    if let some j := j? then
-      let aCnt := probeNat j "a"
-      let btnCnt := probeNat j "btn"
-      let resCnt := probeNat j "res"
-      let len := probeNat j "len"
-      let vis := probeNat j "vis"
-      let sig := s!"{probeStr j "url"}:{resCnt}:{aCnt}:{btnCnt}:{vis}:{len}:{probeStr j "title"}"
-      -- Entrance animations get their own bounded budget (about 6 s), and so do a page whose every
-      -- control is still transparent (about 3 s, for fades driven by script timers).
-      if (probeBool j "blank" || probeBool j "busy" || !probeBool j "ready") && slowLeft > 0 then
-        waiting := true
-        slowLeft := slowLeft - 1
-        if slowLeft == 0 then slowTicks.modify (min 12)
-      else if probeNat j "anim" > 0 && animTicks > 0 then
-        waiting := true
-        animTicks := animTicks - 1
-      else if vis == 0 && probeNat j "hid" > 0 && hiddenTicks > 0 then
-        waiting := true
-        hiddenTicks := hiddenTicks - 1
-      -- A press can ask the server and then leave the page: until the answer and the next page
-      -- are there, the old page is still shown. A request that never ends uses the budget up once.
-      else if slowLeft > 0 && (← cdp.inflightRequests) > 0 then
-        waiting := true
-        slowLeft := slowLeft - 1
-        if slowLeft == 0 then slowTicks.modify (min 12)
-      let needTicks : Nat := if quick then 1 else if btnCnt == 0 && len < 140 then 4 else 3
-      if !waiting && sig == prevSig then
-        stableTicks := stableTicks + 1
-        if stableTicks >= needTicks then break
-      else
-        stableTicks := 0
-        prevSig := sig
-    if !waiting then ticks := ticks + 1
-    IO.sleep 160
+/-- What keeps the page busy, and the address of the page or of the request. -/
+abbrev Wait := Unrest × String
 
-/-- `waitForSettle` with its own slow-page budget, for one-off waits. -/
-def waitForPageSettleCdp (cdp : CdpSession) (maxTicks : Nat := 14) : IO Unit := do
-  waitForSettle cdp (← IO.mkRef defaultSlowTicks) maxTicks
+/-- How long flowshot waits for a page to come to rest. Some things never end, like a long poll or a
+    drawing that always moves: `endless` keeps those that used up their time once, for the address
+    they were seen at, so they cost it only once and other pages still get theirs. -/
+structure Patience where
+  timeoutMs : Nat := 10000
+  endless : IO.Ref (Array Wait)
+
+def Patience.new (timeoutMs : Nat := 10000) : IO Patience := do
+  pure { timeoutMs, endless := ← IO.mkRef #[] }
+
+/-- The longest wait for one thing; much less once it proved endless. -/
+private def Patience.limitMs (p : Patience) (what : Unrest) (endless : Bool) : Nat :=
+  let full := match what with
+    | .loading | .request => p.timeoutMs
+    | .animating => 6000
+    | .hidden => 3000
+    | .changing => 2200
+  if !endless then full else if what == .request then 0 else full / 5
+
+/-- What was not waited for to its end, and so may be missing from the map. -/
+def Patience.warnings (p : Patience) : IO (List String) := do
+  let longer := "--settle-timeout (settleTimeoutMs) waits longer"
+  pure <| (← p.endless.get).toList.filterMap fun
+    | (.loading, url) => some s!"{url} was still loading after {p.timeoutMs} ms and was looked at as it was; {longer}"
+    | (.request, url) => some s!"{url} gave no answer within {p.timeoutMs} ms, so it is no longer waited for; {longer}"
+    | _ => none
+
+/-- Everything that keeps the page busy, and what the page looks like now. -/
+private def lookForUnrest (cdp : CdpSession) (before : String) : IO (List Wait × String) := do
+  -- While one document takes over from another there is none to ask
+  let j? ← try some <$> evalProbeJson cdp pageSettleProbeJs catch _ => pure none
+  let some j := j? | return ([(.loading, "the next page")], "")
+  let page := ((probeStr j "url").splitOn "?").headD ""
+  let look := String.intercalate ":" <|
+    [probeStr j "url", probeStr j "title"] ++ ["res", "a", "btn", "vis", "len"].map (toString <| probeNat j ·)
+  let waits :=
+    (if probeBool j "blank" || probeBool j "busy" || !probeBool j "ready" then [(.loading, page)] else []) ++
+    (← cdp.openRequests).map (.request, ·) ++
+    (if probeNat j "anim" > 0 then [(.animating, page)] else []) ++
+    (if probeNat j "vis" == 0 && probeNat j "hid" > 0 then [(.hidden, page)] else []) ++
+    (if look != before then [(.changing, page)] else [])
+  pure (waits, look)
+
+/-- Wait until nothing has kept the page busy for `quietMs`. Each thing has its own limit, so a page
+    that never rests is looked at as it is. -/
+def waitForRest (cdp : CdpSession) (patience : Patience) (quietMs : Nat := 480) : IO Unit := do
+  let tickMs : Nat := 160
+  let mut waited : Std.HashMap Wait Nat := {}
+  let mut look := ""
+  let mut calmMs : Nat := 0
+  while calmMs < quietMs do
+    let (waits, now) ← lookForUnrest cdp look
+    look := now
+    let endless ← patience.endless.get
+    let waiting := waits.filter fun w => waited.getD w 0 < patience.limitMs w.1 (endless.contains w)
+    for w in waiting do
+      let ms := waited.getD w 0 + tickMs
+      waited := waited.insert w ms
+      if ms ≥ patience.limitMs w.1 false then
+        patience.endless.modify (·.push w)
+    calmMs := if waiting.isEmpty then calmMs + tickMs else 0
+    if calmMs < quietMs then IO.sleep tickMs.toUInt32
 
 /-- Evaluate a click or submit script that answers `OK:<url>` or `ERR:<reason>`, retrying for about
     3 s while it answers `ERR`, because a control found at discovery can render or fade in later on
@@ -560,41 +544,67 @@ def fillByTarget (cdp : CdpSession) (target value : String) : IO Unit := do
       IO.sleep 250
     cdp.fillSelector target value
 
-/-- Click a control given as `role:name` or as a CSS selector, retrying while it is not there. -/
-def clickByTarget (cdp : CdpSession) (target : String) : IO Unit := do
-  if isSemanticTarget target then
-    let out ← evalActionWithRetry cdp (clickByTargetJs target)
-    if out.startsWith "ERR:" then
-      throw (IO.userError s!"click failed for {target}: {out.trimAscii}")
-  else
-    for _ in [0:12] do
-      if (← try cdp.clickSelector target; pure true catch _ => pure false) then return ()
-      IO.sleep 250
-    cdp.clickSelector target
+/-- Press a control that `listControls()` names, retrying while it is not there. -/
+private def pressByTarget (cdp : CdpSession) (what target : String) (seedValuesJson : String := "{}") : IO Unit := do
+  let out ← evalActionWithRetry cdp (pressByTargetJs target seedValuesJson)
+  if out.startsWith "ERR:" then
+    throw (IO.userError s!"{what} failed for {target}: {out.trimAscii}")
 
-/-- Harvest motion samples and WS/SSE frame logs from the in-page `__flowshotTrace` probe. -/
-def harvestMotionAndWsProbeCdp (cdp : CdpSession) : IO (List MotionSample × List NetworkEntry) := do
-  let j? ← try some <$> evalProbeJson cdp motionAndWsProbeHarvestJs catch _ => pure none
-  match j? with
-  | none => pure ([], [])
-  | some j =>
-      let motion : List MotionSample := match (j.getObjVal? "motion").bind Json.getArr? with
-        | .ok arr => arr.toList.filterMap fun item => (fromJson? item).toOption
-        | .error _ => []
-      let wsEntries : List NetworkEntry := match (j.getObjVal? "ws").bind Json.getArr? with
-        | .ok arr => arr.toList.filterMap fun item =>
-            let url := (item.getObjVal? "url").bind Json.getStr? |>.toOption |>.getD ""
-            if url.isEmpty then none
-            else
-              let tStart := (item.getObjVal? "tStartMs").bind Json.getNat? |>.toOption |>.getD 0
-              let rtype := (item.getObjVal? "resourceType").bind Json.getStr? |>.toOption |>.getD "websocket"
-              let frames := match (item.getObjVal? "frames").bind Json.getArr? with
-                | .ok fa => fa.toList.filterMap (fun v => v.getStr?.toOption)
-                | .error _ => []
-              some { tStartMs := tStart, tEndMs := tStart, durationMs := 0, method := "WS", url,
-                     status := 101, resourceType := rtype, wsFrames := frames }
-        | .error _ => []
-      pure (motion, wsEntries)
+/-- Do one action in the page and wait until the page is at rest again. Exploring, recording and
+    logging in all act through this, so a step means the same in each. -/
+def performWebAction (cdp : CdpSession) (patience : Patience) (act : Action)
+    (seedValuesJson : String := "{}") : IO Unit := do
+  let rest (quietMs : Nat := 160) : IO Unit := do
+    -- Let the press start what it starts, like a request sent from a timer
+    IO.sleep 120
+    waitForRest cdp patience quietMs
+  match act.kind with
+  | "mark" => pure ()
+  | "wait" =>
+      IO.sleep ((act.target.toNat?.orElse fun _ => act.value.bind String.toNat?).getD 300).toUInt32
+  | "offline" => cdp.setOffline true
+  | "online" => cdp.setOffline false
+  | "navigate" =>
+      cdp.navigate act.target
+      waitForRest cdp patience
+  | "reload" =>
+      -- Offline, the page comes back only when a service worker answers for it
+      let _ ← cdp.call "Page.reload"
+      rest 480
+      if (← cdp.evalString "location.href").startsWith "chrome-error:" then
+        throw (IO.userError "the page did not load again (offline without a service worker, or the server is gone)")
+  | "press" => cdp.pressKey act.target; rest
+  | "fill" => fillByTarget cdp act.target (act.value.getD ""); rest
+  | "hover" => cdp.hoverSelector act.target; rest
+  | "scroll" =>
+      cdp.scroll (if act.target.isEmpty then "down" else act.target) ((act.value.bind String.toNat?).getD 400)
+      rest
+  | "scroll_reveal" =>
+      let _ ← cdp.evalString scrollRevealJs
+      rest
+  | "submit_form" =>
+      -- Written steps name the button; the map names the form `Fill & <button>`
+      let name := String.intercalate ":" ((act.target.splitOn ":").drop 1)
+      let name := if name.isEmpty then act.target else name
+      pressByTarget cdp "submit_form" (if name.startsWith "Fill & " then "form:" ++ name else "form:Fill & " ++ name)
+        seedValuesJson
+      rest
+  | _ =>
+      if act.target.startsWith (act.role ++ ":" ++ act.name) || isSemanticTarget act.target then
+        pressByTarget cdp "click" act.target
+      else
+        for _ in [0:12] do
+          if (← try cdp.clickSelector act.target; pure true catch _ => pure false) then return ← rest
+          IO.sleep 250
+        cdp.clickSelector act.target
+      rest
+
+/-- Harvest motion samples from the in-page `__flowshotTrace` probe. -/
+def harvestMotionProbe (cdp : CdpSession) : IO (List MotionSample) := do
+  let j ← try evalProbeJson cdp motionProbeHarvestJs catch _ => pure Json.null
+  match (j.getObjVal? "motion").bind Json.getArr? with
+  | .ok arr => pure (arr.toList.filterMap fun item => (fromJson? item).toOption)
+  | .error _ => pure []
 
 /-- IndexedDB helpers. A copy is made inside the browser with structured clones, so blobs and
     crypto keys survive; `shadow` is the name a database's baseline copy is kept under. -/
@@ -743,7 +753,7 @@ private def checkLogin (cdp : CdpSession) (boot : WebBootstrapConfig) : IO Unit 
     IO.sleep 250
   throw (IO.userError s!"login did not work: {if problem.isEmpty then "the page did not answer" else problem}")
 
-def applyWebBootstrap (cdp : CdpSession) (startTarget : String)
+def applyWebBootstrap (cdp : CdpSession) (patience : Patience) (startTarget : String)
     (boot : WebBootstrapConfig) : IO Unit := do
   if let some stPath := boot.storageStatePath? then
     cdp.loadStorageState stPath
@@ -752,27 +762,9 @@ def applyWebBootstrap (cdp : CdpSession) (startTarget : String)
   for (name, value) in boot.cookies do
     cdp.setCookie name value startTarget
   if !boot.loginSteps.isEmpty then
-    cdp.navigate (boot.loginTarget?.getD startTarget)
-    waitForPageSettleCdp cdp
+    performWebAction cdp patience { kind := "navigate", role := "link", name := "", target := boot.loginTarget?.getD startTarget }
     for step in boot.loginSteps do
-      if step.kind == "navigate" then
-        cdp.navigate step.target
-        waitForPageSettleCdp cdp
-      else if step.kind == "fill" then
-        fillByTarget cdp step.target (step.value.getD "")
-      else if step.kind == "press" then
-        cdp.pressKey step.target
-        IO.sleep 80
-      else if step.kind == "wait" then
-        IO.sleep (step.target.toNat?.getD 300).toUInt32
-      else if step.kind == "submit_form" then
-        let out ← evalActionWithRetry cdp (submitFormByTargetJs step.target "{}")
-        if out.startsWith "ERR:" then
-          throw (IO.userError s!"login submit_form failed for {step.target}: {out.trimAscii}")
-        waitForPageSettleCdp cdp 8
-      else
-        clickByTarget cdp step.target
-        waitForPageSettleCdp cdp 4
+      performWebAction cdp patience step
     checkLogin cdp boot
 
 /-- Apply the person's web settings to a fresh session, before the first page is opened. -/
@@ -802,24 +794,17 @@ def createCdpWebDriver (startTarget : String) (platform : String := "web")
   let startHost := ((startOriginStr.splitOn "://").getLast?.getD "" |>.splitOn ":").headD ""
   -- Storage and cookies as they were before the application first ran: (ls, ss, IndexedDB, cookies)
   let baselineRef ← IO.mkRef (none : Option (String × String × String × Array Json))
-  let slowTicks ← IO.mkRef (max 1 (opts.settleTimeoutMs / 160))
+  let patience ← Patience.new opts.settleTimeoutMs
   let seedFormJson : String := (seedForm?.getD (Json.mkObj [])).compress
   let cdp ← CdpSession.open sessionName? cdpUrl? opts.viewportWidth opts.viewportHeight
-  let settle (maxTicks : Nat := 14) (quick : Bool := false) : IO Unit :=
-    waitForSettle cdp slowTicks maxTicks quick
   try
     -- Persist the Motion/WS telemetry probe across full page navigations
-    cdp.addInitScript motionAndWsProbeInitJs
+    cdp.addInitScript motionProbeInitJs
     applyWebOptions cdp opts
-    applyWebBootstrap cdp startTarget (bootstrap?.getD {})
+    applyWebBootstrap cdp patience startTarget (bootstrap?.getD {})
   catch e =>
     try cdp.close catch _ => pure ()
     throw e
-
-  let ensureProbe : IO Unit := do
-    -- Idempotent: the probe returns 'ALREADY' if `window.__flowshotTrace` exists
-    let _ ← try cdp.evalString motionAndWsProbeInitJs catch _ => pure ""
-    pure ()
 
   -- Storage is captured and restored on an empty page of the start origin, so the application never
   -- runs with half-restored data and holds no database open. Other schemes use the start page.
@@ -830,7 +815,7 @@ def createCdpWebDriver (startTarget : String) (platform : String := "web")
     let onBlank ← openStoragePage
     if !onBlank then
       cdp.navigate startTarget
-      settle
+      waitForRest cdp patience
     match ← baselineRef.get with
     | none =>
         let cookies ← try cdp.allCookies catch _ => pure #[]
@@ -840,10 +825,11 @@ def createCdpWebDriver (startTarget : String) (platform : String := "web")
     | some (ls, ss, idbs, cookies) =>
         let _ ← cdp.evalString (restoreOriginStorageJs startOriginStr ls ss idbs)
         try cdp.restoreCookies cookies startHost catch _ => pure ()
+        -- A browser the person works in keeps its service workers
+        if cdp.ownsBrowser then cdp.clearOfflineCopies startOriginStr
     cdp.clearBuffers
     cdp.navigate startTarget
-    settle
-    ensureProbe
+    waitForRest cdp patience
 
   let snapshot : IO DriverSnapshot := do
     let j ← evalProbeJson cdp domCollectJs
@@ -863,11 +849,6 @@ def createCdpWebDriver (startTarget : String) (platform : String := "web")
       | .error _ => []
     let curCanon := canonicalNavHref curUrl curUrl
     let mut actions : Array Action := #[]
-    let mut counts : Std.HashMap String Nat := {}
-    let mut totals : Std.HashMap String Nat := {}
-    if let .ok (.arr ctrls) := j.getObjVal? "controls" then
-      for c in ctrls do
-        totals := totals.alter (probeStr c "role" ++ ":" ++ probeStr c "name") fun n? => some (n?.getD 0 + 1)
     let mut queryGroupCounts : Std.HashMap String Nat := {}
     if let .ok (.arr ctrls) := j.getObjVal? "controls" then
       for c in ctrls do
@@ -892,27 +873,21 @@ def createCdpWebDriver (startTarget : String) (platform : String := "web")
                     let lbl := if name.isEmpty then parsed.pathname else name
                     actions := actions.push { kind := "navigate", role := "link", name := lbl, target := navHref }
         else if !name.isEmpty then
-          let (tgt, c') := disambiguateTarget (role ++ ":" ++ name) counts
-          counts := c'
-          let actKind :=
-            if kind == "disclose" || kind == "submit_form" || kind == "bulk_click" then kind
-            else "click"
-          -- Controls that share a role and name are told apart by the heading above them
           let heading := probeStr c "context"
-          let context := if totals.getD (role ++ ":" ++ name) 0 > 1 && !heading.isEmpty then some heading else none
-          actions := actions.push { kind := actKind, role, name, target := tgt, context }
+          let context := if heading.isEmpty then none else some heading
+          actions := actions.push { kind, role, name, target := probeStr c "target", context }
     if probeBool j "canScroll" then
       actions := actions.push { kind := "scroll_reveal", role := "page", name := "Scroll down the page", target := "page" }
     let consoleEntries ← cdp.drainConsole true
     let networkEntries ← cdp.drainNetwork true false
-    let (motionSamples, wsEntries) ← harvestMotionAndWsProbeCdp cdp
+    let motionSamples ← harvestMotionProbe cdp
     let errLines := consoleEntries.filterMap fun c =>
       let lv := c.level.toLower
       if lv == "pageerror" then some c.text else none
     pure {
       location, url := curUrl, title := if title.isEmpty then location else title,
       tree, actions := actions.toList, errors := errLines,
-      consoleEntries, networkEntries := networkEntries ++ wsEntries, motionSamples, httpStatus,
+      consoleEntries, networkEntries, motionSamples, httpStatus,
       transparentControls := match (j.getObjVal? "transparent").bind Json.getArr? with
         | .ok arr => arr.toList.filterMap (·.getStr?.toOption)
         | .error _ => []
@@ -920,47 +895,16 @@ def createCdpWebDriver (startTarget : String) (platform : String := "web")
       markup := probeStr j "markup"
     }
 
-  let settleAfterClick : IO Unit := do
-    IO.sleep 120
-    settle 12 true
-    ensureProbe
+  let perform (action : Action) : IO Unit :=
+    performWebAction cdp patience action seedFormJson
 
-  let perform (action : Action) : IO Unit := do
-    if action.kind == "navigate" then
-      cdp.navigate action.target
-      settle
-      ensureProbe
-    else if action.kind == "wait" then
-      let ms := action.target.toNat?.getD (action.value.bind String.toNat? |>.getD 250)
-      IO.sleep ms.toUInt32
-    else if action.kind == "press" then
-      cdp.pressKey action.target
-      IO.sleep 80
-    else if action.kind == "fill" then
-      fillByTarget cdp action.target (action.value.getD "")
-      IO.sleep 80
-    else if action.kind == "hover" then
-      cdp.hoverSelector action.target
-      IO.sleep 80
-    else if action.kind == "scroll" then
-      let dir := if action.target.isEmpty then "down" else action.target
-      let px := (action.value.getD "400").toNat?.getD 400
-      cdp.scroll dir px
-      IO.sleep 120
-    else if action.kind == "submit_form" then
-      let out ← evalActionWithRetry cdp (submitFormByTargetJs action.target seedFormJson)
-      if out.startsWith "ERR:" then
-        throw (IO.userError s!"submit_form failed for {action.target}: {out.trimAscii}")
-      settleAfterClick
-    else if action.kind == "scroll_reveal" then
-      let _ ← cdp.evalString scrollRevealJs
-      settleAfterClick
-    else
-      -- Stable semantic control lookup eliminates DOM-index ref-shift across reloads
-      let out ← evalActionWithRetry cdp (clickByTargetJs action.target)
-      if out.startsWith "ERR:" then
-        throw (IO.userError s!"click failed for {action.target}: {out.trimAscii}")
-      settleAfterClick
+  let approach (action : Action) : IO (Option DriverSnapshot) := do
+    if ["navigate", "scroll_reveal"].contains action.kind then return none
+    let moved ← try cdp.evalString (approachByTargetJs action.target) catch _ => pure ""
+    if moved != "MOVED" then return none
+    IO.sleep 120
+    waitForRest cdp patience 160
+    some <$> snapshot
 
   let screenshot (filePath : System.FilePath) : IO Unit := do
     cdp.screenshot filePath
@@ -977,7 +921,7 @@ def createCdpWebDriver (startTarget : String) (platform : String := "web")
         let _ ← try cdp.evalString dropShadowDatabasesJs catch _ => pure ""
     try cdp.close catch _ => pure ()
 
-  pure { platform, startTarget, reset, snapshot, perform, screenshot, close,
+  pure { platform, startTarget, reset, snapshot, perform, approach, screenshot, close, warnings := patience.warnings,
          viewportWidth := opts.viewportWidth, viewportHeight := opts.viewportHeight }
 
 -- ============================================================================

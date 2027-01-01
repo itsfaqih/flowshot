@@ -53,8 +53,10 @@ Every software surface — **Web, Electron, Mobile, Desktop (Rune/AX), CLI, TUI,
 
 ## How the Web Driver Decides
 
-- **Reset**: a replay starts from a blank page of the same origin, where the cookies, localStorage and IndexedDB of the first load are put back, and only then opens the start address. The blank page also makes a change of only the hash load the page again.
-- **Settled**: three equal probes in a row with no `fetch`, XHR or script request in flight, up to `settleTimeoutMs`. Each later step gets a shorter wait for a control that is not there yet.
+- **Reset**: a replay starts from a blank page of the same origin, where the cookies, localStorage and IndexedDB of the first load are put back and caches and service workers are removed, and only then opens the start address. The blank page also makes a change of only the hash load the page again.
+- **Settled** (`waitForRest`): the page is at rest when no reason to wait is left for a moment. The reasons are the cases of `Unrest` (loading, an open request, an entrance animation, only transparent controls, a change since the last look), each with its own limit; `settleTimeoutMs` is the limit for loading and for a request. A reason that used up its limit once is waited for less from then on at that address, without touching other pages or reasons, and the report names a load or a request that was cut short. Add a case there instead of a sleep somewhere else.
+- **One list of controls** (`listControls()` in `Driver.lean`): exploring, recording and logging in find and press controls through it, and act through `performWebAction`. Never filter or number controls a second time.
+- **The page is left as it is**: requests, sockets and event streams are followed through the browser's own events (`Cdp.lean`), not by replacing `WebSocket` or `fetch` in the page.
 - **State identity**: the page's structure plus the names of its buttons, so that `Add` turning into `Remove` is a new state. Text alone is not part of it; `qa-report.json` lists those presses in `textOnlyChanges`.
 - **Order**: links first, then controls in turns across the pages (`runTemplateCrawl`), and at most 4 presses of a control with the same name.
 - **Errors over silence**: a step, an option or a tool parameter that flowshot cannot use is an error. Nothing is dropped or replaced by a default.

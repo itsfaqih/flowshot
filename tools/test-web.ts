@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -33,7 +34,11 @@ const PersonaMatrix = z.object({
   findings: z.array(z.object({ kind: z.string(), personaId: z.string() })),
 });
 
-type Run = { readonly qa: z.infer<typeof QaReport>; readonly stdout: string };
+type Run = {
+  readonly qa: z.infer<typeof QaReport>;
+  readonly stdout: string;
+  readonly out: string;
+};
 
 type Exit = { readonly code: number | null; readonly output: string };
 
@@ -148,6 +153,18 @@ open.onsuccess = () => { db = open.result; draw(); };
     `<!doctype html><title>Hash</title><h1>Hash</h1><button onclick="this.replaceWith(Object.assign(document.createElement('button'), { textContent: 'Second', onclick() { this.replaceWith(document.createElement('nav')); } }))">First</button><button onclick="document.body.insertAdjacentHTML('beforeend', '<dialog open>Help</dialog>')">Other</button>`,
   ],
   [
+    "/below",
+    `<!doctype html><title>Below</title><h1>Below</h1><nav inert><button onclick="this.after(document.createElement('main'))">Top</button></nav><div style="height:2500px"></div><button>Broken</button><button onclick="this.before(document.createElement('table'))">Add</button><script>
+addEventListener("scroll", () => { document.querySelector("nav").inert = scrollY < 300; });
+</script>`,
+  ],
+  [
+    "/fade-below",
+    `<!doctype html><title>Fade below</title><h1>Fade below</h1><button id="low" style="opacity:0">Low</button><div style="height:2500px"></div><script>
+addEventListener("scroll", () => { document.getElementById("low").style.opacity = 1; });
+</script>`,
+  ],
+  [
     "/swap",
     `<!doctype html><title>Swap</title><h1>Swap</h1><button onclick="this.textContent = this.textContent === 'Add' ? 'Remove' : 'Add'">Add</button>`,
   ],
@@ -200,8 +217,26 @@ document.querySelector("form").onsubmit = (e) => { e.preventDefault(); const f =
     "/socket",
     `<!doctype html><title>Socket</title><h1>Socket</h1><script>
 const socket = new WebSocket("ws://127.0.0.1:9/");
-document.title = [WebSocket.OPEN, WebSocket.CLOSED, EventSource.OPEN, socket instanceof WebSocket].join();
+document.title = [WebSocket.OPEN, WebSocket.CLOSED, EventSource.OPEN, socket instanceof WebSocket, Object.hasOwn(socket, "send")].join();
 </script>`,
+  ],
+  [
+    "/chat",
+    `<!doctype html><title>Chat</title><h1>Chat</h1><button onclick="socket.send('hello there')">Say hello</button><script>
+const socket = new WebSocket("ws://" + location.host + "/talk");
+socket.onmessage = (m) => document.body.insertAdjacentHTML("beforeend", "<nav>" + m.data + "</nav>");
+</script>`,
+  ],
+  [
+    "/offline-copy",
+    `<!doctype html><title>Offline copy</title><main id="m"></main><script>
+const keep = () => caches.open("copy").then(() => location.reload());
+caches.has("copy").then((kept) => { m.innerHTML = kept ? "<h1>Kept</h1><nav>Ready offline</nav>" : '<h1>Empty</h1><button onclick="keep()">Keep small</button><button onclick="keep()">Keep large</button>'; });
+</script>`,
+  ],
+  [
+    "/poll",
+    `<!doctype html><title>Poll</title><h1>Poll</h1><button onclick="fetch('/slow-answer').then(() => { location.href = '/portal'; })">Open portal</button><script>fetch("/never");</script>`,
   ],
   [
     "/prices",
@@ -272,7 +307,7 @@ const server = createServer((req, res) => {
     setTimeout(
       () => {
         res.writeHead(200, { "content-type": "text/html" });
-        res.end("<!doctype html><title>Portal</title><h1>Portal</h1>");
+        res.end("<!doctype html><title>Portal</title><h1>Portal</h1><a href='/a'>Page A</a>");
       },
       path === "/portal" ? 1500 : 5000,
     );
@@ -280,9 +315,22 @@ const server = createServer((req, res) => {
     return;
   }
 
+  // An answer that never comes, like a long poll
+  if (path === "/never") return;
+
   const page = pages.get(path);
   res.writeHead(page === undefined ? 404 : 200, { "content-type": "text/html" });
   res.end(page ?? "missing");
+});
+
+// A chat server: it takes the handshake and says "welcome" once the page has sent something
+server.on("upgrade", (req, socket) => {
+  const key = `${req.headers["sec-websocket-key"] ?? ""}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`;
+  const accept = createHash("sha1").update(key).digest("base64");
+  const head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n";
+  socket.write(`${head}Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  socket.on("error", () => socket.destroy());
+  socket.once("data", () => socket.write(Buffer.from([0x81, 7, ...Buffer.from("welcome")])));
 });
 
 const tmp = mkdtempSync(join(tmpdir(), "flowshot-web-"));
@@ -310,6 +358,7 @@ const webRun = async (command: string, path: string, flags: readonly string[]): 
   return {
     qa: QaReport.parse(JSON.parse(readFileSync(join(out, "qa-report.json"), "utf8"))),
     stdout,
+    out,
   };
 };
 
@@ -455,14 +504,60 @@ const cases: readonly (readonly [string, () => Promise<void>])[] = [
     "leaves the page's own view of its sockets as it was",
     async () => {
       const socket = await explore("/socket");
-      assert(socket.qa.discovered[0]?.title === "1,3,1,true", socket.stdout);
+      assert(socket.qa.discovered[0]?.title === "1,3,1,true,false", socket.stdout);
+    },
+  ],
+  [
+    "tells what a press did apart from what scrolling to it did",
+    async () => {
+      const below = await explore("/below", "--max-depth", "1");
+      assert(below.qa.noEffect.join().includes("Broken"), below.stdout);
+      assert(!below.qa.noEffect.join().includes("Add"), below.stdout);
+      const fade = await explore("/fade-below");
+      assert(fade.qa.warnings.length === 0, fade.qa.warnings.join());
+    },
+  ],
+  [
+    "keeps what a page and its server say over a socket",
+    async () => {
+      const chat = await explore("/chat", "--max-steps", "1");
+      const network = readFileSync(join(chat.out, "trace/network.jsonl"), "utf8");
+      assert(network.includes(">> hello there") && network.includes("<< welcome"), network);
+    },
+  ],
+  [
+    "starts every replay without the caches that earlier presses filled",
+    async () => {
+      const copy = await explore("/offline-copy");
+      assert(copy.qa.errors.length === 0, copy.qa.errors.join());
+      assert(copy.qa.transitions.length === 2, copy.stdout);
+    },
+  ],
+  [
+    "still waits for a slow press on a page with a request that never ends",
+    async () => {
+      const poll = await explore("/poll");
+      assert(locations(poll) === "/poll,/portal,/a", poll.stdout);
+      assert(poll.qa.warnings.join().includes("/never"), poll.qa.warnings.join());
+    },
+  ],
+  [
+    "waits after a recorded press until the page it opens is there",
+    async () => {
+      const steps = [
+        { kind: "click", name: "Open portal" },
+        { kind: "click", role: "link", name: "Page A" },
+      ];
+
+      const slow = await record("/slow-exit", steps);
+      assert(slow.result?.passed === true, slow.output);
     },
   ],
   [
     "waits for the next page when a press leaves slowly",
     async () => {
       const exit = await explore("/slow-exit");
-      assert(locations(exit) === "/slow-exit,/portal", exit.stdout);
+      assert(locations(exit) === "/slow-exit,/portal,/a", exit.stdout);
     },
   ],
   [
@@ -628,18 +723,29 @@ const cases: readonly (readonly [string, () => Promise<void>])[] = [
 
 await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
 
-// A few at a time: every case starts its own Chrome. Words on the command line pick the cases.
-const words = process.argv.slice(2);
-const queue = cases.filter(([name]) => words.every((word) => name.includes(word)));
+// A few at a time: every case starts its own Chrome. Words on the command line pick the cases, and
+// `1/2` and `2/2` each run half of them.
+const words = process.argv.slice(2).filter((word) => !/^\d\/\d$/.test(word));
+
+const [part = 1, parts = 1] = (process.argv.find((word) => /^\d\/\d$/.test(word)) ?? "1/1")
+  .split("/")
+  .map(Number);
+
+const queue = cases.filter(
+  ([name], n) => n % parts === part - 1 && words.every((word) => name.includes(word)),
+);
+
 let failed = 0;
 
 const worker = async (): Promise<void> => {
   for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
     const [name, check] = next;
+    const start = performance.now();
+    const took = (): string => `${((performance.now() - start) / 1000).toFixed(1)} s`;
 
     try {
       await check();
-      process.stdout.write(`ok   ${name}\n`);
+      process.stdout.write(`ok   ${name} (${took()})\n`);
     } catch (error) {
       failed += 1;
       process.stdout.write(`FAIL ${name}\n${String(error)}\n`);

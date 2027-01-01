@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { startFixtureSite } from "./fixture-site.ts";
 
 const root = resolve(import.meta.dirname, "..");
-const bin = resolve(root, "lean/.lake/build/bin/flowshot");
+const bin = process.env["FLOWSHOT_BIN"] ?? resolve(root, "lean/.lake/build/bin/flowshot");
 const viewerDist = resolve(root, "apps/viewer/dist");
 
 const runBin = (args: readonly string[]): ChildProcess =>

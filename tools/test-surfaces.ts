@@ -14,7 +14,7 @@ import { join, resolve } from "node:path";
 import { z } from "zod";
 
 const root = resolve(import.meta.dirname, "..");
-const bin = resolve(root, "lean/.lake/build/bin/flowshot");
+const bin = process.env["FLOWSHOT_BIN"] ?? resolve(root, "lean/.lake/build/bin/flowshot");
 
 const QaReport = z.object({
   discovered: z.array(z.object({ id: z.string(), location: z.string() })),

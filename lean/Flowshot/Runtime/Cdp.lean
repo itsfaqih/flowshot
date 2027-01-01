@@ -342,6 +342,12 @@ structure NetworkRecord where
   failed : Bool := false
   errorText : String := ""
   finished : Bool := false
+  /-- The document that sent it, so that what a closed page left open can be given up. -/
+  loaderId : String := ""
+  /-- What a WebSocket sent (`>> `) and what a socket or an event stream received (`<< `). -/
+  frames : Array String := #[]
+  /-- It was handed out by `drainNetwork` and stays only because it is still open. -/
+  drained : Bool := false
   deriving Repr, BEq, Inhabited
 
 private abbrev ChromeStdioCfg : IO.Process.StdioConfig :=
@@ -498,6 +504,12 @@ private def updateNetworkRecord (s : CdpSession) (rid : String) (f : NetworkReco
     | some nrec => m.insert rid (f nrec)
     | none => m
 
+private def addNetworkRecord (s : CdpSession) (nrec : NetworkRecord) : IO Unit := do
+  let known := (← s.networkMap.get).contains nrec.requestId
+  if !known then
+    s.networkOrder.modify (·.push nrec.requestId)
+  s.networkMap.modify (·.insert nrec.requestId nrec)
+
 private def pushConsole (s : CdpSession) (entry : ConsoleEntry) : IO Unit :=
   s.consoleBuf.modify (·.push entry)
 
@@ -570,12 +582,33 @@ private def handleRequestWillBeSent (s : CdpSession) (params : Json) : IO Unit :
     url := jStr req "url" "",
     resourceType := rtype,
     reqHeaders := headers,
-    reqBody := postData?
+    reqBody := postData?,
+    loaderId := jStr params "loaderId" ""
   }
-  let existed := (← s.networkMap.get).get? rid |>.isSome
-  if !existed then
-    s.networkOrder.modify (·.push rid)
-  s.networkMap.modify (·.insert rid nrec)
+  addNetworkRecord s nrec
+
+private def handleWebSocketCreated (s : CdpSession) (params : Json) : IO Unit := do
+  let rid := jStr params "requestId" ""
+  if rid.isEmpty then return ()
+  let nowMs ← relMs s
+  addNetworkRecord s {
+    requestId := rid, tStartMs := nowMs, tEndMs := nowMs, method := "WS"
+    url := jStr params "url" "", resourceType := "websocket", status := 101 }
+
+private def addFrame (s : CdpSession) (params : Json) (mark data : String) : IO Unit := do
+  let frame := mark ++ (data.take 200).toString
+  updateNetworkRecord s (jStr params "requestId" "") fun nrec => { nrec with frames := nrec.frames.push frame }
+
+private def socketPayload (params : Json) : String :=
+  jStr ((jField params "response").getD Json.null) "payloadData" ""
+
+/-- The browser shows another document: what the one before it left open will not be answered. -/
+private def handleFrameNavigated (s : CdpSession) (params : Json) : IO Unit := do
+  let frame := (jField params "frame").getD Json.null
+  if (jStr frame "parentId" "").isEmpty then
+    let loader := jStr frame "loaderId" ""
+    s.networkMap.modify fun m => m.map fun _ nrec =>
+      if nrec.loaderId.isEmpty || nrec.loaderId == loader then nrec else { nrec with finished := true }
 
 private def handleResponseReceived (s : CdpSession) (params : Json) : IO Unit := do
   let rid := jStr params "requestId" ""
@@ -683,6 +716,12 @@ private def handleCdpEvent (s : CdpSession) (method : String) (params : Json) : 
   | "Network.responseReceived" => handleResponseReceived s params
   | "Network.loadingFinished" => handleLoadingFinished s params
   | "Network.loadingFailed" => handleLoadingFailed s params
+  | "Network.webSocketCreated" => handleWebSocketCreated s params
+  | "Network.webSocketFrameSent" => addFrame s params ">> " (socketPayload params)
+  | "Network.webSocketFrameReceived" => addFrame s params "<< " (socketPayload params)
+  | "Network.webSocketClosed" => updateNetworkRecord s (jStr params "requestId" "") ({ · with finished := true })
+  | "Network.eventSourceMessageReceived" => addFrame s params "<< " (jStr params "data" "")
+  | "Page.frameNavigated" => handleFrameNavigated s params
   | "Page.screencastFrame" => handleScreencastFrame s params
   | "Fetch.requestPaused" => handleFetchRequestPaused s params
   | _ => pure ()
@@ -1311,13 +1350,18 @@ def CdpSession.restoreCookies (s : CdpSession) (baseline : Array Json) (host : S
   if !back.isEmpty then
     let _ ← s.call "Network.setCookies" (Json.mkObj [("cookies", Json.arr back)])
 
-/-- Count the requests of these types that started less than `maxAgeMs` ago and have not ended. -/
-def CdpSession.inflightRequests (s : CdpSession) (maxAgeMs : Nat := 10000)
-    (types : List String := ["fetch", "xhr", "script", "document"]) : IO Nat := do
-  let now ← relMs s
-  pure <| (← s.networkMap.get).fold (init := 0) fun n _ rec =>
-    if !rec.finished && types.contains rec.resourceType &&
-        rec.tStartMs + maxAgeMs > now then n + 1 else n
+/-- Addresses, without their query, of the page's requests that are still open. An event stream, a
+    socket and a `sendBeacon` are left out: no answer of theirs ends. -/
+def CdpSession.openRequests (s : CdpSession) : IO (List String) := do
+  pure <| (← s.networkMap.get).fold (init := []) fun urls _ nrec =>
+    if !nrec.finished && ["fetch", "xhr", "script", "document"].contains nrec.resourceType then
+      (nrec.url.splitOn "?").headD "" :: urls
+    else urls
+
+/-- Remove the caches and service workers of `origin`. -/
+def CdpSession.clearOfflineCopies (s : CdpSession) (origin : String) : IO Unit := do
+  let _ ← s.call "Storage.clearDataForOrigin" (Json.mkObj [
+    ("origin", toJson origin), ("storageTypes", toJson "cache_storage,service_workers")])
 
 def CdpSession.loadStorageState (s : CdpSession) (path : System.FilePath) : IO Unit := do
   if !(← path.pathExists) then
@@ -1417,6 +1461,7 @@ def CdpSession.drainNetwork (s : CdpSession) (clear : Bool := true) (includeBodi
     match map.get? rid with
     | none => pure ()
     | some nrec =>
+        if nrec.drained && nrec.frames.isEmpty then continue
         let tEnd := if nrec.tEndMs == 0 then nrec.tStartMs else nrec.tEndMs
         let dur := if tEnd > nrec.tStartMs then tEnd - nrec.tStartMs else 0
         let isApi := nrec.resourceType == "fetch" || nrec.resourceType == "xhr"
@@ -1444,12 +1489,16 @@ def CdpSession.drainNetwork (s : CdpSession) (clear : Bool := true) (includeBodi
           reqHeaders := nrec.reqHeaders,
           resHeaders := nrec.resHeaders,
           reqBody := nrec.reqBody,
-          resBody := resBody
+          resBody := resBody,
+          wsFrames := nrec.frames.toList
         }
         out := out.push (redactNetworkEntry entry)
   if clear then
-    s.networkMap.set {}
-    s.networkOrder.set #[]
+    -- What is still open stays: its answer and its next messages are yet to come
+    s.networkMap.modify fun m => (m.filter fun _ nrec => !nrec.finished).map fun _ nrec =>
+      { nrec with drained := true, frames := #[] }
+    let left ← s.networkMap.get
+    s.networkOrder.modify (·.filter left.contains)
   pure out.toList
 
 def CdpSession.startScreencast (s : CdpSession) (framesDir : System.FilePath) (fps : Nat := 30) : IO Unit := do
