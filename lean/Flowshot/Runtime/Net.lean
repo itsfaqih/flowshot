@@ -99,6 +99,37 @@ def base64Encode (bytes : ByteArray) : String :=
       i := i + 3
     String.ofList out.toList
 
+/-- Pure Lean 4 RFC 4648 Base64 decoder. Ignores ASCII whitespace, stops cleanly at `=`
+    padding, and skips invalid characters without panicking (never throws on malformed input). -/
+def base64Decode (input : String) : ByteArray :=
+  let step (st : ByteArray × Nat × Nat × Bool) (c : Char) : ByteArray × Nat × Nat × Bool :=
+    let (out, acc, bits, stopped) := st
+    if stopped then st
+    else if c == ' ' || c == '\n' || c == '\r' || c == '\t' then st
+    else if c == '=' then (out, acc, bits, true)
+    else
+      let code := c.toNat
+      let v? : Option Nat :=
+        if 'A' ≤ c && c ≤ 'Z' then some (code - 'A'.toNat)
+        else if 'a' ≤ c && c ≤ 'z' then some (26 + code - 'a'.toNat)
+        else if '0' ≤ c && c ≤ '9' then some (52 + code - '0'.toNat)
+        else if c == '+' then some 62
+        else if c == '/' then some 63
+        else none
+      match v? with
+      | none => st
+      | some v =>
+          let acc' := (acc <<< 6) ||| v
+          let bits' := bits + 6
+          if bits' >= 8 then
+            let bits'' := bits' - 8
+            let out' := out.push ((acc' >>> bits'') &&& 0xff).toUInt8
+            (out', acc' &&& ((1 <<< bits'') - 1), bits'', false)
+          else
+            (out, acc', bits', false)
+  let (out, _, _, _) := input.toList.foldl step (ByteArray.empty, 0, 0, false)
+  out
+
 /-- Safely decode UTF-8 bytes without panicking on invalid/binary data. -/
 def bytesToUtf8Safe (b : ByteArray) : String :=
   match String.fromUTF8? b with
@@ -227,6 +258,9 @@ def decodeWsFrame (buf : ByteArray) : Option WsFrame :=
 theorem wsAcceptKey_deterministic (k : String) :
     wsAcceptKey k = wsAcceptKey k := rfl
 
+theorem base64Decode_deterministic (s : String) :
+    base64Decode s = base64Decode s := rfl
+
 -- ============================================================================
 -- 3. URL & Local IPv4 TCP Helpers (Std.Internal.UV.TCP)
 -- ============================================================================
@@ -352,6 +386,58 @@ private partial def readAllSocket (sock : Socket) (acc : ByteArray) (maxBytes : 
         if chunk.isEmpty then pure acc
         else readAllSocket sock (acc ++ chunk) maxBytes
 
+private def httpContentLength? (hdrs : List (String × String)) : Option Nat :=
+  match hdrs.lookup "content-length" with
+  | some v => v.trimAscii.toString.toNat?
+  | none => none
+
+private partial def chunkedComplete (raw : ByteArray) (pos : Nat) : Bool :=
+  match findSubBytes raw "\r\n".toUTF8 pos with
+  | none => false
+  | some lineEnd =>
+      let sizeLine := bytesToUtf8Safe (raw.extract pos lineEnd)
+      let hexPart := (sizeLine.splitOn ";").headD sizeLine |>.trimAscii.toString
+      match parseHexNat? hexPart with
+      | none => false
+      | some 0 => (findSubBytes raw "\r\n\r\n".toUTF8 lineEnd).isSome
+      | some chunkSize =>
+          let dataStart := lineEnd + 2
+          let nextPos := dataStart + chunkSize + 2
+          if raw.size < nextPos then false else chunkedComplete raw nextPos
+
+private partial def readUntilHttpHeaderEnd (sock : Socket) (acc : ByteArray) : IO (ByteArray × Option Nat) := do
+  match findSubBytes acc "\r\n\r\n".toUTF8 0 with
+  | some idx => pure (acc, some idx)
+  | none =>
+      if acc.size > 1048576 then pure (acc, none)
+      else
+        let rp ← sock.recv? 65536
+        match ← awaitUv rp with
+        | none => pure (acc, none)
+        | some chunk =>
+            if chunk.isEmpty then pure (acc, none)
+            else readUntilHttpHeaderEnd sock (acc ++ chunk)
+
+private partial def readUntilSize (sock : Socket) (acc : ByteArray) (targetSize : Nat) : IO ByteArray := do
+  if acc.size >= targetSize then pure acc
+  else
+    let rp ← sock.recv? 65536
+    match ← awaitUv rp with
+    | none => pure acc
+    | some chunk =>
+        if chunk.isEmpty then pure acc
+        else readUntilSize sock (acc ++ chunk) targetSize
+
+private partial def readUntilChunkedComplete (sock : Socket) (acc : ByteArray) (bodyStart : Nat) : IO ByteArray := do
+  if chunkedComplete (acc.extract bodyStart acc.size) 0 then pure acc
+  else
+    let rp ← sock.recv? 65536
+    match ← awaitUv rp with
+    | none => pure acc
+    | some chunk =>
+        if chunk.isEmpty then pure acc
+        else readUntilChunkedComplete sock (acc ++ chunk) bodyStart
+
 /-- Execute a local HTTP/1.1 request in pure Lean 4 (zero Node, zero curl).
     Explicitly rejects `https://` since this pure TCP client is plaintext localhost only. -/
 def httpRequest (method url : String) (headers : List (String × String) := [])
@@ -382,23 +468,32 @@ def httpRequest (method url : String) (headers : List (String × String) := [])
   reqStr := reqStr ++ "\r\n"
   let sendP ← client.send #[reqStr.toUTF8 ++ bodyBytes]
   let _ ← awaitUv sendP
-  let rawBytes ← readAllSocket client ByteArray.empty
+  let (rawHead, splitIdx?) ← readUntilHttpHeaderEnd client ByteArray.empty
+  let result ← match splitIdx? with
+    | none => pure { status := 0, headers := [], body := "" : HttpResponse }
+    | some splitIdx =>
+        let hdrs := bytesToUtf8Safe (rawHead.extract 0 splitIdx)
+        let firstLine := (hdrs.splitOn "\r\n").headD ""
+        let status := ((firstLine.splitOn " ").getD 1 "0").toNat?.getD 0
+        let parsedHdrs := parseHttpHeaders hdrs
+        let isChunked : Bool :=
+          match parsedHdrs.lookup "transfer-encoding" with
+          | some v => (v.toLower.splitOn "chunked").length > 1
+          | none => false
+        let bodyStart := splitIdx + 4
+        let rawBytes ←
+          match httpContentLength? parsedHdrs with
+          | some contentLen => readUntilSize client rawHead (bodyStart + contentLen)
+          | none =>
+              if isChunked then
+                readUntilChunkedComplete client rawHead bodyStart
+              else
+                readAllSocket client rawHead
+        let rawBodyBytes := rawBytes.extract bodyStart rawBytes.size
+        let decodedBytes := if isChunked then decodeChunkedBytes rawBodyBytes else rawBodyBytes
+        pure { status, headers := parsedHdrs, body := bytesToUtf8Safe decodedBytes }
   let _ ← try let sp ← client.shutdown; awaitUv sp catch _ => pure ()
-  let sep := "\r\n\r\n".toUTF8
-  match findSubBytes rawBytes sep 0 with
-  | some splitIdx =>
-      let hdrs := bytesToUtf8Safe (rawBytes.extract 0 splitIdx)
-      let firstLine := (hdrs.splitOn "\r\n").headD ""
-      let status := ((firstLine.splitOn " ").getD 1 "0").toNat?.getD 0
-      let parsedHdrs := parseHttpHeaders hdrs
-      let rawBodyBytes := rawBytes.extract (splitIdx + 4) rawBytes.size
-      let isChunked : Bool :=
-        match parsedHdrs.lookup "transfer-encoding" with
-        | some v => (v.toLower.splitOn "chunked").length > 1
-        | none => false
-      let decodedBytes := if isChunked then decodeChunkedBytes rawBodyBytes else rawBodyBytes
-      pure { status, headers := parsedHdrs, body := bytesToUtf8Safe decodedBytes }
-  | none => pure { status := 0, headers := [], body := "" }
+  pure result
 
 -- ============================================================================
 -- 5. Pure Lean 4 RFC 6455 WebSocket Client (Local TCP via Std.Internal.UV.TCP)
@@ -460,12 +555,34 @@ def wsConnect (wsUrl : String) : IO WsClient := do
   let bufRef ← IO.mkRef trailing
   pure { sock, bufRef, url := wsUrl }
 
-/-- Send a masked RFC 6455 text frame from client to server. -/
-def wsSendText (c : WsClient) (text : String) : IO Unit := do
-  let frame := encodeWsFrame 0x1 text.toUTF8 true
+/-- Send a masked RFC 6455 frame from client to server. -/
+def wsSendFrame (c : WsClient) (opcode : UInt8) (payload : ByteArray) : IO Unit := do
+  let frame := encodeWsFrame opcode payload true
   let sendP ← c.sock.send #[frame]
   let _ ← awaitUv sendP
   pure ()
+
+/-- Send a masked RFC 6455 text frame from client to server. -/
+def wsSendText (c : WsClient) (text : String) : IO Unit :=
+  wsSendFrame c 0x1 text.toUTF8
+
+/-- Blocking single-reader frame receive: waits sequentially on `sock.recv?` until one complete
+    RFC 6455 frame is buffered. Safe for a dedicated reader loop (no racing recv tasks). -/
+partial def wsRecvFrame? (c : WsClient) : IO (Option WsFrame) := do
+  let buf ← c.bufRef.get
+  match decodeWsFrame buf with
+  | some fr =>
+      c.bufRef.set (buf.extract fr.consumed buf.size)
+      pure (some fr)
+  | none =>
+      let rp ← c.sock.recv? 65536
+      match ← awaitUv rp with
+      | none => pure none
+      | some chunk =>
+          if chunk.isEmpty then pure none
+          else
+            c.bufRef.set (buf ++ chunk)
+            wsRecvFrame? c
 
 private def recvChunkWithTimeout (sock : Socket) (timeoutMs : UInt32) : IO (Option ByteArray) := do
   let winner ← IO.Promise.new

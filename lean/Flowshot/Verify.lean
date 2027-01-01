@@ -75,6 +75,8 @@ import Flowshot
 #print axioms Flowshot.Codeflow.FlowDiscovery.emitAlgorithmMermaid_deterministic
 #print axioms Flowshot.Codeflow.Zoom.emitMermaid_deterministic
 #print axioms Flowshot.Runtime.Net.wsAcceptKey_deterministic
+#print axioms Flowshot.Runtime.Net.base64Decode_deterministic
+#print axioms Flowshot.Runtime.Cdp.browserInstallHint_deterministic
 #print axioms Flowshot.Runtime.Ansi.parseAnsiScreen_deterministic
 #print axioms Flowshot.Trace.redactHeaders_length
 #print axioms Flowshot.Trace.redactHeaders_sensitive_masked

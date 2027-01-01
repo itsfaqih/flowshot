@@ -23,6 +23,7 @@ import Flowshot.Trace
 import Flowshot.Persona
 import Flowshot.Runtime.Fs
 import Flowshot.Runtime.Net
+import Flowshot.Runtime.Cdp
 import Flowshot.Runtime.Ansi
 import Flowshot.Runtime.Media
 import Flowshot.Runtime.NativeRecorder

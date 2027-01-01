@@ -19,6 +19,7 @@ open Flowshot.Trace
 open Flowshot.Persona
 open Flowshot.Runtime.Fs
 open Flowshot.Runtime.Net
+open Flowshot.Runtime.Cdp
 open Flowshot.Runtime.Ansi
 open Flowshot.Runtime.Media
 open Flowshot.Runtime.NativeRecorder
@@ -671,7 +672,40 @@ private def runSelfTest : IO UInt32 := do
   if truncErr || !truncTxt.endsWith "\n--- TRUNCATED ---" || truncTxt.length > 24000 + "\n--- TRUNCATED ---".length then
     IO.eprintln s!"self-test failed: Code Mode output truncation mismatch (err={truncErr}, len={truncTxt.length})"; return 1
 
-  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (101 theorems, Engine, Pathfind, Codeflow Algorithm & FSM Discovery, Trace, Persona/RBAC, Code Mode MCP, 9-Surface Discovery, RFC 6455 WS, ANSI/TUI, 16 languages)"
+  -- Pure-Lean CDP foundation: base64Decode, browser doctor hints, MockRoute matching
+  if (base64Decode "").size != 0 then
+    IO.eprintln "self-test failed: base64Decode empty input"; return 1
+  if bytesToUtf8Safe (base64Decode "TWFu") != "Man" then
+    IO.eprintln "self-test failed: base64Decode TWFu"; return 1
+  if bytesToUtf8Safe (base64Decode "TWE=") != "Ma" || bytesToUtf8Safe (base64Decode "TQ==") != "M" then
+    IO.eprintln "self-test failed: base64Decode padding"; return 1
+  if bytesToUtf8Safe (base64Decode "SGVs\nbG8g\t\r\nV29ybGQ=") != "Hello World" then
+    IO.eprintln "self-test failed: base64Decode whitespace tolerance"; return 1
+  let binBytes : ByteArray := ByteArray.mk #[0x00, 0x01, 0x02, 0xff, 0xfe, 0x80, 0x7f, 0x41]
+  if base64Decode (base64Encode binBytes) != binBytes then
+    IO.eprintln "self-test failed: base64Encode/base64Decode binary roundtrip"; return 1
+  if (base64Decode "!!!!====").size != 0 then
+    IO.eprintln "self-test failed: base64Decode invalid input panicked or produced bytes"; return 1
+  if !(containsSubstring (browserInstallHint "macos") "brew install --cask chromium") then
+    IO.eprintln "self-test failed: macOS browserInstallHint missing brew command"; return 1
+  if !(containsSubstring (browserInstallHint "linux") "apt-get install -y chromium") then
+    IO.eprintln "self-test failed: Linux browserInstallHint missing apt-get command"; return 1
+  if browserInstallHint "macos" == browserInstallHint "linux" then
+    IO.eprintln "self-test failed: browserInstallHint not OS-specific"; return 1
+  let mockUrl := "http://localhost:3000/api/users?x=1"
+  if !mockRouteMatches "*" mockUrl || !mockRouteMatches "*/api/users*" mockUrl ||
+      !mockRouteMatches "/api/users" mockUrl || mockRouteMatches "*/api/orders*" mockUrl then
+    IO.eprintln "self-test failed: MockRoute glob/substring matching"; return 1
+  let mockList : Array MockRoute := #[
+    { urlPattern := "*/api/orders*", abort := true },
+    { urlPattern := "*/api/users*", body := some "[]" }
+  ]
+  match findMockRoute mockList mockUrl with
+  | some r => if r.abort || r.body != some "[]" then
+      IO.eprintln "self-test failed: findMockRoute picked wrong route"; return 1
+  | none => IO.eprintln "self-test failed: findMockRoute returned none"; return 1
+
+  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (103 theorems, Engine, Pathfind, Codeflow Algorithm & FSM Discovery, Trace, Persona/RBAC, Code Mode MCP, 9-Surface Discovery, RFC 6455 WS, CDP/Base64, ANSI/TUI, 16 languages)"
   return 0
 
 private def printUsage : IO Unit := do
