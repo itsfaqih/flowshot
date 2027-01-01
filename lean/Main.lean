@@ -501,21 +501,46 @@ private def runSelfTest : IO UInt32 := do
          !rSnap.actions.any (fun a => a.name == "Copy 3" && a.kind == "bulk_click") then
         IO.eprintln "self-test failed: Rune parser disclosure or bulk_click ranking mismatch"; return 1
 
-  let mobJsonOff := "{\"success\":true,\"data\":{\"nodes\":[" ++
-    "{\"kind\":\"scroll-area\",\"hiddenContentBelow\":true,\"enabled\":true,\"hittable\":true,\"ref\":\"e1\"}," ++
-    "{\"kind\":\"toggle\",\"label\":\"Accept terms\",\"identifier\":\"termsToggle\",\"checked\":false,\"enabled\":true,\"hittable\":true,\"ref\":\"e2\"}," ++
-    "{\"kind\":\"button\",\"label\":\"Continue\",\"identifier\":\"btnCont\",\"enabled\":true,\"hittable\":true,\"ref\":\"e3\"}]}}"
-  let mobJsonOn := mobJsonOff.replace "\"checked\":false" "\"checked\":true"
-  match Flowshot.Runtime.Driver.parseAgentDeviceSnapshotJson mobJsonOff "app.demo.ios",
-        Flowshot.Runtime.Driver.parseAgentDeviceSnapshotJson mobJsonOn "app.demo.ios" with
-  | .ok (mOff, mRefs), .ok (mOn, _) =>
-      if structureOf mOff.tree == structureOf mOn.tree then
-        IO.eprintln "self-test failed: Mobile toggle checked vs unchecked collapsed"; return 1
-      if !mOff.actions.any (fun a => a.name == "Accept terms" && a.kind == "disclose") ||
-         !mOff.actions.any (fun a => a.target == "scroll:down") ||
-         mRefs.lookup "toggle:termsToggle" != some "@e2" then
-        IO.eprintln "self-test failed: Mobile parser disclosure, scroll, or ref map mismatch"; return 1
-  | _, _ => IO.eprintln "self-test failed: parseAgentDeviceSnapshotJson failed"; return 1
+  let androidXmlOff := "<hierarchy rotation=\"0\">" ++
+    "<node index=\"0\" text=\"\" resource-id=\"\" class=\"android.widget.ScrollView\" content-desc=\"\" clickable=\"false\" enabled=\"true\" scrollable=\"true\" bounds=\"[0,0][1080,2400]\"/>" ++
+    "<node index=\"1\" text=\"\" resource-id=\"com.demo.app:id/acceptTerms\" class=\"android.widget.Switch\" content-desc=\"Accept terms\" clickable=\"true\" enabled=\"true\" checkable=\"true\" checked=\"false\" selected=\"false\" scrollable=\"false\" bounds=\"[100,200][200,260]\"/>" ++
+    "<node index=\"2\" text=\"Continue\" resource-id=\"com.demo.app:id/continueBtn\" class=\"android.widget.Button\" content-desc=\"Save &amp; close\" clickable=\"true\" enabled=\"true\" selected=\"false\" scrollable=\"false\" bounds=\"[300,400][500,500]\"/>" ++
+    "<node index=\"3\" text=\"Email\" resource-id=\"com.demo.app:id/email\" class=\"android.widget.EditText\" content-desc=\"\" clickable=\"true\" enabled=\"true\" selected=\"false\" scrollable=\"false\" bounds=\"[100,600][900,680]\"/>" ++
+    "<node index=\"4\" text=\"Welcome\" resource-id=\"\" class=\"android.widget.TextView\" content-desc=\"\" clickable=\"false\" enabled=\"true\" bounds=\"[0,100][1080,180]\"/>" ++
+    "</hierarchy>"
+  let androidXmlOn := androidXmlOff.replace "checked=\"false\"" "checked=\"true\""
+  match Flowshot.Runtime.Driver.parseAndroidUiAutomatorXml androidXmlOff "com.demo.app",
+        Flowshot.Runtime.Driver.parseAndroidUiAutomatorXml androidXmlOn "com.demo.app" with
+  | .ok (aOff, aCoords), .ok (aOn, _) =>
+      if structureOf aOff.tree == structureOf aOn.tree then
+        IO.eprintln "self-test failed: Android switch checked vs unchecked collapsed"; return 1
+      if !aOff.actions.any (fun a => a.name == "Accept terms" && a.kind == "disclose") ||
+         !aOff.actions.any (fun a => a.name == "Save & close" && a.kind == "click") ||
+         !aOff.actions.any (fun a => a.name == "Email" && a.kind == "fill") ||
+         !aOff.actions.any (fun a => a.target == "scroll:down" && a.kind == "bulk_click") then
+        IO.eprintln "self-test failed: Android parser disclosure/click/fill/scroll ranking mismatch"; return 1
+      if aCoords.lookup "switch:com.demo.app:id/acceptTerms" != some (150, 230) ||
+         aCoords.lookup "button:com.demo.app:id/continueBtn" != some (400, 450) then
+        IO.eprintln s!"self-test failed: Android bounds center mismatch: {repr aCoords}"; return 1
+  | _, _ => IO.eprintln "self-test failed: parseAndroidUiAutomatorXml failed"; return 1
+
+  let iosAxJson (switchStates : String) :=
+    "{\"title\":\"Settings\",\"tree\":[{\"role\":\"window\",\"states\":[],\"children\":[{\"role\":\"switch\",\"states\":[" ++ switchStates ++ "],\"children\":[]}]}]," ++
+    "\"controls\":[{\"role\":\"switch\",\"name\":\"Accept terms\",\"states\":[" ++ switchStates ++ "]}," ++
+    "{\"role\":\"textfield\",\"name\":\"Email\",\"states\":[]}," ++
+    "{\"role\":\"button\",\"name\":\"Continue\",\"states\":[]}]}"
+  match Flowshot.Runtime.Driver.parseIosSimulatorAxJson (iosAxJson "") "com.demo.app",
+        Flowshot.Runtime.Driver.parseIosSimulatorAxJson (iosAxJson "\"checked\"") "com.demo.app" with
+  | .ok iOff, .ok iOn =>
+      if structureOf iOff.tree == structureOf iOn.tree then
+        IO.eprintln "self-test failed: iOS switch checked vs unchecked collapsed"; return 1
+      if !iOff.actions.any (fun a => a.name == "Accept terms" && a.kind == "disclose") ||
+         !iOff.actions.any (fun a => a.name == "Email" && a.kind == "fill") ||
+         !iOff.actions.any (fun a => a.name == "Continue" && a.kind == "click") then
+        IO.eprintln "self-test failed: iOS parser disclosure/fill/click ranking mismatch"; return 1
+      if iOff.location != "mobile:/com.demo.app/settings" then
+        IO.eprintln s!"self-test failed: iOS parser location mismatch: {iOff.location}"; return 1
+  | _, _ => IO.eprintln "self-test failed: parseIosSimulatorAxJson failed"; return 1
 
   -- 12. Verified Static Codeflow Algorithm & State-Machine Discovery
   let algFiles : List VirtualFile :=
@@ -705,7 +730,7 @@ private def runSelfTest : IO UInt32 := do
       IO.eprintln "self-test failed: findMockRoute picked wrong route"; return 1
   | none => IO.eprintln "self-test failed: findMockRoute returned none"; return 1
 
-  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (103 theorems, Engine, Pathfind, Codeflow Algorithm & FSM Discovery, Trace, Persona/RBAC, Code Mode MCP, 9-Surface Discovery, RFC 6455 WS, CDP/Base64, ANSI/TUI, 16 languages)"
+  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (104 theorems, Engine, Pathfind, Codeflow Algorithm & FSM Discovery, Trace, Persona/RBAC, Code Mode MCP, 9-Surface Discovery, RFC 6455 WS, CDP/Base64, ANSI/TUI, 16 languages)"
   return 0
 
 private def printUsage : IO Unit := do
@@ -716,7 +741,7 @@ private def printUsage : IO Unit := do
   IO.println "  flowshot explore <target> [--platform web|electron|mobile|ios|android|desktop|cli|tui|http|ws|mcp|code]"
   IO.println "                            [--source <dir>] [-o <dir>] [--max-depth N] [--max-states N] [--max-steps N]"
   IO.println "                            [--focus <symbol>] [--session <name>] [--cdp <ws-url>] [--rune-bin <path>] [--scene <name>]"
-  IO.println "                            [--agent-device <path>] [--driver-cmd <bin>] [--arg <arg>] [--ws-msg <json>] [--seed <file>]"
+  IO.println "                            [--ios-udid <udid>] [--android-serial <serial>] [--driver-cmd <bin>] [--arg <arg>] [--ws-msg <json>] [--seed <file>]"
   IO.println "  flowshot flows <dir> [--focus <symbol>] [--depth N] [--max-nodes N] [--format json|mermaid] [-o <dir>]"
   IO.println "  flowshot crawl <url> [options]        Template-deduplicated web crawl"
   IO.println "  flowshot record <target> [-o <dir>] [--platform web|electron|ios|android|desktop] [--fps N] [--slow-mo 0.25|0.5]"
@@ -918,7 +943,7 @@ def main (args : List String) : IO UInt32 := do
   | "explore" :: rest =>
       let valFlags := ["-o", "--output", "--source", "--platform", "--max-depth", "--max-states", "--max-steps",
         "--samples", "--session", "--cdp", "--rune-bin", "--scene", "--theme", "--size",
-        "--agent-device", "--driver-cmd", "--driver-arg", "--arg", "--ws-msg", "--seed", "--focus"]
+        "--ios-udid", "--android-serial", "--driver-cmd", "--driver-arg", "--arg", "--ws-msg", "--seed", "--focus"]
       let pos := positionalArgs rest valFlags
       match pos.head? with
       | none => IO.eprintln "Missing required target URL, WS endpoint, command, or scene name"; pure 2
@@ -937,7 +962,8 @@ def main (args : List String) : IO UInt32 := do
             keepSession := hasFlag rest "--keep-session"
             runeBin? := parseFlagValue rest "--rune-bin", scene? := parseFlagValue rest "--scene"
             theme := (parseFlagValue rest "--theme").getD "dark", size := (parseFlagValue rest "--size").getD "1280x800"
-            agentDeviceBin? := parseFlagValue rest "--agent-device"
+            iosUdid? := parseFlagValue rest "--ios-udid"
+            androidSerial? := parseFlagValue rest "--android-serial"
             driverCmd? := parseFlagValue rest "--driver-cmd", driverArgs := (parseMultiFlag rest "--driver-arg").toArray
             extraArgs := (parseMultiFlag rest "--arg").toArray, wsMessages := parseMultiFlag rest "--ws-msg"
             seedFile? := (parseFlagValue rest "--seed").map System.FilePath.mk

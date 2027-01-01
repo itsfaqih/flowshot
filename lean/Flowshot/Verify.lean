@@ -78,6 +78,7 @@ import Flowshot
 #print axioms Flowshot.Runtime.Net.base64Decode_deterministic
 #print axioms Flowshot.Runtime.Cdp.browserInstallHint_deterministic
 #print axioms Flowshot.Runtime.Ansi.parseAnsiScreen_deterministic
+#print axioms Flowshot.Runtime.Driver.parseAndroidUiAutomatorXml_deterministic
 #print axioms Flowshot.Trace.redactHeaders_length
 #print axioms Flowshot.Trace.redactHeaders_sensitive_masked
 #print axioms Flowshot.Trace.redactHeaders_idempotent

@@ -7,6 +7,7 @@ import Flowshot.UrlPattern
 import Flowshot.Inventory
 import Flowshot.Protocol
 import Flowshot.Runtime.Cdp
+import Flowshot.Runtime.NativeRecorder
 
 namespace Flowshot.Runtime.Driver
 
@@ -1088,166 +1089,537 @@ def createMacOsDesktopDriver (appName : String) : IO AppDriver := do
   }
 
 -- ============================================================================
--- 4. Built-In Native Mobile Driver (`agent-device` for iOS & Android)
+-- 4. Built-In Native Mobile Drivers (Official SDKs Only: adb + xcrun simctl)
 -- ============================================================================
 
-private def mobileInteractiveKinds : List String :=
-  ["button", "toggle", "switch", "checkbox", "radio", "tab", "link", "menuitem",
-   "menu", "picker", "combobox", "disclosure", "option", "cell"]
+private def androidDisclosureRoles : List String :=
+  ["switch", "checkbox", "toggle", "combobox", "tab"]
 
-private def mobileDisclosureKinds : List String :=
-  ["toggle", "switch", "tab", "menu", "picker", "combobox", "disclosure", "menuitem"]
+private def iosDisclosureRoles : List String :=
+  ["switch", "checkbox", "radio", "radiobutton", "toggle", "tab", "combobox",
+   "popupbutton", "menubutton", "disclosuretriangle", "picker", "menu", "menuitem", "option"]
 
-/-- Parse an `agent-device snapshot -i --json` payload into a canonical `DriverSnapshot`
-    plus a map from stable semantic target `(role:key#occ)` to live `@eN` ref. -/
-def parseAgentDeviceSnapshotJson (raw : String) (bundleId : String) :
-    Except String (DriverSnapshot × List (String × String)) := do
-  let j ← Json.parse raw
-  let nodesArr : Array Json :=
-    ((j.getObjVal? "data").bind (·.getObjVal? "nodes") |>.bind Json.getArr?).toOption
-    |>.orElse (fun _ => ((j.getObjVal? "nodes").bind Json.getArr?).toOption)
-    |>.getD #[]
+private def iosFillRoles : List String :=
+  ["textbox", "textfield", "textarea", "searchfield", "securetextfield", "textinput"]
+
+private def mobileSlugOf (label : String) : String :=
+  let clean := label.toLower.toList.filter fun c => c.isAlphanum || c == ' ' || c == '-'
+  let parts := ((String.ofList clean).splitOn " ").filter (!·.isEmpty)
+  if parts.isEmpty then "screen" else String.intercalate "-" (parts.take 5)
+
+private def unescapeXml (s : String) : String :=
+  let rec go : List Char → List Char
+    | [] => []
+    | '&' :: 'a' :: 'm' :: 'p' :: ';' :: rest => '&' :: go rest
+    | '&' :: 'l' :: 't' :: ';' :: rest => '<' :: go rest
+    | '&' :: 'g' :: 't' :: ';' :: rest => '>' :: go rest
+    | '&' :: 'q' :: 'u' :: 'o' :: 't' :: ';' :: rest => '"' :: go rest
+    | '&' :: 'a' :: 'p' :: 'o' :: 's' :: ';' :: rest => '\'' :: go rest
+    | c :: rest => c :: go rest
+  String.ofList (go s.toList)
+
+private def skipXmlWs : List Char → List Char
+  | c :: cs => if c.isWhitespace || c == '/' then skipXmlWs cs else c :: cs
+  | [] => []
+
+private def readXmlWhile (p : Char → Bool) : List Char → List Char × List Char
+  | [] => ([], [])
+  | c :: cs =>
+      if p c then
+        let (taken, rest) := readXmlWhile p cs
+        (c :: taken, rest)
+      else ([], c :: cs)
+
+private partial def parseXmlAttrsAux : List Char → List (String × String)
+  | cs =>
+    let cs := skipXmlWs cs
+    match cs with
+    | [] => []
+    | _ =>
+      let (keyCs, rest1) := readXmlWhile (fun c => c != '=' && !c.isWhitespace) cs
+      let rest2 := skipXmlWs rest1
+      match rest2 with
+      | '=' :: rest3 =>
+          let rest4 := skipXmlWs rest3
+          match rest4 with
+          | q :: rest5 =>
+              let (valCs, rest6) := readXmlWhile (fun c => c != q) rest5
+              let rest7 := match rest6 with | _ :: r => r | [] => []
+              let key := String.ofList keyCs
+              if key.isEmpty then parseXmlAttrsAux rest7
+              else (key, unescapeXml (String.ofList valCs)) :: parseXmlAttrsAux rest7
+          | [] => []
+      | _ => parseXmlAttrsAux rest1
+
+private def parseXmlAttrs (s : String) : List (String × String) :=
+  parseXmlAttrsAux s.toList
+
+private def tagBodyOf (s : String) : String :=
+  let rec go : List Char → List Char
+    | [] => []
+    | '>' :: _ => []
+    | c :: cs => c :: go cs
+  String.ofList (go s.toList)
+
+private def extractNodeTagBodies (rawXml : String) : List String :=
+  match rawXml.splitOn "<node" with
+  | _ :: rest => rest.map tagBodyOf
+  | [] => []
+
+private def extractDigitRuns (s : String) : List String :=
+  let rec go (cs : List Char) (cur : List Char) (acc : List String) : List String :=
+    match cs with
+    | [] => if cur.isEmpty then acc else acc ++ [String.ofList cur.reverse]
+    | c :: rest =>
+        if c.isDigit then go rest (c :: cur) acc
+        else if cur.isEmpty then go rest [] acc
+        else go rest [] (acc ++ [String.ofList cur.reverse])
+  go s.toList [] []
+
+private def parseBoundsCenter (s : String) : Option (Nat × Nat) :=
+  match (extractDigitRuns s).filterMap String.toNat? with
+  | [x1, y1, x2, y2] => some ((x1 + x2) / 2, (y1 + y2) / 2)
+  | _ => none
+
+private def androidRoleOf (cls : String) (clickable : Bool) : String :=
+  let l := cls.toLower
+  if (l.splitOn "switch").length > 1 then "switch"
+  else if (l.splitOn "checkbox").length > 1 || (l.splitOn "checkedtextview").length > 1 then "checkbox"
+  else if (l.splitOn "radiobutton").length > 1 then "radio"
+  else if (l.splitOn "togglebutton").length > 1 then "toggle"
+  else if (l.splitOn "spinner").length > 1 then "combobox"
+  else if (l.splitOn "tabwidget").length > 1 || (l.splitOn "tablayout").length > 1 then "tab"
+  else if (l.splitOn "edittext").length > 1 || (l.splitOn "textinput").length > 1 ||
+          (l.splitOn "autocompletetextview").length > 1 then "textbox"
+  else if (l.splitOn "imagebutton").length > 1 || (l.splitOn "button").length > 1 then "button"
+  else if (l.splitOn "textview").length > 1 then "text"
+  else if (l.splitOn "imageview").length > 1 then "img"
+  else if (l.splitOn "seekbar").length > 1 then "slider"
+  else if (l.splitOn "recyclerview").length > 1 || (l.splitOn "listview").length > 1 ||
+          (l.splitOn "scrollview").length > 1 then "list"
+  else if (l.splitOn "layout").length > 1 || (l.splitOn "viewgroup").length > 1 then "group"
+  else if clickable then "button"
+  else "generic"
+
+/-- Parse Android `uiautomator dump` XML into a canonical `DriverSnapshot` plus a map from
+    stable semantic target `(role:key#occ)` to screen-center tap coordinates `(cx, cy)`. -/
+def parseAndroidUiAutomatorXml (rawXml : String) (pkgId : String) :
+    Except String (DriverSnapshot × List (String × (Nat × Nat))) := do
+  if (rawXml.splitOn "<hierarchy").length <= 1 then
+    throw "Android UI hierarchy XML missing <hierarchy> element"
   let mut treeNodes : Array A11yNode := #[]
   let mut actions : Array Action := #[]
-  let mut refMap : Array (String × String) := #[]
+  let mut coords : Array (String × (Nat × Nat)) := #[]
   let mut counts : Std.HashMap String Nat := {}
   let mut headingTexts : Array String := #[]
-  let mut hasHiddenBelow := false
-  let mut appName := bundleId
+  let mut scrollableAny := false
 
-  for n in nodesArr do
-    let kind := ((n.getObjVal? "kind").bind Json.getStr?).toOption
-      |>.orElse (fun _ => ((n.getObjVal? "type").bind Json.getStr?).toOption.map String.toLower)
-      |>.getD "other"
-    let label := ((n.getObjVal? "label").bind Json.getStr?).toOption
-      |>.orElse (fun _ => ((n.getObjVal? "value").bind Json.getStr?).toOption)
-      |>.getD "" |>.trimAscii.toString
-    let ident := (n.getObjVal? "identifier").bind Json.getStr? |>.toOption |>.getD "" |>.trimAscii.toString
-    let ref := (n.getObjVal? "ref").bind Json.getStr? |>.toOption |>.getD ""
-    let enabled := (n.getObjVal? "enabled").bind Json.getBool? |>.toOption |>.getD true
-    let hittable := (n.getObjVal? "hittable").bind Json.getBool? |>.toOption |>.getD true
-    let hiddenBelow := (n.getObjVal? "hiddenContentBelow").bind Json.getBool? |>.toOption |>.getD false
-    if hiddenBelow then hasHiddenBelow := true
-    let isChecked :=
-      ((n.getObjVal? "checked").bind Json.getBool? |>.toOption |>.getD false) ||
-      (((n.getObjVal? "value").bind Json.getStr?).toOption == some "1")
-    let isSelected := (n.getObjVal? "selected").bind Json.getBool? |>.toOption |>.getD false
-    let isExpanded := (n.getObjVal? "expanded").bind Json.getBool? |>.toOption |>.getD false
-
-    if kind == "application" && !label.isEmpty then appName := label
-    if (kind == "heading" || kind == "text" || kind == "navigation-bar") && !label.isEmpty && !label.startsWith "_Tt" then
-      if headingTexts.size < 3 then headingTexts := headingTexts.push (label.take 40).toString
+  for body in extractNodeTagBodies rawXml do
+    let attrs := parseXmlAttrs body
+    let get (k : String) : String := (attrs.lookup k).getD ""
+    let cls := get "class"
+    let text := (get "text").trimAscii.toString
+    let desc := (get "content-desc").trimAscii.toString
+    let rid := (get "resource-id").trimAscii.toString
+    let enabled := (attrs.lookup "enabled") != some "false"
+    let clickable := (attrs.lookup "clickable") == some "true"
+    let checked := (attrs.lookup "checked") == some "true"
+    let selected := (attrs.lookup "selected") == some "true"
+    if (attrs.lookup "scrollable") == some "true" then scrollableAny := true
+    let role := androidRoleOf cls clickable
+    let label := if !desc.isEmpty then desc else if !text.isEmpty then text else rid
+    if role == "text" && !text.isEmpty && headingTexts.size < 3 then
+      headingTexts := headingTexts.push (text.take 40).toString
 
     let mut states : List String := []
     if !enabled then states := states ++ ["disabled"]
-    if isChecked then states := states ++ ["checked"]
-    if isSelected then states := states ++ ["selected"]
-    if isExpanded then states := states ++ ["expanded"]
-    if kind == "application" && !label.isEmpty then states := states ++ ["app:" ++ label.toLower]
-    if (kind == "heading" || kind == "text") && !label.isEmpty && headingTexts.size <= 2 then
+    if checked then states := states ++ ["checked"]
+    if selected then states := states ++ ["selected"]
+    if role == "textbox" && !text.isEmpty then states := states ++ ["nonempty"]
+    if role == "text" && !label.isEmpty then
       states := states ++ ["txt:" ++ (label.take 32).toString.toLower]
-    if (kind == "button" || kind == "toggle" || kind == "switch" || kind == "tab") && !label.isEmpty then
+    if (role == "button" || role == "switch" || role == "checkbox" || role == "radio" ||
+        role == "toggle" || role == "tab" || role == "combobox" || role == "textbox") &&
+        !label.isEmpty then
       states := states ++ ["lbl:" ++ (label.take 24).toString.toLower]
+    treeNodes := treeNodes.push (.node role none states [])
 
-    treeNodes := treeNodes.push (.node kind none states [])
+    if enabled && (clickable || role == "textbox") && !label.isEmpty then
+      let stableKey := if !rid.isEmpty then rid else label
+      let (tgt, c') := disambiguateTarget (role ++ ":" ++ stableKey) counts
+      counts := c'
+      let kind :=
+        if androidDisclosureRoles.contains role then "disclose"
+        else if role == "textbox" then "fill"
+        else "click"
+      actions := actions.push { kind, role, name := label, target := tgt }
+      if let some b := attrs.lookup "bounds" then
+        if let some center := parseBoundsCenter b then
+          coords := coords.push (tgt, center)
 
-    if enabled && hittable && mobileInteractiveKinds.contains kind && !ref.isEmpty then
-      let displayName := if !label.isEmpty then label else ident
-      if !displayName.isEmpty then
-        let stableKey := if !ident.isEmpty then ident else displayName
-        let (tgt, c') := disambiguateTarget (kind ++ ":" ++ stableKey) counts
-        counts := c'
-        let actKind := if mobileDisclosureKinds.contains kind then "disclose" else "click"
-        actions := actions.push { kind := actKind, role := kind, name := displayName, target := tgt }
-        refMap := refMap.push (tgt, "@" ++ ref)
-
-  if hasHiddenBelow then
+  if scrollableAny then
     actions := actions.push { kind := "bulk_click", role := "scroll", name := "Scroll down", target := "scroll:down" }
 
-  let screenLabel := headingTexts.toList.headD appName
-  let cleanSlugChars := screenLabel.toLower.toList.filter fun c => c.isAlphanum || c == ' ' || c == '-'
-  let slugParts := ((String.ofList cleanSlugChars).splitOn " ").filter (!·.isEmpty)
-  let slug := if slugParts.isEmpty then "screen" else String.intercalate "-" (slugParts.take 5)
+  let screenLabel := headingTexts.toList.headD pkgId
+  let slug := mobileSlugOf screenLabel
   let snap : DriverSnapshot := {
-    location := s!"mobile:/{bundleId}/{slug}"
-    url := s!"mobile://{bundleId}/{slug}"
+    location := s!"mobile:/{pkgId}/{slug}"
+    url := s!"mobile://{pkgId}/{slug}"
     title := screenLabel
     tree := [.node "screen" none [] treeNodes.toList]
     actions := actions.toList
   }
-  pure (snap, refMap.toList)
+  pure (snap, coords.toList)
 
-/-- Resolve the `agent-device` CLI executable (`--agent-device`, `FLOWSHOT_AGENT_DEVICE`, or `PATH`). -/
-def resolveAgentDeviceBin (explicit? : Option String) : IO String := do
-  if let some p := explicit? then
-    let t := p.trimAscii.toString
-    if !t.isEmpty then return t
-  if let some envP ← IO.getEnv "FLOWSHOT_AGENT_DEVICE" then
-    let t := envP.trimAscii.toString
-    if !t.isEmpty then return t
-  pure "agent-device"
+/-- Parsing Android UI hierarchy XML is purely deterministic. -/
+theorem parseAndroidUiAutomatorXml_deterministic (rawXml pkgId : String) :
+    parseAndroidUiAutomatorXml rawXml pkgId = parseAndroidUiAutomatorXml rawXml pkgId := rfl
 
-/-- Built-in native Mobile explorer driver (`--platform mobile|ios|android`) powered by `agent-device`.
-    Handles cold-relaunch hermetic resets, JSON accessibility tree fingerprinting,
-    stable semantic-to-`@eN` ref resolution, disclosure prioritization, and scroll discovery. -/
-def createAgentDeviceMobileDriver (bundleId : String) (platform : String := "mobile")
-    (agentDeviceBin? : Option String := none) : IO AppDriver := do
-  let bin ← resolveAgentDeviceBin agentDeviceBin?
-  let lastRefMapRef ← IO.mkRef ([] : List (String × String))
+private def iosActionKindOf (role : String) (states : List String) : String :=
+  if iosDisclosureRoles.contains role || states.contains "expanded" then "disclose"
+  else if iosFillRoles.contains role then "fill"
+  else "click"
 
-  let runAd (args : Array String) : IO (UInt32 × String × String) := do
-    try
-      runCmd bin args
+private partial def treeHasScrollable : A11yNode → Bool
+  | .node role _ _ children =>
+      role == "scrollarea" || role == "scrollview" || role == "scrollbar" ||
+      children.any treeHasScrollable
+
+/-- Parse macOS Simulator Accessibility JSON (`title`, `tree`, `controls`) into a canonical
+    `DriverSnapshot`, preserving control state flags and ranking disclosure/fill/click actions. -/
+def parseIosSimulatorAxJson (rawJson : String) (bundleId : String) : Except String DriverSnapshot := do
+  let j ← Json.parse rawJson
+  if let some e := ((j.getObjVal? "error").bind Json.getStr?).toOption then
+    throw s!"Simulator accessibility error: {e}"
+  let rawTitle := ((j.getObjVal? "title").bind Json.getStr?).toOption.getD bundleId
+  let title :=
+    let t := rawTitle.trimAscii.toString
+    if t.isEmpty then bundleId else t
+  let tree : List A11yNode :=
+    match j.getObjVal? "tree" with
+    | .ok tj => (parseA11yTree tj).toOption.getD []
+    | .error _ => []
+  let mut actions : Array Action := #[]
+  let mut counts : Std.HashMap String Nat := {}
+  if let .ok (.arr ctrls) := j.getObjVal? "controls" then
+    for c in ctrls do
+      let role := (((c.getObjVal? "role").bind Json.getStr?).toOption.getD "button")
+        |>.trimAscii.toString.toLower
+      let name := ((((c.getObjVal? "name").bind Json.getStr?).toOption
+        |>.orElse (fun _ => ((c.getObjVal? "title").bind Json.getStr?).toOption)
+        |>.orElse (fun _ => ((c.getObjVal? "label").bind Json.getStr?).toOption)
+        |>.getD "")).trimAscii.toString
+      let explicitStates : List String :=
+        match (c.getObjVal? "states").bind Json.getArr? with
+        | .ok arr => arr.toList.filterMap (fun v => v.getStr?.toOption)
+        | .error _ => []
+      let flag (k : String) : Bool := ((c.getObjVal? k).bind Json.getBool?).toOption.getD false
+      let enabled := ((c.getObjVal? "enabled").bind Json.getBool?).toOption.getD true
+      let mut states := explicitStates
+      if flag "checked" then states := states ++ ["checked"]
+      if flag "selected" then states := states ++ ["selected"]
+      if flag "expanded" then states := states ++ ["expanded"]
+      if flag "disabled" || !enabled then states := states ++ ["disabled"]
+      if !name.isEmpty && !(states.contains "disabled") then
+        let (tgt, c') := disambiguateTarget (role ++ ":" ++ name) counts
+        counts := c'
+        actions := actions.push {
+          kind := iosActionKindOf role states, role, name, target := tgt
+        }
+  if tree.any treeHasScrollable then
+    actions := actions.push { kind := "bulk_click", role := "scroll", name := "Scroll down", target := "scroll:down" }
+  let slug := mobileSlugOf title
+  pure {
+    location := s!"mobile:/{bundleId}/{slug}"
+    url := s!"mobile://{bundleId}/{slug}"
+    title
+    tree := if tree.isEmpty then [.node "screen" none [] []] else tree
+    actions := actions.toList
+  }
+
+private def parseAdbDevices (raw : String) : List (String × String) :=
+  (raw.splitOn "\n").filterMap fun line =>
+    let t := line.trimAscii.toString
+    if t.isEmpty || t.startsWith "List of devices" || t.startsWith "*" then none
+    else
+      let toks := ((t.splitOn "\t").flatMap (·.splitOn " ")).filter (!·.isEmpty)
+      match toks with
+      | serial :: state :: _ => some (serial, state)
+      | _ => none
+
+private def sanitizeAdbInputText (s : String) : String :=
+  String.join ((s.toList.map fun c =>
+    if c.isWhitespace then "%s"
+    else if c.isAlphanum || c == '@' || c == '.' || c == '_' || c == '-' ||
+            c == '+' || c == ':' || c == '/' || c == ',' then String.singleton c
+    else ""))
+
+/-- Native Android explorer driver (`--platform android|mobile`) using only Google's
+    official Android SDK `adb` + `uiautomator`. -/
+def createAndroidAdbDriver (pkgId : String) (androidSerial? : Option String := none) : IO AppDriver := do
+  let cleanSerial? := androidSerial?.map (fun s => s.trimAscii.toString) |>.filter (!·.isEmpty)
+  if let some s := cleanSerial? then
+    if !Flowshot.Runtime.NativeRecorder.isValidDeviceId s then
+      throw (IO.userError s!"Invalid Android serial: `{s}` (expected [A-Za-z0-9._:-], no leading '-')")
+  let (code, devOut, devErr) ←
+    try runCmd "adb" #["devices"]
     catch err =>
-      throw (IO.userError s!"agent-device (`{bin}`) failed — pass --agent-device <path> or set FLOWSHOT_AGENT_DEVICE: {err}")
+      throw (IO.userError s!"Android SDK `adb` not found — install Android platform-tools and ensure `adb` is on PATH: {err}")
+  if code != 0 then
+    throw (IO.userError s!"`adb devices` failed ({code}): {devErr.trimAscii}")
+  let devices := parseAdbDevices devOut
+  let activeSerial ← match cleanSerial? with
+    | some s =>
+        match devices.find? (fun p => p.1 == s) with
+        | some (_, st) =>
+            if st == "device" then pure s
+            else throw (IO.userError s!"Android device `{s}` is connected but not ready (state: {st}).")
+        | none =>
+            throw (IO.userError s!"Android device/emulator `{s}` not found in `adb devices` — start an emulator or pass --android-serial <serial>.")
+    | none =>
+        match devices.find? (fun p => p.2 == "device") with
+        | some (serial, _) => pure serial
+        | none =>
+            throw (IO.userError "No Android emulator/device connected — start an Android Emulator (`emulator -avd <name>`) or connect a device (`adb devices`), or use --driver-cmd for a custom driver.")
+  let serialArgs : Array String := #["-s", activeSerial]
+  let runAd (args : Array String) : IO (UInt32 × String × String) := do
+    try runCmd "adb" (serialArgs ++ args)
+    catch err =>
+      throw (IO.userError s!"Android SDK `adb` failed — install platform-tools and ensure `adb` is on PATH: {err}")
+  let coordsRef ← IO.mkRef ([] : List (String × (Nat × Nat)))
 
   let snapshot : IO DriverSnapshot := do
-    let (code, out, err) ← runAd #["snapshot", "-i", "--json"]
-    if code != 0 then
-      throw (IO.userError s!"agent-device snapshot failed ({code}): {err.trimAscii}")
-    match parseAgentDeviceSnapshotJson out bundleId with
-    | .ok (snap, refMap) =>
-        lastRefMapRef.set refMap
+    let (code, out, _) ← runAd #["exec-out", "uiautomator", "dump", "/dev/tty"]
+    let raw ←
+      if code == 0 && (out.splitOn "<hierarchy").length > 1 then pure out
+      else
+        let (c1, _, e1) ← runAd #["shell", "uiautomator", "dump", "/sdcard/flowshot_ui.xml"]
+        if c1 != 0 then
+          throw (IO.userError s!"Android `uiautomator dump` failed ({c1}): {e1.trimAscii}")
+        let (c2, out2, e2) ← runAd #["exec-out", "cat", "/sdcard/flowshot_ui.xml"]
+        let _ ← runAd #["shell", "rm", "-f", "/sdcard/flowshot_ui.xml"]
+        if c2 != 0 then
+          throw (IO.userError s!"Android UI XML read failed ({c2}): {e2.trimAscii}")
+        pure out2
+    match parseAndroidUiAutomatorXml raw pkgId with
+    | .ok (snap, coords) =>
+        coordsRef.set coords
         pure snap
-    | .error e =>
-        throw (IO.userError s!"agent-device snapshot JSON parse error: {e}")
+    | .error e => throw (IO.userError s!"Android UI hierarchy parse error: {e}")
 
   pure {
-    platform := if platform == "ios" || platform == "android" then platform else "mobile"
-    startTarget := bundleId
-    viewportWidth := 402
-    viewportHeight := 874
+    platform := "android"
+    startTarget := pkgId
+    viewportWidth := 1080
+    viewportHeight := 2400
     reset := do
-      let (code, _, err) ← runAd #["open", bundleId, "--relaunch"]
+      let _ ← runAd #["shell", "am", "force-stop", pkgId]
+      let (code, _, err) ← runAd #["shell", "monkey", "-p", pkgId, "-c", "android.intent.category.LAUNCHER", "1"]
       if code != 0 then
-        throw (IO.userError s!"agent-device open `{bundleId}` failed ({code}): {err.trimAscii}")
+        throw (IO.userError s!"Android launch `{pkgId}` failed ({code}): {err.trimAscii}")
       IO.sleep 900
     snapshot
     perform := fun act => do
       if act.target == "scroll:down" then
-        let (code, _, err) ← runAd #["scroll", "down"]
-        if code != 0 then throw (IO.userError s!"agent-device scroll failed: {err.trimAscii}")
+        let (code, _, err) ← runAd #["shell", "input", "swipe", "500", "1400", "500", "500", "300"]
+        if code != 0 then throw (IO.userError s!"Android scroll failed: {err.trimAscii}")
         IO.sleep 400
       else
-        -- Refresh snapshot to resolve the live `@eN` ref deterministically from semantic target
+        -- Refresh snapshot so coordinates resolve against the live screen.
         let _ ← snapshot
-        let refMap ← lastRefMapRef.get
-        let ref ← match refMap.lookup act.target with
-          | some r => pure r
-          | none => throw (IO.userError s!"Mobile control not found on current screen: {act.target}")
+        let coords ← coordsRef.get
+        let (cx, cy) ← match coords.lookup act.target with
+          | some c => pure c
+          | none => throw (IO.userError s!"Android control not found on current screen: {act.target}")
         if act.kind == "fill" then
-          let (code, _, err) ← runAd #["fill", ref, act.value.getD "qa@example.test", "--settle"]
-          if code != 0 then throw (IO.userError s!"agent-device fill {ref} failed: {err.trimAscii}")
+          let (c1, _, e1) ← runAd #["shell", "input", "tap", toString cx, toString cy]
+          if c1 != 0 then throw (IO.userError s!"Android tap failed: {e1.trimAscii}")
+          let text := sanitizeAdbInputText (act.value.getD "qa@example.test")
+          let (c2, _, e2) ← runAd #["shell", "input", "text", text]
+          if c2 != 0 then throw (IO.userError s!"Android input text failed: {e2.trimAscii}")
         else
-          let (code, _, err) ← runAd #["press", ref, "--settle"]
-          if code != 0 then throw (IO.userError s!"agent-device press {ref} ({act.name}) failed: {err.trimAscii}")
+          let (code, _, err) ← runAd #["shell", "input", "tap", toString cx, toString cy]
+          if code != 0 then throw (IO.userError s!"Android tap failed: {err.trimAscii}")
         IO.sleep 450
     screenshot := fun filePath => do
-      let (code, _, err) ← runAd #["screenshot", filePath.toString]
-      if code != 0 then
-        throw (IO.userError s!"agent-device screenshot failed: {err.trimAscii}")
+      if let some parent := filePath.parent then IO.FS.createDirAll parent
+      let remote := "/sdcard/flowshot_shot.png"
+      let (c1, _, e1) ← runAd #["shell", "screencap", "-p", remote]
+      if c1 != 0 then throw (IO.userError s!"Android screencap failed: {e1.trimAscii}")
+      let (c2, _, e2) ← runAd #["pull", remote, filePath.toString]
+      let _ ← runAd #["shell", "rm", "-f", remote]
+      if c2 != 0 then throw (IO.userError s!"Android screenshot pull failed: {e2.trimAscii}")
     close := pure ()
   }
+
+private def iosSimAxSnapshotJxa : String :=
+  "(function(){" ++
+  "const se = Application('System Events');" ++
+  "const proc = se.processes.byName('Simulator');" ++
+  "if (!proc.exists()) return JSON.stringify({ error: 'Simulator is not running' });" ++
+  "const win = proc.windows.length > 0 ? proc.windows[0] : null;" ++
+  "if (!win) return JSON.stringify({ error: 'Simulator has no open window' });" ++
+  "const title = String(win.name() || 'Simulator');" ++
+  "const interactiveRoles = new Set(['AXButton','AXPopUpButton','AXMenuButton','AXDisclosureTriangle','AXCheckBox','AXRadioButton','AXTab','AXMenuItem','AXComboBox','AXTextField','AXTextArea','AXSearchField','AXSwitch','AXSlider','AXLink']);" ++
+  "const ctrls = []; let count = 0;" ++
+  "function walk(el, depth) {" ++
+  "  if (!el || depth > 8 || count > 240) return null;" ++
+  "  count++;" ++
+  "  let role = 'AXUnknown', name = '', enabled = true, val = null, selected = false;" ++
+  "  try { role = String(el.role() || 'AXUnknown'); } catch(_) {}" ++
+  "  try { name = String(el.title() || el.description() || el.name() || '').trim().slice(0, 60); } catch(_) {}" ++
+  "  try { enabled = Boolean(el.enabled()); } catch(_) {}" ++
+  "  try { val = el.value(); } catch(_) {}" ++
+  "  try { selected = Boolean(el.selected()); } catch(_) {}" ++
+  "  const kids = [];" ++
+  "  try { const ch = el.uiElements(); for (let i = 0; i < Math.min(ch.length, 60); i++) { const k = walk(ch[i], depth + 1); if (k) kids.push(k); } } catch(_) {}" ++
+  "  const st = [];" ++
+  "  if (!enabled) st.push('disabled');" ++
+  "  if (role === 'AXCheckBox' || role === 'AXRadioButton') { if (val === 1 || val === true || String(val) === '1') st.push('checked'); }" ++
+  "  if (role === 'AXDisclosureTriangle' || role === 'AXSwitch') { if (val === 1 || val === true || String(val) === '1') st.push(role === 'AXDisclosureTriangle' ? 'expanded' : 'checked'); }" ++
+  "  if (selected) st.push('selected');" ++
+  "  const normRole = role.replace(/^AX/, '').toLowerCase();" ++
+  "  if (enabled && interactiveRoles.has(role) && name) {" ++
+  "    ctrls.push({ role: normRole, name, states: st });" ++
+  "  }" ++
+  "  return { role: normRole, states: st, children: kids };" ++
+  "}" ++
+  "const root = walk(win, 0);" ++
+  "return JSON.stringify({ title, tree: root ? [root] : [], controls: ctrls });" ++
+  "})()"
+
+private def iosSimAxPerformJxa (kind role name : String) (occ : Nat) (value : String) : String :=
+  let kindJson := (toJson kind).compress
+  let roleJson := (toJson role).compress
+  let nameJson := (toJson name).compress
+  let valJson := (toJson value).compress
+  "(function(){" ++
+  "const se = Application('System Events');" ++
+  "const proc = se.processes.byName('Simulator');" ++
+  "if (!proc.exists()) return 'ERR:simulator_not_running';" ++
+  "const win = proc.windows.length > 0 ? proc.windows[0] : null;" ++
+  "if (!win) return 'ERR:no_window';" ++
+  s!"const wantKind = {kindJson}; const wantRole = {roleJson}; const wantName = {nameJson}; const wantOcc = {occ}; const wantValue = {valJson};" ++
+  "if (wantKind === 'scroll') {" ++
+  "  try { win.actions.byName('AXScrollDown').perform(); return 'OK'; } catch(_) {}" ++
+  "  try { se.keyCode(125); return 'OK'; } catch(_) {}" ++
+  "  return 'ERR:scroll_failed';" ++
+  "}" ++
+  "let seen = 0; let done = false; let result = 'ERR:not_found';" ++
+  "function walk(el, depth) {" ++
+  "  if (!el || depth > 8 || done) return;" ++
+  "  let role = '', name = '';" ++
+  "  try { role = String(el.role() || '').replace(/^AX/, '').toLowerCase(); } catch(_) {}" ++
+  "  try { name = String(el.title() || el.description() || el.name() || '').trim().slice(0, 60); } catch(_) {}" ++
+  "  if (role === wantRole && name === wantName) {" ++
+  "    if (seen === wantOcc) {" ++
+  "      try {" ++
+  "        if (wantKind === 'fill') { el.value = wantValue; } else { try { el.click(); } catch(_) { el.actions.byName('AXPress').perform(); } }" ++
+  "        result = 'OK';" ++
+  "      } catch(err) { result = 'ERR:' + String(err); }" ++
+  "      done = true; return;" ++
+  "    }" ++
+  "    seen++;" ++
+  "  }" ++
+  "  try { const ch = el.uiElements(); for (let i = 0; i < Math.min(ch.length, 60); i++) walk(ch[i], depth + 1); } catch(_) {}" ++
+  "}" ++
+  "walk(win, 0);" ++
+  "return result;" ++
+  "})()"
+
+/-- Native iOS Simulator explorer driver (`--platform ios|mobile`) using only Apple's
+    official `xcrun simctl` plus macOS `System Events` Accessibility on `Simulator`. -/
+def createIosSimctlDriver (bundleId : String) (iosUdid? : Option String := none) : IO AppDriver := do
+  let udid := (iosUdid?.getD "booted").trimAscii.toString
+  if !Flowshot.Runtime.NativeRecorder.isValidDeviceId udid then
+    throw (IO.userError s!"Invalid iOS Simulator UDID: `{udid}`")
+  let (code, out, err) ←
+    try runCmd "xcrun" #["simctl", "list", "devices", "booted"]
+    catch e =>
+      throw (IO.userError s!"Apple `xcrun simctl` not found — install Xcode / Command Line Tools and ensure `xcrun` is on PATH: {e}")
+  if code != 0 then
+    throw (IO.userError s!"`xcrun simctl list devices booted` failed ({code}): {err.trimAscii}")
+  if udid == "booted" then
+    if (out.splitOn "Booted").length <= 1 then
+      throw (IO.userError "No iOS Simulator is booted — boot one in Xcode or run `xcrun simctl boot <device>`, or pass --ios-udid <udid>, or use --driver-cmd for a custom XCUITest driver.")
+  else
+    if (out.splitOn udid).length <= 1 then
+      throw (IO.userError s!"iOS Simulator `{udid}` is not booted — run `xcrun simctl boot {udid}`, or use --driver-cmd for a custom XCUITest driver.")
+
+  let snapshot : IO DriverSnapshot := do
+    let (code, out, err) ←
+      try runCmd "osascript" #["-l", "JavaScript", "-e", iosSimAxSnapshotJxa]
+      catch e =>
+        throw (IO.userError s!"macOS Accessibility snapshot failed — grant Accessibility permission to your terminal in System Settings > Privacy & Security > Accessibility, or use --driver-cmd for a custom XCUITest driver: {e}")
+    if code != 0 then
+      throw (IO.userError s!"macOS Accessibility snapshot failed for Simulator (grant Accessibility permission in System Settings > Privacy & Security > Accessibility, or pass --driver-cmd for a custom XCUITest driver): {err.trimAscii}")
+    match parseIosSimulatorAxJson out.trimAscii.toString bundleId with
+    | .ok snap => pure snap
+    | .error e => throw (IO.userError s!"iOS Simulator accessibility parse error: {e}")
+
+  pure {
+    platform := "ios"
+    startTarget := bundleId
+    viewportWidth := 402
+    viewportHeight := 874
+    reset := do
+      let _ ← runCmd "xcrun" #["simctl", "terminate", udid, bundleId]
+      let (code, _, err) ← runCmd "xcrun" #["simctl", "launch", udid, bundleId]
+      if code != 0 then
+        throw (IO.userError s!"iOS Simulator launch `{bundleId}` failed ({code}): {err.trimAscii}")
+      IO.sleep 900
+    snapshot
+    perform := fun act => do
+      let (wantKind, wantRole, wantName, occ) :=
+        if act.target == "scroll:down" then ("scroll", "", "", 0)
+        else
+          let (base, occIdx) := match act.target.splitOn "#" with
+            | [b, nStr] => (b, nStr.toNat?.getD 0)
+            | _ => (act.target, 0)
+          let (r, n) := match base.splitOn ":" with
+            | r :: rest => (r, String.intercalate ":" rest)
+            | [] => ("button", base)
+          ((if act.kind == "fill" then "fill" else "click"), r, n, occIdx)
+      let script := iosSimAxPerformJxa wantKind wantRole wantName occ (act.value.getD "qa@example.test")
+      let (code, out, err) ← runCmd "osascript" #["-l", "JavaScript", "-e", script]
+      let res := out.trimAscii.toString
+      if code != 0 || (res.splitOn "ERR:").length > 1 || res != "OK" then
+        throw (IO.userError s!"iOS Simulator action `{act.target}` failed: {if res.isEmpty then err.trimAscii else res}")
+      IO.sleep 450
+    screenshot := fun filePath => do
+      if let some parent := filePath.parent then IO.FS.createDirAll parent
+      let (code, _, err) ← runCmd "xcrun" #["simctl", "io", udid, "screenshot", filePath.toString]
+      if code != 0 then
+        throw (IO.userError s!"iOS Simulator screenshot failed ({code}): {err.trimAscii}")
+    close := pure ()
+  }
+
+/-- Unified native mobile driver dispatcher: picks `adb` for Android, `xcrun simctl` for iOS,
+    and auto-detects a booted iOS Simulator (preferred) or attached Android device for `mobile`. -/
+def createNativeMobileDriver (bundleId : String) (platform : String := "mobile")
+    (iosUdid? : Option String := none) (androidSerial? : Option String := none) : IO AppDriver := do
+  if platform == "android" || (platform != "ios" && androidSerial?.isSome && iosUdid?.isNone) then
+    createAndroidAdbDriver bundleId androidSerial?
+  else if platform == "ios" || iosUdid?.isSome then
+    createIosSimctlDriver bundleId iosUdid?
+  else if platform == "mobile" then
+    let iosBooted ← try
+        let (code, out, _) ← runCmd "xcrun" #["simctl", "list", "devices", "booted"]
+        pure (code == 0 && (out.splitOn "Booted").length > 1)
+      catch _ => pure false
+    if iosBooted then
+      createIosSimctlDriver bundleId none
+    else
+      let androidReady ← try
+          let (code, out, _) ← runCmd "adb" #["devices"]
+          pure (code == 0 && (parseAdbDevices out).any (fun p => p.2 == "device"))
+        catch _ => pure false
+      if androidReady then
+        createAndroidAdbDriver bundleId none
+      else
+        throw (IO.userError "No mobile device found — boot an iOS Simulator (`xcrun simctl boot <device>`) or start an Android Emulator (`adb devices`), or pass --platform ios|android with --ios-udid / --android-serial, or use --driver-cmd for a custom XCUITest driver.")
+  else
+    throw (IO.userError s!"Unsupported mobile platform: `{platform}` (use mobile, ios, or android)")
 
 -- ============================================================================
 -- 5. External `--driver-cmd` JSON Stdio Bridge (Custom Native Drivers)

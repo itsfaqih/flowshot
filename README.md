@@ -4,7 +4,7 @@
 
 **Formally verified deterministic flow/state explorer, path-finder, causal flight recorder, and static code algorithm/state-machine discovery engine. Shipped as a single zero-Node Lean 4 binary with a Code Mode MCP server.**
 
-`flowshot` models every software surface — **Web, Electron, Desktop (Anomaly Rune & macOS AX), Mobile (iOS & Android), CLI, TUI, HTTP/REST, WebSocket, MCP, and Static Source Code (16 languages)** — as a deterministic Labeled Transition System backed by **103 machine-checked Lean 4 theorems** (0 `sorryAx`, 0 external Lean dependencies).
+`flowshot` models every software surface — **Web, Electron, Desktop (Anomaly Rune & macOS AX), Mobile (iOS & Android), CLI, TUI, HTTP/REST, WebSocket, MCP, and Static Source Code (16 languages)** — as a deterministic Labeled Transition System backed by **104 machine-checked Lean 4 theorems** (0 `sorryAx`, 0 external Lean dependencies).
 
 ## Key Capabilities
 
@@ -57,7 +57,7 @@ This produces the standalone native binary at:
 /absolute/path/to/flowshot/lean/.lake/build/bin/flowshot
 ```
 
-Verify the build and all 103 formal theorems:
+Verify the build and all 104 formal theorems:
 
 ```bash
 ./lean/.lake/build/bin/flowshot self-test
@@ -73,7 +73,7 @@ cd lean && lake env lean Flowshot/Verify.lean
 | Core CLI, MCP server, static Codeflow analysis         | None — zero external dependencies                                                                                                                 | Included in the single Lean 4 binary                                                                                      |
 | Web / Electron exploration & recording                 | Any Chromium-based browser binary (auto-detects Chrome, Chromium, Brave, Edge, Arc, Playwright cache, `FLOWSHOT_CHROME_BIN`, or `--cdp <ws-url>`) | `brew install --cask chromium` or `sudo apt-get update && sudo apt-get install -y chromium`; check with `flowshot doctor` |
 | MP4 video, slow-mo & per-step clips (optional)         | `ffmpeg` / `ffprobe` — filmstrips still work via the built-in pure-CDP canvas fallback                                                            | `brew install ffmpeg` or `sudo apt-get update && sudo apt-get install -y ffmpeg`                                          |
-| iOS Simulator / Android Emulator exploration & capture | `agent-device` (optional)                                                                                                                         | Bound via T3 Code `device_open` or `--agent-device <path>`                                                                |
+| iOS Simulator / Android Emulator exploration & capture | Official SDK tools only: Apple `xcrun simctl` + macOS Simulator Accessibility (iOS), Android SDK `adb` + `uiautomator` (Android)                  | Xcode / Android platform-tools; grant macOS Accessibility permission, or use `--driver-cmd` for custom XCUITest drivers   |
 | Interactive Web Viewer (`flowshot view`)               | Node >= 24 + `vp` (Vite+) — viewer frontend only                                                                                                  | `vp install && vp run build`                                                                                              |
 
 _(Optional)_ Symlink the binary onto your `PATH` for convenient CLI usage:
@@ -205,8 +205,9 @@ flowshot explore "flowshot mcp" --platform mcp -o ./out/mcp
 flowshot explore board --platform desktop --rune-bin ./desktop/target/debug/my-app --scene all -o ./out/rune
 flowshot explore "My App" --platform desktop -o ./out/macos
 
-# Mobile (iOS Simulator / Android Emulator via agent-device)
-flowshot explore com.example.app --platform ios --agent-device /path/to/agent-device -o ./out/ios
+# Mobile (official SDKs: xcrun simctl + macOS Simulator Accessibility, or adb + uiautomator)
+flowshot explore com.example.app --platform ios --ios-udid booted -o ./out/ios
+flowshot explore com.example.app --platform android --android-serial emulator-5554 -o ./out/android
 ```
 
 ### 2. Static Codeflow Algorithm & State-Machine Discovery
@@ -372,7 +373,7 @@ Each prompt returns a ready-to-run Code Mode `code` script for the task:
 # Build Lean 4 binary + viewer bundle
 vp run build
 
-# Verify all 103 Lean 4 theorems (0 sorryAx) + pure-Lean self-test suite
+# Verify all 104 Lean 4 theorems (0 sorryAx) + pure-Lean self-test suite
 vp run lint:lean
 
 # Run typecheck, oxlint, and formatting checks
@@ -382,4 +383,4 @@ vp run lint:types && vp run lint:oxlint && vp run lint:format
 vp run test
 ```
 
-See [`docs/lean-engine.md`](docs/lean-engine.md) for the formal architecture, Labeled Transition System design, and full list of 103 machine-checked Lean 4 theorems.
+See [`docs/lean-engine.md`](docs/lean-engine.md) for the formal architecture, Labeled Transition System design, and full list of 104 machine-checked Lean 4 theorems.

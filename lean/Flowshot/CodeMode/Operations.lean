@@ -412,7 +412,7 @@ def dispatchOperation (ctx : Flowshot.Runtime.Engine.EngineContext) (name : Stri
         session? := getOptStr args "session", cdp? := getOptStr args "cdp",
         runeBin? := getOptStr args "runeBin", scene? := getOptStr args "scene",
         theme := (getOptStr args "theme").getD "dark", size := (getOptStr args "size").getD "1280x800",
-        agentDeviceBin? := getOptStr args "agentDeviceBin",
+        iosUdid? := getOptStr args "iosUdid", androidSerial? := getOptStr args "androidSerial",
         driverCmd? := getOptStr args "driverCmd", driverArgs := (getStrArray args "driverArgs").toArray,
         extraArgs := (getStrArray args "extraArgs").toArray, wsMessages := getStrArray args "wsMessages",
         seedFile? := (getOptStr args "seedFile").map System.FilePath.mk,
