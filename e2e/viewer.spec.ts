@@ -35,6 +35,8 @@ test("user browses the screens of a crawl", async ({
   });
 
   await screenshotStep("open the product template", async () => {
+    // The map opens on the first screen; moving to a card brings it into view
+    await productCard.focus();
     await productCard.click();
     await expect(page.getByRole("heading", { name: /Example URLs/ })).toContainText("(8)");
     await expect(page.getByRole("img").first()).toBeVisible();
@@ -187,8 +189,6 @@ test("user follows a crawl's flows", async ({ page, screenshotStep, viewerUrl })
       - list:
         - /children: equal
         - listitem:
-          - link "Open settings"
-        - listitem:
           - link "Products"
         - listitem:
           - link "About"
@@ -196,6 +196,8 @@ test("user follows a crawl's flows", async ({ page, screenshotStep, viewerUrl })
           - link "Pricing"
         - listitem:
           - link "Terms"
+        - listitem:
+          - link "Open settings"
     `);
   });
 
