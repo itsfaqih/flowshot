@@ -208,7 +208,7 @@ def screencastFramesToVideo (frames : List (Nat × System.FilePath)) (outputVide
             let next := (existing[i + 1]!).1
             let raw := if next > cur then next - cur else 0
             if raw == 0 then nominalMs else min 2000 (max 33 raw)
-      let lines := ((existing.map (·.2)).zip durs).filterMap fun (p, d) =>
+      let lines := ((existing.map (·.2)).zip durs).map fun (p, d) =>
         let escaped := (safeFfmpegPath p).replace "'" "'\\''"
         s!"file '{escaped}'\nduration {formatMsAsSec d}"
       let lastEscaped := (safeFfmpegPath (existing.getLast!).2).replace "'" "'\\''"

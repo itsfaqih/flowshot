@@ -143,15 +143,15 @@ def runMultiPersonaExplore (target : String) (personas : List PersonaSpec)
           let hdrs ← resolvePersonaHeaders p
           createHttpDriver pTarget none staticHttpRoutes hdrs
         else
-          -- Each persona gets its own persistent Chromium profile directory, guaranteeing zero
-          -- cookie/storage contamination; `authKind == "session"` reuses the user's profile.
+          -- Non-session personas use an ephemeral Chromium profile directory deleted on close so
+          -- cookies and storage never leak across personas or repeated runs.
           let sessName? ←
             match p.authKind with
             | "session" =>
                 match p.sessionName with
                 | some s => pure (some s)
                 | none => throw (IO.userError s!"Persona `{p.id}` has authKind `session` but missing `sessionName`")
-            | _ => pure (some s!"flowshot-p-{safeId}")
+            | _ => pure none
           let bootstrap? ←
             if p.authKind == "session" then pure none
             else some <$> personaWebBootstrap p target
