@@ -26,6 +26,8 @@ jobs:
       - run: vp run setup
       - run: vp run build
       - run: vp exec playwright install-deps chromium
+      - name: Install ffmpeg for Flight Recorder tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - run: vp run lint
       - run: vp run test
       - run: vp run test:e2e
