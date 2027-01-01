@@ -213,6 +213,7 @@ const pay = (n) => { document.body.innerHTML = "<h1>Checkout</h1><p>Total $" + n
 ]);
 
 let savedOnServer = 0;
+let galleryFilled = false;
 let sessionGiven = false;
 
 const server = createServer((req, res) => {
@@ -222,6 +223,25 @@ const server = createServer((req, res) => {
   if (path === "/reset-server" || path === "/save-on-server") {
     savedOnServer = path === "/reset-server" ? 0 : savedOnServer + 1;
     res.writeHead(204).end();
+
+    return;
+  }
+
+  // A start page that is gone for good once something was created
+  if (path === "/fill-gallery" || path === "/empty-gallery") {
+    galleryFilled = path === "/fill-gallery";
+    res.writeHead(204).end();
+
+    return;
+  }
+
+  if (path === "/gallery") {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(
+      galleryFilled
+        ? "<!doctype html><title>Gallery</title><h1>One drawing</h1>"
+        : `<!doctype html><title>Gallery</title><h1>Empty</h1><button onclick="fetch('/fill-gallery').then(() => location.reload())">Create</button><button>Import</button>`,
+    );
 
     return;
   }
@@ -501,6 +521,16 @@ const cases: readonly (readonly [string, () => Promise<void>])[] = [
       ]);
 
       assert(bad.code !== 0 && bad.output.includes("exited 3"), bad.output);
+    },
+  ],
+  [
+    "suggests the reset command when saved data removed a control",
+    async () => {
+      const gone = await explore("/gallery");
+      assert(gone.qa.warnings.join().includes("--reset-cmd"), gone.stdout);
+      const reset = `curl -fsS ${urlOf("/empty-gallery")}`;
+      const kept = await explore("/gallery", "--reset-cmd", reset);
+      assert(kept.qa.errors.length === 0 && kept.qa.warnings.length === 0, kept.stdout);
     },
   ],
   [

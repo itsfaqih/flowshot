@@ -42,6 +42,8 @@ structure ExploreOptions where
   samplesPerPattern : Nat := 2
   templateDedup : Bool := false
   quiet : Bool := false
+  /-- A reset command runs before every replay, so there is no need to suggest one. -/
+  hasResetCmd : Bool := false
   destructiveKeywords : List String := ({} : ExplorerConfig).destructiveKeywords
   deriving Repr, Inhabited
 
@@ -846,6 +848,9 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
     warnings := warnings ++ [s!"{unchecked} link(s) to pages that were already explored were not opened again from a state behind a control"]
   if budgetExhausted && !sess.queue.isEmpty then
     warnings := warnings ++ [s!"the step budget ended with {sess.queue.length} action(s) not tried"]
+  let gone := errors.toList.countP fun e => (e.message.splitOn "not_found:").length > 1
+  if web && gone > 0 && !opts.hasResetCmd then
+    warnings := warnings ++ [s!"{gone} step(s) failed because a control seen earlier was gone. If presses save data on a server, put it back before every replay with --reset-cmd (resetCmd)"]
   let coverage ← write sess maps errors.toList warnings failedSteps noEffect textOnly markupOnly textVariants budgetExhausted false
 
   -- Passive Causal Trace persisted on every explore_app run (`outDir/trace/`)

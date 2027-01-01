@@ -433,6 +433,7 @@ def runExplore (ctx : EngineContext) (req : ExploreRequest) : IO ExploreSummary 
     samplesPerPattern := req.samples
     templateDedup := req.templateDedup
     quiet := req.quiet
+    hasResetCmd := req.resetCmd?.isSome
     destructiveKeywords := kw ++ req.exclude
   }
   ctx.activeOutDir.set (some req.outDir)
