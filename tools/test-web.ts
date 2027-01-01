@@ -239,6 +239,12 @@ caches.has("copy").then((kept) => { m.innerHTML = kept ? "<h1>Kept</h1><nav>Read
     `<!doctype html><title>Poll</title><h1>Poll</h1><button onclick="fetch('/slow-answer').then(() => { location.href = '/portal'; })">Open portal</button><script>fetch("/never");</script>`,
   ],
   [
+    "/worker",
+    `<!doctype html><title>Worker</title><h1>Worker</h1><p id="n"></p><script>
+for (const type of ["classic", "module"]) new Worker("/worker.js?" + type, { type }).onmessage = (m) => { n.textContent += m.data; };
+</script>`,
+  ],
+  [
     "/prices",
     `<!doctype html><title>Prices</title><h1>Prices</h1><button onclick="pay(6)">Small</button><button onclick="pay(39)">Large</button><script>
 const pay = (n) => { document.body.innerHTML = "<h1>Checkout</h1><p>Total $" + n + "</p><button>Pay $" + n + "</button>"; };
@@ -311,6 +317,13 @@ const server = createServer((req, res) => {
       },
       path === "/portal" ? 1500 : 5000,
     );
+
+    return;
+  }
+
+  if (path.startsWith("/worker.js")) {
+    res.writeHead(200, { "content-type": "text/javascript" });
+    res.end('postMessage("ready ");');
 
     return;
   }
@@ -539,6 +552,13 @@ const cases: readonly (readonly [string, () => Promise<void>])[] = [
       const poll = await explore("/poll");
       assert(locations(poll) === "/poll,/portal,/a", poll.stdout);
       assert(poll.qa.warnings.join().includes("/never"), poll.qa.warnings.join());
+    },
+  ],
+  [
+    "does not wait for a worker's script that has long been loaded",
+    async () => {
+      const worker = await explore("/worker");
+      assert(worker.qa.warnings.length === 0, worker.qa.warnings.join());
     },
   ],
   [

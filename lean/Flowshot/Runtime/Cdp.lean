@@ -342,7 +342,8 @@ structure NetworkRecord where
   failed : Bool := false
   errorText : String := ""
   finished : Bool := false
-  /-- The document that sent it, so that what a closed page left open can be given up. -/
+  /-- The document that sent it. Empty for a worker's script, whose end only the worker is told, and
+      for a WebSocket, which tells its own end. -/
   loaderId : String := ""
   /-- What a WebSocket sent (`>> `) and what a socket or an event stream received (`<< `). -/
   frames : Array String := #[]
@@ -608,7 +609,7 @@ private def handleFrameNavigated (s : CdpSession) (params : Json) : IO Unit := d
   if (jStr frame "parentId" "").isEmpty then
     let loader := jStr frame "loaderId" ""
     s.networkMap.modify fun m => m.map fun _ nrec =>
-      if nrec.loaderId.isEmpty || nrec.loaderId == loader then nrec else { nrec with finished := true }
+      if nrec.resourceType == "websocket" || nrec.loaderId == loader then nrec else { nrec with finished := true }
 
 private def handleResponseReceived (s : CdpSession) (params : Json) : IO Unit := do
   let rid := jStr params "requestId" ""
@@ -1350,11 +1351,11 @@ def CdpSession.restoreCookies (s : CdpSession) (baseline : Array Json) (host : S
   if !back.isEmpty then
     let _ ← s.call "Network.setCookies" (Json.mkObj [("cookies", Json.arr back)])
 
-/-- Addresses, without their query, of the page's requests that are still open. An event stream, a
+/-- Addresses, without their query, of the requests that the document sent and that are still open. An event stream, a
     socket and a `sendBeacon` are left out: no answer of theirs ends. -/
 def CdpSession.openRequests (s : CdpSession) : IO (List String) := do
   pure <| (← s.networkMap.get).fold (init := []) fun urls _ nrec =>
-    if !nrec.finished && ["fetch", "xhr", "script", "document"].contains nrec.resourceType then
+    if !nrec.finished && !nrec.loaderId.isEmpty && ["fetch", "xhr", "script", "document"].contains nrec.resourceType then
       (nrec.url.splitOn "?").headD "" :: urls
     else urls
 
