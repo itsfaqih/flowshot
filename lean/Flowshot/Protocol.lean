@@ -92,7 +92,7 @@ instance : ToJson Action where
     let fields := match a.value with
       | some v => base ++ [("value", toJson v)]
       | none => base
-    Json.mkObj fields
+    Json.mkObj (fields ++ (a.context.map fun c => ("context", toJson c)).toList)
 
 instance : FromJson Action where
   fromJson? j := do
@@ -104,7 +104,44 @@ instance : FromJson Action where
       match j.getObjVal? "value" with
       | .ok (.str s) => some s
       | _ => none
-    pure { kind, role, name, target, value }
+    pure { kind, role, name, target, value, context := (j.getObjValAs? String "context").toOption }
+
+/-- Kinds of step a person can write in a login or recording script. -/
+def stepKinds : List String :=
+  ["navigate", "click", "fill", "press", "hover", "scroll", "wait", "submit_form",
+   "offline", "online", "reload", "mark"]
+
+/-- Read a step a person wrote. Only `kind` is always needed: the target of a click is made from
+    its `role` and `name`, and the target of a fill from its `name`, which is the field's label. A
+    step that names nothing to act on is an error, never dropped. -/
+def parseWrittenStep (j : Json) : Except String Action := do
+  let str (k : String) : String := (j.getObjValAs? String k).toOption.getD ""
+  let shown := (Json.mkObj ((["kind", "role", "name", "target"].filter (str · != "")).map
+    fun k => (k, toJson (str k)))).compress
+  let kind := str "kind"
+  if kind.isEmpty then
+    throw s!"step {shown} has no `kind` (one of: {String.intercalate ", " stepKinds})"
+  let role := if (str "role").isEmpty then "button" else str "role"
+  let name := str "name"
+  let target :=
+    if !(str "target").isEmpty then str "target"
+    else if kind == "fill" && !name.isEmpty then "label:" ++ name
+    else if kind == "wait" && !(str "value").isEmpty then str "value"
+    else if name.isEmpty then ""
+    else if kind == "press" || kind == "navigate" then name
+    else role ++ ":" ++ name
+  if target.isEmpty && !["scroll", "wait", "offline", "online", "reload", "mark"].contains kind then
+    throw s!"step {shown} has no `target`: give `target` (`button:Save`, `label:Email`, or a CSS selector), or `role` and `name`"
+  let value := (j.getObjValAs? String "value").toOption
+  if kind == "fill" && value.isNone then throw s!"step {shown} has no `value` to fill in"
+  pure { kind, role, name := if name.isEmpty then (if target.isEmpty then kind else target) else name, target, value }
+
+/-- Read a list of written steps; the error names the first one that is not usable. -/
+def parseWrittenSteps (j : Json) (key : String) : Except String (List Action) :=
+  match j.getObjVal? key with
+  | .ok (.arr arr) => arr.toList.mapM parseWrittenStep
+  | .ok .null | .error _ => pure []
+  | .ok _ => throw s!"`{key}` must be an array of steps"
 
 instance : ToJson Transition where
   toJson tr := Json.mkObj
@@ -409,14 +446,18 @@ instance : ToJson ImpactedState where
     , ("depth", toJson s.depth)
     , ("replayPath", toJson s.replayPath)
     , ("reasons", toJson s.reasons)
+    , ("namesChange", toJson s.namesChange)
     ]
 
 instance : ToJson ImpactReport where
   toJson r := Json.mkObj
     [ ("changedModules", toJson r.changedModules)
     , ("impactedModules", toJson r.impactedModules)
-    , ("impactedStates", toJson r.impactedStates)
+    , ("impactedStates", toJson (r.impactedStates.filter (·.namesChange) ++
+        r.impactedStates.filter (!·.namesChange)))
     , ("unaffectedStateCount", toJson r.unaffectedStateCount)
+    , ("unknownStateCount", toJson r.unknownStateCount)
+    , ("unmatchedPaths", toJson r.unmatchedPaths)
     , ("digest", toJson r.digest)
     ]
 

@@ -87,6 +87,8 @@ def personaWebBootstrap (persona : PersonaSpec) (defaultTarget : String) : IO We
     cookies
     storageStatePath? := persona.storageStatePath.map System.FilePath.mk
     loginSteps
+    expectLocation? := persona.expectLocation
+    expectText? := persona.expectText
     loginTarget? := (if persona.loginSteps.isEmpty then none else some target)
   }
 
@@ -113,7 +115,8 @@ def runMultiPersonaExplore (target : String) (personas : List PersonaSpec)
     (outDir : System.FilePath) (platform : String := "web")
     (sourceDir? : Option System.FilePath := none)
     (maxDepth : Nat := 2) (maxStates : Nat := 35) (maxSteps : Nat := 60)
-    (cdp? : Option String := none) (quiet : Bool := true) :
+    (cdp? : Option String := none) (quiet : Bool := true) (web : WebOptions := {})
+    (destructiveKeywords : List String := ({} : ExplorerConfig).destructiveKeywords) :
     IO (PersonaMatrixReport × List PersonaGraphSummary) := do
   if personas.isEmpty then
     throw (IO.userError "At least one persona is required for multi-persona exploration")
@@ -155,9 +158,9 @@ def runMultiPersonaExplore (target : String) (personas : List PersonaSpec)
           let bootstrap? ←
             if p.authKind == "session" then pure none
             else some <$> personaWebBootstrap p target
-          createCdpWebDriver pTarget platform sessName? cdp? none true bootstrap?
+          createCdpWebDriver pTarget platform sessName? cdp? none true bootstrap? web
       let _ ← exploreApp drv {
-        outDir := pOut, sourceDir := sourceDir?, maxDepth, maxStates, maxSteps, quiet
+        outDir := pOut, sourceDir := sourceDir?, maxDepth, maxStates, maxSteps, quiet, destructiveKeywords
       }
       let bundle ← loadGraphBundle pOut
       let errs : List String ←
@@ -171,7 +174,7 @@ def runMultiPersonaExplore (target : String) (personas : List PersonaSpec)
         catch _ => pure []
       summaries := summaries.push {
         personaId := p.id, role := p.role, authKind := p.authKind,
-        outDir := pOut.toString, discovered := bundle.states, transitions := bundle.transitions, errors := errs
+        outDir := pOut.toString, discovered := bundle.states, transitions := bundle.transitions, stepErrors := errs
       }
     catch err =>
       summaries := summaries.push {

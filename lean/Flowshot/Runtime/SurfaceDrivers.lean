@@ -538,7 +538,7 @@ def createHttpDriver (startUrl : String) (seed? : Option SeedConfig := none)
     pure {
       location := loc
       url := targetUrl
-      title := loc
+      title := s!"{loc} ({resp.status})"
       tree := [.node statusClass none [] [.node ("ctype:" ++ baseCtype) none [] bodyNodes]]
       actions := actions.toList
       errors := if resp.status >= 500 then [s!"HTTP {resp.status} at {targetUrl}"] else []
@@ -774,9 +774,7 @@ def createMcpDriver (targetCmd : String) (extraArgs : Array String := #[]) : IO 
             p.resolve (some ln)
           catch _ =>
             p.resolve none
-        let _ ← IO.asTask do
-          IO.sleep timeoutMs
-          p.resolve none
+        resolveNoneAfter p timeoutMs
         pure p.result!.get
 
       let sendRpc := fun (id : Nat) (method : String) (params : Json) => do

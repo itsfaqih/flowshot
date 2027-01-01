@@ -4,12 +4,12 @@
 
 **Formally verified deterministic flow/state explorer, path-finder, causal flight recorder, and static code algorithm/state-machine discovery engine. Shipped as a single zero-Node Lean 4 binary with a Code Mode MCP server.**
 
-`flowshot` models every software surface — **Web, Electron, Desktop (Anomaly Rune & macOS AX), Mobile (iOS & Android), CLI, TUI, HTTP/REST, WebSocket, MCP, and Static Source Code (16 languages)** — as a deterministic Labeled Transition System backed by **104 machine-checked Lean 4 theorems** (0 `sorryAx`, 0 external Lean dependencies).
+`flowshot` models every software surface — **Web, Electron, Desktop (Anomaly Rune & macOS AX), Mobile (iOS & Android), CLI, TUI, HTTP/REST, WebSocket, MCP, and Static Source Code (17 languages)** — as a deterministic Labeled Transition System backed by **104 machine-checked Lean 4 theorems** (0 `sorryAx`, 0 external Lean dependencies).
 
 ## Key Capabilities
 
 - **Exhaustive Automatic Flow & State Discovery** — Deterministically explores reachable states across dropdowns, sidebars, accordions, tabs, radios, forms, scroll-reveal sections, CLI subcommands, TUI keybindings, HTTP endpoints, WebSocket ops, MCP tools/prompts, desktop apps, and mobile apps, while excluding destructive actions.
-- **Static Codeflow Algorithm & State-Machine Discovery (16 Languages)** — Extracts inter-procedural control-flow graphs (`if`/`else`, `switch`/`match`/`when`, loops, `try`/`catch`/`finally`, cross-file calls), finite state machines, end-to-end execution/error paths, provably disjoint dead blocks, and Mermaid subgraphs directly from source code (TypeScript, JavaScript, React, React Native, Solid, Vue, Svelte, Go, Java, Kotlin + Compose, Swift + SwiftUI, Python, PHP, Rust, YAML, JSON).
+- **Static Codeflow Algorithm & State-Machine Discovery (17 Languages)** — Extracts inter-procedural control-flow graphs (`if`/`else`, `switch`/`match`/`when`, loops, `try`/`catch`/`finally`, cross-file calls), finite state machines, end-to-end execution/error paths, provably disjoint dead blocks, and Mermaid subgraphs directly from source code (TypeScript, JavaScript, React, React Native, Solid, Vue, Svelte, Astro, Go, Java, Kotlin + Compose, Swift + SwiftUI, Python, PHP, Rust, YAML, JSON).
 - **Verified Path-Finding & Topology** — Shortest path (proven sound, complete, and minimal), all simple paths, constrained waypoint/avoidance paths, dead-ends, reachability partitions, and cycle witnesses over CLI, TUI, HTTP, WebSocket, and MCP.
 - **Causal Flight Recorder (Video, Network, Console & Motion Debugging)** — Records 30/60fps video, 0.25x/0.5x slow-motion, tiled PNG filmstrips, per-step clips, secret-redacted HAR 1.2 + network/WS/SSE logs, console/page errors, WAAPI/CLS/LoAF motion telemetry, reduced-motion checks, and regression diffs.
 - **Multi-Persona Auth & RBAC Leak Auditing** — Explores an app across isolated personas (e.g. anonymous vs. member vs. admin) using secret-safe storage states, sessions, or `$ENV_VAR` headers/cookies to build a Cross-Persona Access Matrix and catch privilege/route leaks.
@@ -66,7 +66,7 @@ cd lean && lake env lean Flowshot/Verify.lean
 
 ### System Prerequisites (Zero CLI/Node Dependencies)
 
-`flowshot` has **zero external CLI or Node dependencies** for its core product: the CLI, MCP server, static 16-language Codeflow analysis, and the CLI/TUI/HTTP/WebSocket/MCP surfaces all run from the single Lean 4 binary. Web/Electron automation drives the Chrome DevTools Protocol directly, so the only runtime requirements are an existing Chromium-based browser binary and, optionally, `ffmpeg`.
+`flowshot` has **zero external CLI or Node dependencies** for its core product: the CLI, MCP server, static 17-language Codeflow analysis, and the CLI/TUI/HTTP/WebSocket/MCP surfaces all run from the single Lean 4 binary. Web/Electron automation drives the Chrome DevTools Protocol directly, so the only runtime requirements are an existing Chromium-based browser binary and, optionally, `ffmpeg`.
 
 | Surface / Feature                                      | Requirement                                                                                                                                       | Install / Setup                                                                                                           |
 | :----------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------ |
@@ -88,7 +88,7 @@ ln -sf "$PWD/lean/.lake/build/bin/flowshot" /usr/local/bin/flowshot
 
 `flowshot` is designed MCP-first using **Code Mode** (modeled after Cloudflare's Code Mode pattern): `flowshot mcp` runs a pure JSON-RPC 2.0 stdio MCP server exposing a **single `code` tool** and **4 workflow prompts**. Agents write short JavaScript snippets against the typed `codemode.*` namespace instead of calling dozens of individual MCP tools, shrinking the stdio `tools/list` response from 23,419 chars to **5,742 chars** (~75% reduction).
 
-Scripts run inside a pure Lean 4, zero-Node sandboxed JavaScript runtime (`lean/Flowshot/CodeMode/*`) with zero external dependencies, fuel/parse-depth/call-depth/host-call caps, session-level workspace memory (`codemode.open_workspace`), and cached 16-language Codeflow IR. Key runtime behaviors:
+Scripts run inside a pure Lean 4, zero-Node sandboxed JavaScript runtime (`lean/Flowshot/CodeMode/*`) with zero external dependencies, fuel/parse-depth/call-depth/host-call caps, session-level workspace memory (`codemode.open_workspace`), and cached 17-language Codeflow IR. Key runtime behaviors:
 
 - **Input style:** pass either `async () => { ... }` (auto-invoked) or top-level statements with `await` and `return`.
 - **Discovery helpers:** `await codemode.search(query?)` searches visible operations and `await codemode.describe(name)` returns full parameter metadata.
@@ -180,7 +180,7 @@ Call the `code` MCP tool with `async () => { ... }` scripts against `codemode.*`
 Explore any surface into a workspace directory (`manifest.json`, `qa-report.json`, `screens/`, `trace/`, and optional `code-graph.json`):
 
 ```bash
-# Local web app + static route coverage & 16-language code linking
+# Local web app + static route coverage & 17-language code linking
 flowshot explore http://127.0.0.1:3000 --platform web --source ./src -o ./out/web
 
 # Template-deduplicated crawl for large multi-page web apps
@@ -188,6 +188,9 @@ flowshot crawl http://127.0.0.1:3000 --source ./src --max-depth 3 -o ./out/crawl
 
 # Signed-in web app reusing a persistent Chromium profile session or CDP endpoint
 flowshot explore http://127.0.0.1:3000 --session my-auth-session -o ./out/auth
+
+# Phone size, dark theme, the app's own data put back before each replay, and the shared footer left alone
+flowshot explore http://127.0.0.1:3000 --size 390x844 --theme dark --reset-cmd 'pnpm db:reset' --exclude-within footer -o ./out/phone
 flowshot explore http://127.0.0.1:3000 --cdp ws://127.0.0.1:9222/devtools/browser/... -o ./out/electron
 
 # HTTP/REST API (seeds GET endpoints from OpenAPI/Go/TS/etc. when --source is passed)
@@ -264,6 +267,9 @@ flowshot record http://127.0.0.1:3000 \
   --workspace ./out/web --from / --to /settings \
   --fps 60 --slow-mo 0.25 --check-reduced-motion \
   -o ./out/trace
+
+# Run your own steps, and fail when one fails
+flowshot record http://127.0.0.1:3000 --steps ./steps.json -o ./trace/steps
 
 # Inspect recorded telemetry
 flowshot trace ./out/trace --section summary

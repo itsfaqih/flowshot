@@ -349,7 +349,7 @@ private def extractStateMutation (stmtText : String) : Option (String × String)
     | _ => none
 
 -- ============================================================================
--- Static Finite State-Machine Discovery (16-Language Pure Lean)
+-- Static Finite State-Machine Discovery (17-Language Pure Lean)
 -- ============================================================================
 
 private def collectDownstreamMutations (cfg : CfgGraph) (startId : String) (stopIds : Std.HashSet String) :
@@ -381,7 +381,7 @@ private def collectDownstreamMutations (cfg : CfgGraph) (startId : String) (stop
               queue := queue ++ [e.toId]
     return found.toList
 
-/-- Automatically discover finite state machines from `CodeflowIR` across all 16 languages:
+/-- Automatically discover finite state machines from `CodeflowIR` across all 17 languages:
     1. `switch`/`match`/`when` state dispatchers and reducers (with arm-to-next-state transitions).
     2. State setter / hook / status-assignment machines within functions & components. -/
 def discoverStateMachines (ir : CodeflowIR) : List DiscoveredStateMachine :=

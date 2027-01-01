@@ -24,7 +24,7 @@ open Flowshot.Codeflow.Analyzers.Python
 open Flowshot.Codeflow.Analyzers.Data
 
 private def crossAdapterExts : List String :=
-  [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".svelte", ".vue", ".svelte.ts", ".svelte.js"]
+  [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".svelte", ".vue", ".astro", ".svelte.ts", ".svelte.js"]
 
 private def resolveCrossAdapterRelative (fromPath spec : String) (known : Std.HashSet String) : Option String :=
   if !spec.startsWith "." && !spec.startsWith "@/" && !spec.startsWith "$lib/" then none
@@ -53,6 +53,7 @@ private def extBucket (path : String) : Option String :=
      l.endsWith ".js" || l.endsWith ".jsx" || l.endsWith ".mjs" || l.endsWith ".cjs" then some "ts"
   else if l.endsWith ".svelte" then some "svelte"
   else if l.endsWith ".vue" then some "vue"
+  else if l.endsWith ".astro" then some "astro"
   else if l.endsWith ".go" then some "go"
   else if l.endsWith ".rs" then some "rust"
   else if l.endsWith ".php" then some "php"
@@ -64,7 +65,7 @@ private def extBucket (path : String) : Option String :=
   else if l.endsWith ".yml" || l.endsWith ".yaml" then some "yaml"
   else none
 
-/-- Deterministically analyze any set of virtual files across all 16 supported languages/frameworks,
+/-- Deterministically analyze any set of virtual files across all 17 supported languages/frameworks,
     resolve cross-adapter relative/dynamic imports (`.ts` <-> `.svelte` <-> `.vue`), canonically sort
     all outputs, and compute a deterministic FNV-1a digest. -/
 def analyzeFiles (files : List VirtualFile) (projectName : String := "workspace") : CodeflowIR :=
@@ -82,6 +83,7 @@ def analyzeFiles (files : List VirtualFile) (projectName : String := "workspace"
     if let some fs := buckets.get? "ts" then results := results.push (analyzeTypeScriptFiles fs.toList)
     if let some fs := buckets.get? "svelte" then results := results.push (analyzeSfcFiles fs.toList "svelte")
     if let some fs := buckets.get? "vue" then results := results.push (analyzeSfcFiles fs.toList "vue")
+    if let some fs := buckets.get? "astro" then results := results.push (analyzeSfcFiles fs.toList "astro")
     if let some fs := buckets.get? "go" then results := results.push (analyzeGoFiles fs.toList)
     if let some fs := buckets.get? "rust" then results := results.push (analyzeRustFiles fs.toList)
     if let some fs := buckets.get? "php" then results := results.push (analyzePhpFiles fs.toList)

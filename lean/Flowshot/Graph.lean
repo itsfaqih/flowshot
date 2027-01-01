@@ -10,6 +10,8 @@ structure Action where
   name : String
   target : String
   value : Option String := none
+  /-- Heading above the control, given when other controls share its role and name. -/
+  context : Option String := none
   deriving Repr, BEq, DecidableEq, Inhabited
 
 /-- Directed edge in the explored UI state graph. -/
@@ -62,7 +64,7 @@ def optionStringLt : Option String → Option String → Bool
     starve UI chrome. -/
 def actionKindRank (k : String) : Nat :=
   if k == "navigate" || k == "http" || k == "subcommand" then 0
-  else if k == "disclose" then 1
+  else if k == "disclose" || k == "scroll_reveal" then 1
   else if k == "click" || k == "submit_form" || k == "key" || k == "ws_send" || k == "mcp_call" then 2
   else if k == "bulk_click" then 3
   else 4

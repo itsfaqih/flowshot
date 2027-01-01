@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import Flowshot.Graph
 import Flowshot.Trace
+import Flowshot.Protocol
 import Flowshot.UrlPattern
 
 namespace Flowshot.Persona
@@ -26,6 +27,8 @@ structure PersonaSpec where
   headers : List (String × String) := []        -- values may use "$ENV_VAR" resolved at runtime
   cookies : List (String × String) := []
   loginSteps : List Action := []                -- fill values may use "$ENV_VAR" resolved at runtime
+  expectLocation : Option String := none        -- where the login must end, like "/home"
+  expectText : Option String := none            -- text the page must show once logged in
   startTarget : Option String := none           -- optional persona-specific landing URL
   allowedPatterns : List String := []           -- routes/locations this persona MUST be able to reach
   forbiddenPatterns : List String := []         -- routes/locations this persona MUST NOT reach (RBAC boundary)
@@ -39,7 +42,10 @@ structure PersonaGraphSummary where
   outDir : String
   discovered : List DiscoveredState
   transitions : List Transition
+  /-- What kept the persona from being explored at all: the login or the first page failed. -/
   errors : List String := []
+  /-- Errors met on the way in a run that did work. -/
+  stepErrors : List String := []
   deriving Repr, BEq, Inhabited
 
 /-- One row in the cross-persona Access Matrix for a canonical location/route. -/
@@ -49,12 +55,15 @@ structure LocationAccessRow where
   unreachableBy : List String
   exclusiveTo : Option String := none           -- `some p` when only persona `p` can reach this location
   controlsByPersona : List (String × List String) := []
+  /-- Personas that reached this location while none of its controls were tried: it lies at the depth
+      or step limit, or has no controls. Nothing is known about what they can do here. -/
+  controlsNotTried : List String := []
   deriving Repr, BEq, Inhabited
 
 /-- A verified RBAC / authorization or auth-gate finding across personas. -/
 structure AccessFinding where
   severity : String      -- "critical" | "warning" | "info"
-  kind : String          -- "forbidden_leak" | "missing_expected" | "role_exclusive_diff" | "auth_error"
+  kind : String          -- "forbidden_leak" | "missing_expected" | "role_exclusive_diff" | "auth_error" | "step_errors"
   personaId : String
   location : String
   summary : String
@@ -167,14 +176,16 @@ def buildLocationMatrix (runs : List PersonaGraphSummary) : List LocationAccessR
         let names := dedupStrings (r.transitions.filterMap fun tr =>
           if stateIds.contains tr.fromState then some (tr.action.role ++ ":" ++ tr.action.name)
           else none)
-        some (r.personaId, names)
+        if names.isEmpty then none else some (r.personaId, names)
     { location := loc, reachableBy := reachable, unreachableBy := unreachable,
-      exclusiveTo := excl, controlsByPersona := ctrls }
+      exclusiveTo := excl, controlsByPersona := ctrls
+      controlsNotTried := reachable.filter fun p => !ctrls.any (·.1 == p) }
 
 /-- Audit RBAC boundaries across all personas:
     1. `forbidden_leak` (critical): persona reached a state matching `forbiddenPatterns`
     2. `missing_expected` (warning): persona failed to reach a state matching `allowedPatterns`
-    3. `auth_error` (warning): persona hit runtime/HTTP errors during exploration. -/
+    3. `auth_error` (critical): the login or the first page failed, so nothing was explored
+    4. `step_errors` (warning): the run worked and met errors on the way. -/
 def auditPersonaAccess (specs : List PersonaSpec) (runs : List PersonaGraphSummary)
     (target platform : String) : PersonaMatrixReport :=
   let rows := buildLocationMatrix runs
@@ -209,12 +220,19 @@ def auditPersonaAccess (specs : List PersonaSpec) (runs : List PersonaGraphSumma
               replayPath := []
             }
         let authErrs : List AccessFinding :=
-          if !run.errors.isEmpty || run.discovered.isEmpty then
+          if !run.errors.isEmpty || run.discovered.all (·.location.startsWith "error:") then
             [{ severity := "critical"
                kind := "auth_error"
                personaId := sp.id
                location := target
-               summary := s!"Persona `{sp.id}` ({sp.role}) failed exploration/auth ({run.discovered.length} states, {run.errors.length} errors)"
+               summary := s!"Persona `{sp.id}` ({sp.role}) could not be explored: {(run.errors ++ run.stepErrors).headD "no state was reached"}"
+               replayPath := [] }]
+          else if !run.stepErrors.isEmpty then
+            [{ severity := "warning"
+               kind := "step_errors"
+               personaId := sp.id
+               location := target
+               summary := s!"Persona `{sp.id}` ({sp.role}) met {run.stepErrors.length} error(s) on the way, the first: {run.stepErrors.headD ""}"
                replayPath := [] }]
           else []
         leaks ++ missing ++ authErrs
@@ -247,6 +265,8 @@ instance : ToJson PersonaSpec where
       ("headers", kvListToJson p.headers),
       ("cookies", kvListToJson p.cookies),
       ("loginSteps", toJson p.loginSteps),
+      ("expectLocation", toJson p.expectLocation),
+      ("expectText", toJson p.expectText),
       ("startTarget", match p.startTarget with | some s => toJson s | none => Json.null),
       ("allowedPatterns", toJson p.allowedPatterns),
       ("forbiddenPatterns", toJson p.forbiddenPatterns)
@@ -260,9 +280,9 @@ instance : FromJson PersonaSpec where
     let sessionName := (j.getObjVal? "sessionName").bind Json.getStr? |>.toOption
     let headers := (j.getObjVal? "headers").toOption.map kvListFromJson |>.getD []
     let cookies := (j.getObjVal? "cookies").toOption.map kvListFromJson |>.getD []
-    let loginSteps : List Action := match (j.getObjVal? "loginSteps").bind Json.getArr? with
-      | .ok arr => arr.toList.filterMap fun item => (fromJson? item).toOption
-      | .error _ => []
+    let loginSteps ← match Flowshot.Protocol.parseWrittenSteps j "loginSteps" with
+      | .ok steps => pure steps
+      | .error e => throw s!"persona `{id}`: {e}"
     let defaultAuth :=
       if storageStatePath.isSome then "storage_state"
       else if sessionName.isSome then "session"
@@ -276,6 +296,8 @@ instance : FromJson PersonaSpec where
       | .error _ => []
     pure {
       id, role, authKind, storageStatePath, sessionName, headers, cookies, loginSteps,
+      expectLocation := (j.getObjValAs? String "expectLocation").toOption
+      expectText := (j.getObjValAs? String "expectText").toOption
       startTarget, allowedPatterns := strArr "allowedPatterns", forbiddenPatterns := strArr "forbiddenPatterns"
     }
 
@@ -285,7 +307,8 @@ instance : ToJson LocationAccessRow where
     ("reachableBy", toJson r.reachableBy),
     ("unreachableBy", toJson r.unreachableBy),
     ("exclusiveTo", match r.exclusiveTo with | some s => toJson s | none => Json.null),
-    ("controlsByPersona", Json.mkObj (r.controlsByPersona.map fun (p, cs) => (p, toJson cs)))
+    ("controlsByPersona", Json.mkObj (r.controlsByPersona.map fun (p, cs) => (p, toJson cs))),
+    ("controlsNotTried", toJson r.controlsNotTried)
   ]
 
 instance : ToJson AccessFinding where

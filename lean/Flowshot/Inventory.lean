@@ -113,7 +113,7 @@ def routeFromAstro (rel : String) : Option String :=
       | some raw =>
           let segs := raw.splitOn "/"
           let leaf := segs.reverse.headD ""
-          if leaf == "404" || leaf == "500" || segs.any (fun p => p.startsWith "_") then none
+          if segs.any (fun p => p.startsWith "_") then none
           else
             let trimmed :=
               match segs.reverse with
@@ -260,7 +260,11 @@ def resolveHtmlScriptEntry (htmlRel htmlContent : String) (knownRelPaths : List 
               else none
   candidates.headD htmlRel
 
-private def webTargetKinds : List String := ["route", "page", "modal", "state"]
+/-- Kind of a page that is shown instead of another one (Astro's `404.astro`). No link leads to it,
+    so it is listed and linked to code but is not part of the coverage audit. -/
+def errorPageKind : String := "error_page"
+
+private def webTargetKinds : List String := ["route", "page", "modal", "state", errorPageKind]
 private def nativeTargetKinds : List String := ["scene", "screen", "modal", "state"]
 private def cliTargetKinds : List String := ["command", "subcommand", "state"]
 private def tuiTargetKinds : List String := ["tui_view", "screen", "state"]
@@ -335,6 +339,28 @@ private def isTestOrFakeSource (rel : String) : Bool :=
   hasSubstr lower "/fakes/" || hasSubstr lower "/testkit/" || hasSubstr lower "/mocks/" ||
   hasSubstr lower "/__tests__/" || hasSubstr lower "/fixtures/"
 
+/-- The quoted value right after `key:` in a piece of source. -/
+private def quotedField (source key : String) : Option String :=
+  match source.splitOn (key ++ ":") with
+  | _ :: after :: _ =>
+      let t := after.trimAsciiStart.toString
+      ["\"", "'", "`"].findSome? fun q =>
+        if t.startsWith q then some (((t.drop 1).toString.splitOn q).headD "") else none
+  | _ => none
+
+/-- Routes declared as object literals: `{ method: "POST", path: "api/projects", … }`, in either
+    order, as typed API contracts write them. -/
+def extractRouteLiterals (source : String) : List (String × String) :=
+  let verbs := ["GET", "POST", "PUT", "PATCH", "DELETE"]
+  let chunks := source.splitOn "method:"
+  (chunks.zip (chunks.drop 1)).filterMap fun (before, after) => do
+    let meth ← quotedField ("method:" ++ (after.take 20).toString) "method"
+    if !verbs.contains meth.toUpper then none
+    let inLiteral := ((after.take 300).toString.splitOn "}").headD ""
+    let lead := ((before.splitOn "{").getLast?).getD ""
+    let path ← (quotedField inLiteral "path").orElse fun _ => quotedField lead "path"
+    some (meth.toUpper, if path.startsWith "/" then path else "/" ++ path)
+
 private def extractProtocolTargets (rel content : String) : List StaticTarget :=
   if isTestOrFakeSource rel then []
   else
@@ -370,6 +396,8 @@ private def extractProtocolTargets (rel content : String) : List StaticTarget :=
       if pathPart.startsWith "/" then
         some { id := s!"endpoint:{meth} {pathPart}", kind := "endpoint", pattern := s!"{meth} {pathPart}", sourceFile := rel }
       else none
+  let literalRoutes := (extractRouteLiterals content).map fun (meth, path) =>
+    { id := s!"endpoint:{meth} {path}", kind := "endpoint", pattern := s!"{meth} {path}", sourceFile := rel : StaticTarget }
   let openApiRoutes := extractOpenApiTargets rel content
   let wsMarkers := ["ws.on(\"", "socket.on(\"", "| \"ping\" =>", "| \"topology\" =>"]
   let wsEvents := wsMarkers.take 2 |>.flatMap fun m =>
@@ -379,7 +407,7 @@ private def extractProtocolTargets (rel content : String) : List StaticTarget :=
   let mcpTools := mcpMarkers.flatMap fun m =>
     (extractQuotedAfterMarker content m).map fun t =>
       { id := "mcp_tool:" ++ t, kind := "mcp_tool", pattern := "mcp:/tool/" ++ t, sourceFile := rel }
-  httpRoutes ++ openApiRoutes ++ wsEvents ++ mcpTools
+  httpRoutes ++ literalRoutes ++ openApiRoutes ++ wsEvents ++ mcpTools
 
 /-- Filter auto-extracted static targets to those relevant for the active platform. -/
 def filterInventoryForPlatform (targets : List StaticTarget) (platform : String) : List StaticTarget :=
@@ -397,21 +425,32 @@ def filterInventoryForPlatform (targets : List StaticTarget) (platform : String)
 def extractStaticInventoryFromFiles (files : List (String × String)) : List StaticTarget :=
   let sortedFiles := (files.toArray.qsort (fun a b => a.1 < b.1)).toList
   let knownRelPaths := sortedFiles.map (·.1)
+  let isAstro := knownRelPaths.any fun rel => (afterMarker rel "src/pages/").isSome && rel.endsWith ".astro"
   let initial :=
     sortedFiles.foldl (fun (acc : List StaticTarget × Bool × List (String × String)) (rel, content) =>
       let (targs, hasWeb, htmls) := acc
       let addIfNew (ts : List StaticTarget) (t : StaticTarget) : List StaticTarget :=
         if ts.any (fun x => x.id == t.id) then ts else t :: ts
+      -- In an Astro project a script under `src/pages` answers a request, like `robots.txt.ts`
+      let astroEndpoint? :=
+        if !isAstro then none
+        else (afterMarker rel "src/pages/").bind fun rest => (stripExt rest [".ts", ".js"]).map fun raw =>
+          "GET " ++ formatRouteFromSegments (raw.splitOn "/")
       let webRoute? :=
         routeFromNextApp rel
-        |>.orElse (fun _ => routeFromNextPages rel)
+        |>.orElse (fun _ => if astroEndpoint?.isSome then none else routeFromNextPages rel)
         |>.orElse (fun _ => routeFromSvelteKit rel)
         |>.orElse (fun _ => routeFromAstro rel)
         |>.orElse (fun _ => routeFromTanStack rel)
       let (targs1, hasWeb1) :=
         match webRoute? with
-        | some r => (addIfNew targs { id := "route:" ++ r, kind := "route", pattern := r, sourceFile := rel }, true)
-        | none => (targs, hasWeb)
+        | some r =>
+            let kind := if isAstro && ["/404", "/500"].any (r.endsWith ·) then errorPageKind else "route"
+            (addIfNew targs { id := "route:" ++ r, kind, pattern := r, sourceFile := rel }, true)
+        | none =>
+            match astroEndpoint? with
+            | some e => (addIfNew targs { id := "endpoint:" ++ e, kind := "endpoint", pattern := e, sourceFile := rel }, hasWeb)
+            | none => (targs, hasWeb)
       let (targs2, hasWeb2) :=
         if rel.endsWith "/router.tsx" || rel.endsWith "/router.ts" || rel == "router.tsx" || rel == "router.ts" then
           let cr := extractCodeTanStackRoutes content rel

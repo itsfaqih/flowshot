@@ -12,13 +12,13 @@ open Flowshot.Graph
 private instance : LawfulBEq Action where
   eq_of_beq {a b} h := by
     cases a; cases b
-    change (_ && (_ && (_ && (_ && _)))) = true at h
+    change (_ && (_ && (_ && (_ && (_ && _))))) = true at h
     simp only [Bool.and_eq_true, beq_iff_eq] at h
-    rcases h with ⟨rfl, rfl, rfl, rfl, rfl⟩
+    rcases h with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
     rfl
   rfl {a} := by
     cases a
-    change (_ && (_ && (_ && (_ && _)))) = true
+    change (_ && (_ && (_ && (_ && (_ && _))))) = true
     simp
 
 private instance : LawfulBEq Transition where

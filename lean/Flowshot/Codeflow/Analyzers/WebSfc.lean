@@ -37,6 +37,47 @@ private def extractTagBody (content openTag closeTag : String) : Option (String 
           let startLine := (before.splitOn "\n").length + (attrs.splitOn "\n").length - 1
           some (body, max 1 startLine)
 
+/-- Keep only the line breaks, so code after this text keeps its line number. -/
+private def onlyNewlines (s : String) : String :=
+  String.join (List.replicate ((s.splitOn "\n").length - 1) "\n")
+
+/-- The value of `src="…"` in a tag's attributes. -/
+private def srcAttribute (attrs : String) : Option String :=
+  match attrs.splitOn "src=\"" with
+  | _ :: after :: _ => some ((after.splitOn "\"").headD "")
+  | _ => none
+
+/-- Every `<script>` body of a markup text, at its own line, with everything else blanked. A script
+    that points to a file (`<script src="./x.ts">`) counts as an import of that file. -/
+private def scriptsOf (markup : String) : String :=
+  match markup.splitOn "<script" with
+  | [] => ""
+  | before :: pieces =>
+      onlyNewlines before ++ String.join (pieces.map fun piece =>
+        match piece.splitOn ">" with
+        | [] | [_] => onlyNewlines piece
+        | attrs :: more =>
+            let inner := String.intercalate ">" more
+            let parts := inner.splitOn "</script>"
+            let linked := match srcAttribute attrs with
+              | some src => if src.startsWith "." || src.startsWith "@/" then "import \"" ++ src ++ "\";" else ""
+              | none => ""
+            onlyNewlines attrs ++ linked ++ parts.headD "" ++ "\n;" ++
+              -- the added line break stands for one of the breaks after the script
+              ((onlyNewlines (String.intercalate "</script>" (parts.drop 1))).drop 1).toString)
+
+/-- An Astro file as (code, markup): the code between the `---` fences plus every `<script>`, and the
+    template under it. Both keep the line numbers of the file. -/
+private def splitAstro (content : String) : String × String :=
+  if !content.trimAsciiStart.toString.startsWith "---" then (scriptsOf content, content)
+  else
+    match content.splitOn "---" with
+    | before :: code :: rest =>
+        let markup := String.intercalate "---" rest
+        let front := onlyNewlines before ++ code
+        (front ++ ";" ++ scriptsOf markup, onlyNewlines (before ++ code) ++ markup)
+    | _ => (scriptsOf content, content)
+
 private def isPascalTag (s : String) : Bool :=
   match s.toList with
   | c :: _ => c.isUpper
@@ -70,7 +111,7 @@ private def parseSfcScript (filePath moduleId compName : String) (scriptBody : S
             let d := getDirectory filePath
             if d == "." then spec else d ++ "/" ++ spec
         let norm := normalizePath raw
-        let cands := [norm, norm ++ ".svelte", norm ++ ".vue", norm ++ ".ts", norm ++ ".js"]
+        let cands := [norm, norm ++ ".svelte", norm ++ ".vue", norm ++ ".astro", norm ++ ".ts", norm ++ ".js"]
         cands.find? (fun c => known.contains c)
 
     let mut i : Nat := 0
@@ -104,6 +145,23 @@ private def parseSfcScript (filePath moduleId compName : String) (scriptBody : S
         let mut cur := i + 1
         let mut isTypeOnly := false
         if cur < n && tokens[cur]!.value == "type" then isTypeOnly := true; cur := cur + 1
+        -- `import "./x"` has no names and no `from`
+        if cur < n && tokens[cur]!.kind == .str then
+          let spec := stripStringQuotes tokens[cur]!.value
+          let rMod := (resolveSpec spec).map makeModuleId
+          let sp := makeSpan filePath tokens startIdx cur
+          imports := imports.push {
+            specifier := spec, resolvedModuleId := rMod,
+            isExternal := rMod.isNone && !spec.startsWith ".", isTypeOnly := false,
+            specifiers := [], span := sp
+          }
+          if let some tm := rMod then
+            let eid := makeModuleEdgeId moduleId tm "import"
+            if tm != moduleId && !edgeDedup.contains eid then
+              edgeDedup := edgeDedup.insert eid
+              modEdges := modEdges.push { id := eid, fromModuleId := moduleId, toModuleId := tm, kind := "import", specifiers := [], line := sp.startLine }
+          i := cur + 1
+          continue
         let mut specs : Array ImportSpecifier := #[]
         while cur < n && tokens[cur]!.value != "from" && tokens[cur]!.value != ";" && tokens[cur]!.kind != .eof do
           if tokens[cur]!.value == "{" then
@@ -235,11 +293,12 @@ private def extractMarkupChildren (filePath cmpId compName markup : String)
       lineNo := lineNo + 1
     return (rNodes.toList, rEdges.toList, cEdges.toList)
 
-/-- Deterministic Lean 4 analyzer for Svelte 4/5 SFC (`.svelte`) and Vue 3 SFC (`.vue`). -/
+/-- Deterministic Lean 4 analyzer for Svelte 4/5 (`.svelte`), Vue 3 (`.vue`) and Astro (`.astro`) files. -/
 def analyzeSfcFiles (files : List VirtualFile) (framework : String) : LanguageAnalysisResult :=
   Id.run do
     let isSvelte := framework == "svelte"
-    let ext := if isSvelte then ".svelte" else ".vue"
+    let isAstro := framework == "astro"
+    let ext := "." ++ framework
     let sorted := (files.map fun f => { f with path := normalizePath f.path }).toArray.qsort (fun a b => a.path < b.path)
     let mut known : Std.HashSet String := {}
     let mut compByModId : Std.HashMap String (String × String) := {}
@@ -262,11 +321,13 @@ def analyzeSfcFiles (files : List VirtualFile) (framework : String) : LanguageAn
       let lc := countLines f.content
       let rootSpan : SourceSpan := { file := f.path, startLine := 1, startCol := 1, endLine := max 1 lc, endCol := 1 }
       let (imps, mEdges, syms, hooks, impByLocal) :=
-        match extractTagBody f.content "<script" "</script>" with
+        if isAstro then parseSfcScript f.path mid cname (splitAstro f.content).1 1 known false
+        else match extractTagBody f.content "<script" "</script>" with
         | some (body, sl) => parseSfcScript f.path mid cname body sl known isSvelte
         | none => ([], [], [], [], {})
       let markup :=
         if isSvelte then f.content
+        else if isAstro then (splitAstro f.content).2
         else match extractTagBody f.content "<template" "</template>" with
              | some (body, _) => body
              | none => ""

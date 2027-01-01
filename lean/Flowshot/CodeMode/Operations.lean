@@ -6,6 +6,8 @@ import Flowshot.Persona
 import Flowshot.Codeflow.FlowDiscovery
 import Flowshot.Codeflow.Zoom
 import Flowshot.Runtime.Fs
+import Flowshot.Runtime.Driver
+import Flowshot.Protocol
 import Flowshot.Runtime.Record
 import Flowshot.Runtime.PersonaRunner
 import Flowshot.Runtime.Engine
@@ -21,6 +23,8 @@ open Flowshot.Persona
 open Flowshot.Codeflow.FlowDiscovery
 open Flowshot.Codeflow.Zoom
 open Flowshot.Runtime.Fs
+open Flowshot.Runtime.Driver
+open Flowshot.Protocol
 open Flowshot.Runtime.Record
 open Flowshot.Runtime.PersonaRunner
 open Flowshot.Runtime.Engine
@@ -59,6 +63,11 @@ private def readContainedJson (outDir : System.FilePath) (rel : String) : IO Jso
       pure (match Json.parse raw with
         | .ok j => j
         | .error _ => toJson raw)
+
+private def webOptionsOf (args : Json) : IO WebOptions :=
+  readWebOptions (getBoolD args "reducedMotion" false) (getOptStr args "theme") (getOptStr args "size")
+    (getOptStr args "initScript") (getOptStr args "storageState") (getOptStr args "excludeWithin")
+    (getNatOpt args "settleTimeoutMs")
 
 /-- Dispatch one Code Mode operation against the shared engine context, matching the behavior of
     the legacy MCP tool handlers but returning structured JSON values and image attachments. -/
@@ -121,7 +130,7 @@ def dispatchOperation (ctx : Flowshot.Runtime.Engine.EngineContext) (name : Stri
       pure { value := metaObj, images := images }
   | "audit_coverage" =>
       let report ← queryCoverage ctx outDir? srcDir? ((getOptStr args "platform").getD "web")
-      pure { value := toJson report }
+      pure { value := report }
   | "link_code" =>
       let (_, linkRep) ← queryCodeLinks ctx outDir? srcDir? true
       pure { value := toJson linkRep }
@@ -179,7 +188,16 @@ def dispatchOperation (ctx : Flowshot.Runtime.Engine.EngineContext) (name : Stri
   | "get_qa_checklist" =>
       let outDir ← resolveOutDir ctx outDir?
       let j ← readContainedJson outDir "qa-report.json"
-      pure { value := j }
+      let platform := (j.getObjVal? "platform").bind Json.getStr? |>.toOption |>.getD "web"
+      -- The coverage of the report covers the source that the run was given, which may be none
+      let active? ← ctx.activeSourceDir.get
+      match srcDir?.orElse (fun _ => active?.map (·.toString)) with
+      | some src =>
+          let audit ← queryCoverage ctx outDir? (some src) platform
+          pure { value := (j.setObjVal! "coverage" audit).setObjVal! "coverageSource" (toJson src) }
+      | none =>
+          let note := "the source the run was given, if any; pass sourceDir to check against the routes in your code"
+          pure { value := j.setObjVal! "coverageSource" (toJson note) }
   | "list_screens" =>
       let outDir ← resolveOutDir ctx outDir?
       let j ← readContainedJson outDir "manifest.json"
@@ -201,12 +219,15 @@ def dispatchOperation (ctx : Flowshot.Runtime.Engine.EngineContext) (name : Stri
         samples := getNatD args "samples" 2,
         templateDedup := true, quiet := true,
         session? := getOptStr args "session", cdp? := getOptStr args "cdp"
+        web := ← webOptionsOf args, exclude := getStrArray args "exclude", resetCmd? := getOptStr args "resetCmd"
       }
       pure { value := Json.mkObj [
         ("outDir", toJson summary.outDir.toString), ("platform", toJson "web"),
         ("discoveredCount", toJson summary.discoveredCount), ("transitionCount", toJson summary.transitionCount),
         ("stepsExecuted", toJson summary.stepsExecuted), ("errorCount", toJson summary.errorCount),
-        ("budgetExhausted", toJson summary.budgetExhausted),
+        ("warnings", toJson summary.warnings),
+        ("complete", toJson summary.complete), ("budgetExhausted", toJson summary.budgetExhausted),
+        ("failedSteps", toJson summary.failedSteps),
         ("mappedScreens", toJson summary.mappedScreens), ("orphanComponents", toJson summary.orphanComponents)
       ] }
   | "record_flow" =>
@@ -222,14 +243,14 @@ def dispatchOperation (ctx : Flowshot.Runtime.Engine.EngineContext) (name : Stri
                 }
             | .error _ => none
         | .error _ => []
-      let parseSteps : List Action :=
-        match (args.getObjVal? "steps").bind Json.getArr? with
-        | .ok arr => arr.toList.filterMap fun item => (fromJson? item).toOption
-        | .error _ => []
-      let persona? : Option PersonaSpec :=
+      let steps ← IO.ofExcept (parseWrittenSteps args "steps")
+      let platform := (getOptStr args "platform").getD "web"
+      let persona? : Option PersonaSpec ←
         match args.getObjVal? "persona" with
-        | .ok pj => (fromJson? pj).toOption
-        | .error _ => none
+        | .ok .null | .error _ => pure none
+        | .ok pj => match fromJson? pj with
+          | .ok p => pure (some p)
+          | .error e => throw (IO.userError s!"Invalid persona: {e}")
       let outPath := System.FilePath.mk ((getOptStr args "outputDir").getD "flowshot-trace")
       let (payload, stripB64?) ← runRecordFlow ctx {
         target := (getOptStr args "target").getD ""
@@ -241,7 +262,7 @@ def dispatchOperation (ctx : Flowshot.Runtime.Engine.EngineContext) (name : Stri
         toQ? := getOptStr args "to"
         mustQs := getStrArray args "mustVisit"
         avoidQs := getStrArray args "avoidStates"
-        steps := parseSteps
+        steps
         video := getBoolD args "video" true
         fps := getNatD args "fps" 30
         cursor := getBoolD args "cursor" true
@@ -265,6 +286,8 @@ def dispatchOperation (ctx : Flowshot.Runtime.Engine.EngineContext) (name : Stri
         scene? := getOptStr args "scene"
         persona?
         baselineTraceDir? := (getOptStr args "baselineTraceDir").map System.FilePath.mk
+        theme := (getOptStr args "theme").getD "dark", size := (getOptStr args "size").getD "1280x800"
+        web := ← (if platform == "desktop" then pure {} else webOptionsOf args)
       }
       let images : Array ImageAttachment :=
         match stripB64? with
@@ -293,9 +316,9 @@ def dispatchOperation (ctx : Flowshot.Runtime.Engine.EngineContext) (name : Stri
   | "record_mark" =>
       let label ← match getOptStr args "label" with
         | some s => pure s | none => throw (IO.userError "Missing required `label`")
-      let act? : Option Action := match args.getObjVal? "action" with
-        | .ok aj => (fromJson? aj).toOption
-        | .error _ => none
+      let act? : Option Action ← match args.getObjVal? "action" with
+        | .ok .null | .error _ => pure none
+        | .ok aj => some <$> IO.ofExcept (parseWrittenStep aj)
       let settle := getNatD args "settleMs" 150
       let mk ← runRecordMark ctx label act? settle
       pure { value := mk }
@@ -382,7 +405,7 @@ def dispatchOperation (ctx : Flowshot.Runtime.Engine.EngineContext) (name : Stri
         (getNatD args "maxDepth" 2)
         (getNatD args "maxStates" 35)
         (getNatD args "maxSteps" 60)
-        (getOptStr args "cdp") true
+        (getOptStr args "cdp") true (← webOptionsOf args) (getStrArray args "exclude")
       pure { value := toJson matrix }
   | "diff_personas" =>
       let entries : List (PersonaSpec × System.FilePath) ←
@@ -417,12 +440,16 @@ def dispatchOperation (ctx : Flowshot.Runtime.Engine.EngineContext) (name : Stri
         extraArgs := (getStrArray args "extraArgs").toArray, wsMessages := getStrArray args "wsMessages",
         seedFile? := (getOptStr args "seedFile").map System.FilePath.mk,
         focusSymbol? := getOptStr args "focusSymbol"
+        web := ← (if getOptStr args "platform" == some "desktop" then pure {} else webOptionsOf args)
+        exclude := getStrArray args "exclude", resetCmd? := getOptStr args "resetCmd"
       }
       pure { value := Json.mkObj [
         ("outDir", toJson summary.outDir.toString), ("platform", toJson summary.platform),
         ("discoveredCount", toJson summary.discoveredCount), ("transitionCount", toJson summary.transitionCount),
         ("stepsExecuted", toJson summary.stepsExecuted), ("errorCount", toJson summary.errorCount),
+        ("warnings", toJson summary.warnings),
         ("complete", toJson summary.complete), ("budgetExhausted", toJson summary.budgetExhausted),
+        ("failedSteps", toJson summary.failedSteps),
         ("mappedScreens", toJson summary.mappedScreens), ("orphanComponents", toJson summary.orphanComponents)
       ] }
   | other => throw (IO.userError s!"Unknown operation: {other}")

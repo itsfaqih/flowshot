@@ -29,6 +29,7 @@ open Flowshot.Codeflow.Analyze
 open Flowshot.Codeflow.FlowDiscovery
 open Flowshot.Protocol
 open Flowshot.Trace
+open Flowshot.Runtime.Cdp (noPageMarker)
 open Flowshot.Runtime.Driver
 open Flowshot.Runtime.Record
 
@@ -57,11 +58,67 @@ structure ExploreSummary where
   mappedScreens : Nat
   orphanComponents : Nat
   codeDigest : Option String
+  warnings : List String := []
+  /-- Steps and pages that failed, so what they lead to is not in the map. -/
+  failedSteps : Nat := 0
   deriving Repr, Inhabited
 
 private def makeStateId (location structSig : String) (templateDedup : Bool) : String :=
   let key := if templateDedup then structSig else location ++ "\n" ++ structSig
   (fnv1a64Hex key |>.take 12).toString
+
+/-- Names of the buttons of a page, without repeats and with digit runs replaced. It is part of a web
+    state's identity, because swapping "Add" for "Remove" leaves the page's structure as it was.
+    Links, items of long lists, and the scroll step are left out: they vary with content. -/
+private def controlsKey (snap : DriverSnapshot) : String :=
+  let names := snap.actions.filterMap fun a =>
+    if ["click", "disclose", "submit_form"].contains a.kind then
+      some (a.role ++ ":" ++ a.name.toLower)
+    else none
+  let noDigits (n : String) : String :=
+    String.ofList <| (n.toList.foldl (fun acc c =>
+      if c.isDigit then (if acc.head? == some '#' then acc else '#' :: acc) else c :: acc) []).reverse
+  String.intercalate "\n" (dedupSorted (names.map noDigits))
+
+/-- What a state was not able to show or offer: transparent controls, or nothing at all. -/
+private def stateWarnings (stateId : String) (snap : DriverSnapshot) (web : Bool) : List String :=
+  let blank :=
+    if web && snap.text.isEmpty && snap.actions.isEmpty && snap.tree.isEmpty then
+      [s!"{snap.url} ({stateId}): the page shows no text and no controls"]
+    else []
+  if snap.transparentControls.isEmpty then blank
+  else
+    let n := snap.transparentControls.length
+    let shown := String.intercalate ", " (snap.transparentControls.take 5)
+    let more := if n > 5 then s!" and {n - 5} more" else ""
+    blank ++ [s!"{snap.url} ({stateId}): {n} control(s) not explored because they stay at opacity 0: {shown}{more}"]
+
+/-- One-line run status that never hides errors or skipped controls behind `COMPLETE`. -/
+def ExploreSummary.statusLine (s : ExploreSummary) : String :=
+  let base :=
+    if s.complete then "COMPLETE"
+    else if s.failedSteps > 0 then s!"INCOMPLETE ({s.failedSteps} of {s.stepsExecuted} steps failed)"
+    else if s.budgetExhausted then "INCOMPLETE (budget exhausted)"
+    else "INCOMPLETE"
+  let notes :=
+    (if s.errorCount > 0 then [s!"{s.errorCount} error(s)"] else []) ++
+    (if s.warnings.isEmpty then [] else [s!"{s.warnings.length} warning(s)"])
+  if notes.isEmpty then base else s!"{base} with {String.intercalate " and " notes}"
+
+/-- Print one line of progress at once, also when stdout is a file or a pipe. -/
+private def progress (quiet : Bool) (line : String) : IO Unit := do
+  if !quiet then
+    IO.println line
+    (← IO.getStdout).flush
+
+/-- Replace a report file in one step, so a run stopped half-way never leaves a cut-off file. -/
+private def writeReport (path : System.FilePath) (content : String) : IO Unit := do
+  let part := System.FilePath.mk (path.toString ++ ".part")
+  IO.FS.writeFile part content
+  IO.FS.rename part path
+
+private def actionLabel (a : Action) : String :=
+  a.name ++ (a.context.map fun c => s!" ({c})").getD ""
 
 private structure CrawlErrorRecord where
   url : String
@@ -71,23 +128,42 @@ private structure ExampleRecord where
   url : String
   visited : Bool
 
-private def addExample (mp : Std.HashMap String (List ExampleRecord)) (stateId url : String) (visited : Bool) :
-    Std.HashMap String (List ExampleRecord) :=
-  let existing := mp.getD stateId []
-  if existing.any (fun e => e.url == url) then mp
-  else mp.insert stateId (existing ++ [ExampleRecord.mk url visited])
+/-- Per-state facts that only the report files need. -/
+private structure StateMaps where
+  examples : Std.HashMap String (List ExampleRecord) := {}
+  kind : Std.HashMap String String := {}
+  pattern : Std.HashMap String String := {}
+  struct : Std.HashMap String String := {}
+
+private def StateMaps.addExample (m : StateMaps) (stateId url : String) (visited : Bool) : StateMaps :=
+  let existing := m.examples.getD stateId []
+  if existing.any (fun e => e.url == url) then m
+  else { m with examples := m.examples.insert stateId (existing ++ [ExampleRecord.mk url visited]) }
+
+private def StateMaps.addState (m : StateMaps) (stateId kind pattern struct : String) : StateMaps :=
+  { m with
+    kind := m.kind.insert stateId kind
+    pattern := m.pattern.insert stateId pattern
+    struct := m.struct.insert stateId struct }
+
+/-- Say in a state's title how many other controls lead to it: `Home · Menu (+2 more)`. -/
+private def titleWithTriggers (transitions : List Transition) (st : DiscoveredState) : DiscoveredState :=
+  let names := (transitions.filterMap fun t =>
+    if t.toState == st.id && t.fromState != st.id && t.action.kind != "navigate" then
+      some (actionLabel t.action)
+    else none).eraseDups
+  let others := names.filter fun n => !st.title.endsWith (" · " ++ n)
+  if others.isEmpty || others.length == names.length then st
+  else { st with title := s!"{st.title} (+{others.length} more)" }
 
 private def buildManifestJson (startTarget : String) (viewportW viewportH pagesVisited urlsMatched statesExplored : Nat)
     (createdAt : String) (durationMs : Nat)
     (discovered : List DiscoveredState) (transitions : List Transition)
-    (examplesByState : Std.HashMap String (List ExampleRecord))
-    (kindByState : Std.HashMap String String)
-    (patternByState : Std.HashMap String String)
-    (structByState : Std.HashMap String String)
+    (maps : StateMaps)
     (errors : List CrawlErrorRecord) : Json :=
   let screens := discovered.map fun st =>
     let reached? := transitions.find? (fun t => t.toState == st.id && t.fromState != st.id)
-    let screenKind := kindByState.getD st.id (match reached? with
+    let screenKind := maps.kind.getD st.id (match reached? with
       | some tr => if tr.action.kind == "navigate" then "page" else "state"
       | none => "page")
     let reachedJson := match reached? with
@@ -96,13 +172,13 @@ private def buildManifestJson (startTarget : String) (viewportW viewportH pagesV
           ("screenId", toJson tr.fromState),
           ("trigger", Json.mkObj [
             ("role", toJson tr.action.role),
-            ("name", toJson tr.action.name)
+            ("name", toJson (actionLabel tr.action))
           ])
         ]
-    let exs := examplesByState.getD st.id [{ url := st.location, visited := true }]
+    let exs := maps.examples.getD st.id [{ url := st.location, visited := true }]
     let exJson := exs.map fun e => Json.mkObj [("url", toJson e.url), ("visited", toJson e.visited)]
-    let urlPat := patternByState.getD st.id st.location
-    let structHash := (fnv1a64Hex (structByState.getD st.id "") |>.take 12).toString
+    let urlPat := maps.pattern.getD st.id st.location
+    let structHash := (fnv1a64Hex (maps.struct.getD st.id "") |>.take 12).toString
     Json.mkObj [
       ("kind", toJson screenKind),
       ("id", toJson st.id),
@@ -132,7 +208,8 @@ private def buildManifestJson (startTarget : String) (viewportW viewportH pagesV
 
 private def buildQaReportJson (platform startTarget : String) (stepsExecuted : Nat)
     (discovered : List DiscoveredState) (transitions : List Transition)
-    (errors : List String) (coverage : CoverageReport) : Json :=
+    (errors : List String) (coverage : CoverageReport) (warnings : List String := [])
+    (failedSteps : Nat := 0) (noEffect textOnly : List String := []) (isPartial : Bool := false) : Json :=
   Json.mkObj [
     ("version", toJson (1 : Nat)),
     ("platform", toJson platform),
@@ -143,11 +220,18 @@ private def buildQaReportJson (platform startTarget : String) (stepsExecuted : N
       ("transitions", toJson transitions.length),
       ("stepsExecuted", toJson stepsExecuted),
       ("errors", toJson errors.length),
+      ("failedSteps", toJson failedSteps),
       ("budgetExhausted", toJson coverage.budgetExhausted)
     ]),
     ("discovered", toJson discovered),
     ("transitions", toJson transitions),
     ("errors", toJson errors),
+    ("warnings", toJson warnings),
+    -- Presses that left the page as it was, and presses that changed only its text.
+    ("noEffect", toJson noEffect),
+    ("textOnlyChanges", toJson textOnly),
+    -- True while the run is going on, and so also after it was stopped half-way.
+    ("partial", toJson isPartial),
     ("coverage", toJson coverage)
   ]
 
@@ -185,183 +269,288 @@ private def slugPrefixPattern (url : String) : Option String :=
           else some ("/" ++ String.intercalate "/" (revInit.reverse ++ [":slug"]))
       | [] => none
 
+/-- The targets a coverage audit counts: an error page is left out, because no link leads to it. -/
+def auditedTargets (inventory : List StaticTarget) (platform : String) : List StaticTarget :=
+  (filterInventoryForPlatform inventory platform).filter (·.kind != errorPageKind)
+
+/-- What a coverage audit against these targets cannot tell. -/
+def inventoryWarnings (targets : List StaticTarget) (platform : String) (sourceDir : System.FilePath) : List String :=
+  let declare := "declare them in flowshot.inventory.json to have them audited"
+  match targets with
+  | [] => [s!"no {platform} routes were recognised in {sourceDir}, so its coverage was not checked; {declare}"]
+  | [t] =>
+      if t.id == "page:/" then
+        [s!"only the entry page was recognised in {sourceDir}; routes the code matches itself are not read, so {declare}"]
+      else []
+  | _ =>
+      let others := targets.filter fun t => t.kind == "endpoint" && !t.pattern.startsWith "GET "
+      if platform != "http" || others.isEmpty then []
+      else
+        let shown := String.intercalate ", " ((others.take 8).map (·.pattern))
+        let more := if others.length > 8 then s!" and {others.length - 8} more" else ""
+        [s!"{others.length} endpoint(s) were not requested, because only GET requests are sent: {shown}{more}"]
+
+/-- The routes the source code declares for this platform, and a warning when it declares none:
+    an empty list would otherwise read as full coverage. -/
+private def sourceTargets (sourceDir? : Option System.FilePath) (platform : String) :
+    IO (List StaticTarget × List String) := do
+  match sourceDir? with
+  | none => pure ([], [])
+  | some sd =>
+      let targets := auditedTargets (← extractStaticInventory sd) platform
+      pure (targets, inventoryWarnings targets platform sd)
+
+private structure CrawlPage where
+  url : String
+  fromId? : Option String := none
+  trigger? : Option Action := none
+  depth : Nat := 0
+  replayPath : List Action := []
+  deriving Inhabited
+
+/-- The controls of one crawled page that are still to be pressed. -/
+private structure ClickPage where
+  url : String
+  title : String
+  id : String
+  depth : Nat
+  replayPath : List Action
+  /-- Each control, and whether it shows up only after scrolling down. -/
+  controls : List (Action × Bool)
+
+private def navigateTo (url : String) : Action :=
+  { kind := "navigate", role := "link", name := url, target := url }
+
+private def scrollAction : Action :=
+  { kind := "scroll_reveal", role := "page", name := "Scroll down the page", target := "page" }
+
+/-- A control with the same role and name is pressed on this many pages of a crawl at most. -/
+private def maxPressesPerControl : Nat := 4
+
 /-- Template-deduplicated crawl mode (`flowshot crawl`) running in pure Lean 4:
-    captures one screenshot per layout template, learns URL parameters (`:id` & `:slug`),
-    records matched-without-visit examples, and explores interactive state controls per page. -/
+    captures one screenshot per layout template, learns URL parameters (`:id` & `:slug`) and records
+    matched-without-visit examples. Pages come first; the controls are pressed afterwards, one per
+    page in turn, so a page full of buttons cannot use up the budget of the pages behind it. Links
+    found behind a control join the page queue. -/
 private def runTemplateCrawl (driver : AppDriver) (opts : ExploreOptions) : IO ExploreSummary := do
   let screensDir := opts.outDir / "screens"
   IO.FS.createDirAll screensDir
   let createdAt ← nowIsoUtc
   let startMonoMs ← IO.monoMsNow
+  let (targets, sourceWarnings) ← sourceTargets opts.sourceDir driver.platform
 
   let mut discovered : Array DiscoveredState := #[]
   let mut transitions : Array Transition := #[]
   let mut errors : Array CrawlErrorRecord := #[]
-  let mut examplesByState : Std.HashMap String (List ExampleRecord) := {}
-  let mut kindByState : Std.HashMap String String := {}
-  let mut patternByState : Std.HashMap String String := {}
-  let mut structByState : Std.HashMap String String := {}
-  let mut capturedScreens : Std.HashSet String := {}
+  let mut maps : StateMaps := {}
+  let mut known : Std.HashSet String := {}
+  let mut warnings : List String := sourceWarnings
   let mut visitedUrls : Std.HashSet String := {}
   let mut queuedUrls : Std.HashSet String := {}
   let mut patternVisits : Std.HashMap String Nat := {}
   let mut patternState : Std.HashMap String String := {}
   let mut slugPrefixCounts : Std.HashMap String (Std.HashSet String) := {}
+  let mut presses : Std.HashMap String Nat := {}
   let mut pagesVisited : Nat := 0
   let mut urlsMatched : Nat := 0
   let mut statesExplored : Nat := 0
   let mut stepsExecuted : Nat := 0
+  let mut failedSteps : Nat := 0
+  let mut lastWriteMs := startMonoMs
 
-  -- Queue entries: (url, fromScreenId?, trigger?, depth, replayPath)
-  let mut queue : List (String × Option String × Option Action × Nat × List Action) :=
-    [(driver.startTarget, none, none, 0, [])]
+  let mut queue : List CrawlPage := [{ url := driver.startTarget }]
+  let mut clickPages : List ClickPage := []
+  let mut needsReset := false
   queuedUrls := queuedUrls.insert driver.startTarget
 
+  let write (discovered : List DiscoveredState) (transitions : List Transition) (maps : StateMaps)
+      (errors : List CrawlErrorRecord) (warnings : List String)
+      (pagesVisited urlsMatched statesExplored stepsExecuted failedSteps : Nat)
+      (budgetExhausted isPartial : Bool) : IO CoverageReport := do
+    let coverage := auditCoverage targets discovered transitions budgetExhausted
+    let durationMs := (← IO.monoMsNow) - startMonoMs
+    let titled := discovered.map (titleWithTriggers transitions)
+    writeReport (opts.outDir / "manifest.json")
+      (buildManifestJson driver.startTarget driver.viewportWidth driver.viewportHeight
+        pagesVisited urlsMatched statesExplored createdAt durationMs titled transitions maps errors).pretty
+    writeReport (opts.outDir / "qa-report.json")
+      (buildQaReportJson driver.platform driver.startTarget stepsExecuted titled transitions
+        (errors.map fun e => s!"{e.url}: {e.message}") coverage warnings failedSteps
+        (isPartial := isPartial)).pretty
+    pure coverage
+
   try
-    while !queue.isEmpty && pagesVisited < opts.maxStates && stepsExecuted < opts.maxSteps do
-      let (url, fromId?, trigger?, depth, replayPath) := queue.head!
-      queue := queue.tail!
-      if visitedUrls.contains url then continue
+    while stepsExecuted < opts.maxSteps do
+      let now ← IO.monoMsNow
+      if now - lastWriteMs > 5000 then
+        lastWriteMs := now
+        let _ ← write discovered.toList transitions.toList maps errors.toList warnings pagesVisited
+          urlsMatched statesExplored stepsExecuted failedSteps true true
+      if !queue.isEmpty && pagesVisited < opts.maxStates then
+        let page := queue.head!
+        queue := queue.tail!
+        let url := page.url
+        if visitedUrls.contains url then continue
 
-      let basePat := locationPatternOf url
-      let effectivePat :=
-        match slugPrefixPattern url with
-        | some sp =>
-            let vals := slugPrefixCounts.getD sp {}
-            if vals.size >= 3 then sp else basePat
-        | none => basePat
-      let prevVisits := patternVisits.getD effectivePat 0
-      let isParamPat := (effectivePat.splitOn ":id").length > 1 || (effectivePat.splitOn ":slug").length > 1
-      if isParamPat && prevVisits >= opts.samplesPerPattern then
-        if let some sid := patternState.get? effectivePat then
-          examplesByState := addExample examplesByState sid url false
-          urlsMatched := urlsMatched + 1
-          visitedUrls := visitedUrls.insert url
-          continue
-
-      visitedUrls := visitedUrls.insert url
-      pagesVisited := pagesVisited + 1
-      stepsExecuted := stepsExecuted + 1
-
-      let snap? : Except String DriverSnapshot ←
-        try
-          if url == driver.startTarget && fromId?.isNone then
-            driver.reset
-          else
-            driver.perform { kind := "navigate", role := "link", name := url, target := url }
-          Except.ok <$> driver.snapshot
-        catch err =>
-          pure (Except.error (toString err))
-
-      match snap? with
-      | .error msg =>
-          errors := errors.push { url, message := msg }
-      | .ok snap =>
-          visitedUrls := visitedUrls.insert snap.url
-          if snap.httpStatus >= 400 then
-            errors := errors.push { url := snap.url, message := s!"HTTP {snap.httpStatus}" }
+        let basePat := locationPatternOf url
+        let effectivePat :=
+          match slugPrefixPattern url with
+          | some sp => if (slugPrefixCounts.getD sp {}).size >= 3 then sp else basePat
+          | none => basePat
+        let prevVisits := patternVisits.getD effectivePat 0
+        let isParamPat := (effectivePat.splitOn ":id").length > 1 || (effectivePat.splitOn ":slug").length > 1
+        visitedUrls := visitedUrls.insert url
+        if isParamPat && prevVisits >= opts.samplesPerPattern then
+          if let some sid := patternState.get? effectivePat then
+            maps := maps.addExample sid url false
+            urlsMatched := urlsMatched + 1
             continue
-          for e in snap.errors do
-            errors := errors.push { url := snap.url, message := e }
-          let structSig := structureOf snap.tree
-          let sid := makeStateId snap.location structSig true
-          let isNew := !capturedScreens.contains sid
 
-          patternVisits := patternVisits.insert effectivePat (prevVisits + 1)
-          if !patternState.contains effectivePat then
-            patternState := patternState.insert effectivePat sid
-          examplesByState := addExample examplesByState sid snap.url true
-          if !patternByState.contains sid then
-            patternByState := patternByState.insert sid effectivePat
+        pagesVisited := pagesVisited + 1
+        stepsExecuted := stepsExecuted + 1
+        let snap? : Except String DriverSnapshot ←
+          try
+            if page.fromId?.isNone then driver.reset else driver.perform (navigateTo url)
+            Except.ok <$> driver.snapshot
+          catch err => pure (Except.error (toString err))
+        match snap? with
+        | .error msg =>
+            -- Without its first page there is nothing to crawl: the run fails instead of ending empty
+            if page.fromId?.isNone then throw (IO.userError msg)
+            if (msg.splitOn noPageMarker).length > 1 then warnings := warnings ++ [msg]
+            else
+              failedSteps := failedSteps + 1
+              errors := errors.push { url, message := msg }
+        | .ok snap =>
+            visitedUrls := visitedUrls.insert snap.url
+            if snap.httpStatus >= 400 then
+              errors := errors.push { url := snap.url, message := s!"HTTP {snap.httpStatus}" }
+              progress opts.quiet s!"error  {snap.url} HTTP {snap.httpStatus}"
+              continue
+            for e in snap.errors do errors := errors.push { url := snap.url, message := e }
+            let structSig := structureOf snap.tree
+            let sid := makeStateId snap.location structSig true
+            let isNew := !known.contains sid
 
-          if isNew then
-            capturedScreens := capturedScreens.insert sid
-            kindByState := kindByState.insert sid "page"
-            structByState := structByState.insert sid structSig
-            discovered := discovered.push {
-              id := sid, title := snap.title, location := effectivePat,
-              depth, replayPath
-            }
-            if let (some fid, some act) := (fromId?, trigger?) then
-              transitions := transitions.push { fromState := fid, action := act, toState := sid }
-            try
-              driver.screenshot (screensDir / (sid ++ ".png"))
-            catch err =>
-              errors := errors.push { url := snap.url, message := s!"screenshot {sid}: {err}" }
+            patternVisits := patternVisits.insert effectivePat (prevVisits + 1)
+            if !patternState.contains effectivePat then
+              patternState := patternState.insert effectivePat sid
+            maps := maps.addExample sid snap.url true
+            progress opts.quiet s!"page[d={page.depth}] {sid}{if isNew then "" else " (known layout)"} {snap.url} \"{snap.title}\""
 
-          let safeActions := snap.actions.filter (isSafeAction opts.destructiveKeywords)
-          -- Record slug counts for link learning before enqueuing
-          for act in safeActions do
-            if act.kind == "navigate" then
-              if let some sp := slugPrefixPattern act.target then
-                let cur := slugPrefixCounts.getD sp {}
-                slugPrefixCounts := slugPrefixCounts.insert sp (cur.insert act.target)
-
-          -- Explore interactive state controls (click actions) on this page
-          let clickActions := safeActions.filter (fun a => a.kind != "navigate")
-          for cact in clickActions do
-            if stepsExecuted >= opts.maxSteps then break
-            stepsExecuted := stepsExecuted + 1
-            statesExplored := statesExplored + 1
-            let stateSnap? : Except String DriverSnapshot ←
+            let mut revealed : List Action := []
+            if isNew then
+              known := known.insert sid
+              warnings := warnings ++ stateWarnings sid snap true
+              maps := maps.addState sid "page" effectivePat structSig
+              discovered := discovered.push {
+                id := sid, title := snap.title, location := effectivePat,
+                depth := page.depth, replayPath := page.replayPath
+              }
+              if let (some fid, some act) := (page.fromId?, page.trigger?) then
+                transitions := transitions.push { fromState := fid, action := act, toState := sid }
               try
-                driver.perform cact
-                Except.ok <$> driver.snapshot
+                driver.screenshot (screensDir / (sid ++ ".png"))
               catch err =>
-                pure (Except.error (toString err))
-            match stateSnap? with
-            | .error msg =>
-                errors := errors.push { url := snap.url, message := s!"{cact.name}: {msg}" }
-            | .ok ssnap =>
-                let sStruct := structureOf ssnap.tree
-                let stateId := makeStateId ssnap.location sStruct true
-                if !capturedScreens.contains stateId then
-                  capturedScreens := capturedScreens.insert stateId
-                  kindByState := kindByState.insert stateId "state"
-                  structByState := structByState.insert stateId sStruct
-                  examplesByState := addExample examplesByState stateId ssnap.url true
-                  patternByState := patternByState.insert stateId (locationPatternOf ssnap.url)
-                  let stateTitle := s!"{snap.title} · {cact.name}"
-                  discovered := discovered.push {
-                    id := stateId, title := stateTitle, location := locationPatternOf ssnap.url,
-                    depth := depth + 1, replayPath := replayPath ++ [cact]
-                  }
-                  transitions := transitions.push { fromState := sid, action := cact, toState := stateId }
-                  try
-                    driver.screenshot (screensDir / (stateId ++ ".png"))
-                  catch err =>
-                    errors := errors.push { url := ssnap.url, message := s!"screenshot {stateId}: {err}" }
-            -- Reload page cleanly before next click control if more remain
-            try
-              driver.perform { kind := "navigate", role := "link", name := snap.url, target := snap.url }
-            catch _ => pure ()
+                errors := errors.push { url := snap.url, message := s!"screenshot {sid}: {err}" }
+              if snap.actions.any (·.kind == "scroll_reveal") then
+                try
+                  driver.perform scrollAction
+                  let down ← driver.snapshot
+                  let before := snap.actions.map (·.target)
+                  revealed := down.actions.filter fun a => a.kind != "scroll_reveal" && !before.contains a.target
+                  for e in down.errors do errors := errors.push { url := snap.url, message := e }
+                catch err =>
+                  errors := errors.push { url := snap.url, message := s!"scrolling down: {err}" }
 
-          -- Enqueue discovered links in deterministic DOM order
-          if depth < opts.maxDepth then
-            for act in safeActions do
-              if act.kind == "navigate" && !queuedUrls.contains act.target && !visitedUrls.contains act.target then
-                queuedUrls := queuedUrls.insert act.target
-                queue := queue ++ [(act.target, some sid, some act, depth + 1, replayPath ++ [act])]
+            let safe (acts : List Action) := acts.filter fun a =>
+              a.kind != "scroll_reveal" && isSafeAction opts.destructiveKeywords a
+            let links := (safe (snap.actions ++ revealed)).filter (·.kind == "navigate")
+            -- Record slug counts for link learning before enqueuing
+            for act in links do
+              if let some sp := slugPrefixPattern act.target then
+                slugPrefixCounts := slugPrefixCounts.insert sp ((slugPrefixCounts.getD sp {}).insert act.target)
+            let controls := ((safe snap.actions).filter (·.kind != "navigate")).map (·, false) ++
+              ((safe revealed).filter (·.kind != "navigate")).map (·, true)
+            if !controls.isEmpty then
+              clickPages := clickPages ++ [{
+                url := snap.url, title := snap.title, id := sid, depth := page.depth,
+                replayPath := page.replayPath, controls }]
+            -- Enqueue discovered links in deterministic DOM order
+            if page.depth < opts.maxDepth then
+              for act in links do
+                if !queuedUrls.contains act.target && !visitedUrls.contains act.target then
+                  queuedUrls := queuedUrls.insert act.target
+                  queue := queue ++ [{
+                    url := act.target, fromId? := some sid, trigger? := some act,
+                    depth := page.depth + 1, replayPath := page.replayPath ++ [act] }]
+      else if let page :: otherPages := clickPages then
+        let (cact, needsScroll) :: rest := page.controls | clickPages := otherPages; continue
+        clickPages := if rest.isEmpty then otherPages else otherPages ++ [{ page with controls := rest }]
+        let tried := presses.getD cact.target 0
+        if tried >= maxPressesPerControl then continue
+        presses := presses.insert cact.target (tried + 1)
+        stepsExecuted := stepsExecuted + 1
+        statesExplored := statesExplored + 1
+        let stateSnap? : Except String DriverSnapshot ←
+          try
+            -- A control that changed the page can have stored the change, so start clean after one
+            if needsReset then driver.reset
+            driver.perform (navigateTo page.url)
+            if needsScroll then driver.perform scrollAction
+            driver.perform cact
+            Except.ok <$> driver.snapshot
+          catch err => pure (Except.error (toString err))
+        needsReset := true
+        match stateSnap? with
+        | .error msg =>
+            failedSteps := failedSteps + 1
+            errors := errors.push { url := page.url, message := s!"{actionLabel cact}: {msg}" }
+        | .ok ssnap =>
+            for e in ssnap.errors do errors := errors.push { url := ssnap.url, message := e }
+            if ssnap.httpStatus >= 400 then
+              errors := errors.push { url := ssnap.url, message := s!"HTTP {ssnap.httpStatus}" }
+              continue
+            let sStruct := structureOf ssnap.tree
+            let stateId := makeStateId ssnap.location sStruct true
+            needsReset := stateId != page.id
+            progress opts.quiet s!"press  {page.id} --[{cact.role} \"{actionLabel cact}\"]--> {stateId}"
+            let steps := page.replayPath ++ (if needsScroll then [scrollAction] else []) ++ [cact]
+            if !known.contains stateId then
+              known := known.insert stateId
+              warnings := warnings ++ stateWarnings stateId ssnap true
+              maps := (maps.addState stateId "state" (locationPatternOf ssnap.url) sStruct).addExample stateId ssnap.url true
+              discovered := discovered.push {
+                id := stateId, title := s!"{page.title} · {actionLabel cact}",
+                location := locationPatternOf ssnap.url, depth := page.depth + 1, replayPath := steps
+              }
+              try
+                driver.screenshot (screensDir / (stateId ++ ".png"))
+              catch err =>
+                errors := errors.push { url := ssnap.url, message := s!"screenshot {stateId}: {err}" }
+            if stateId != page.id then
+              transitions := (addTransition transitions.toList { fromState := page.id, action := cact, toState := stateId }).toArray
+            if page.depth < opts.maxDepth then
+              for act in ssnap.actions do
+                if act.kind == "navigate" && isSafeAction opts.destructiveKeywords act &&
+                    !queuedUrls.contains act.target && !visitedUrls.contains act.target then
+                  queuedUrls := queuedUrls.insert act.target
+                  queue := queue ++ [{
+                    url := act.target, fromId? := some stateId, trigger? := some act,
+                    depth := page.depth + 1, replayPath := steps ++ [act] }]
+      else break
   finally
     driver.close
 
   let discList := discovered.toList
   let transList := transitions.toList
-  let targets ← match opts.sourceDir with
-    | some sd => do
-        let all ← extractStaticInventory sd
-        pure (filterInventoryForPlatform all driver.platform)
-    | none => pure []
-  let budgetExhausted := !queue.isEmpty
-  let coverage := auditCoverage targets discList transList budgetExhausted
-  let durationMs := (← IO.monoMsNow) - startMonoMs
-  let manifestJson := buildManifestJson driver.startTarget driver.viewportWidth driver.viewportHeight
-    pagesVisited urlsMatched statesExplored createdAt durationMs discList transList
-    examplesByState kindByState patternByState structByState errors.toList
-  let qaJson := buildQaReportJson driver.platform driver.startTarget stepsExecuted
-    discList transList (errors.toList.map fun e => s!"{e.url}: {e.message}") coverage
-  IO.FS.writeFile (opts.outDir / "manifest.json") manifestJson.pretty
-  IO.FS.writeFile (opts.outDir / "qa-report.json") qaJson.pretty
+  let budgetExhausted := queue.any (fun p => !visitedUrls.contains p.url) || !clickPages.isEmpty
+  if budgetExhausted then
+    let pages := (queue.filter fun p => !visitedUrls.contains p.url).length
+    let controls := clickPages.foldl (fun n p => n + p.controls.length) 0
+    warnings := warnings ++ [s!"the budget ended with {pages} page(s) not visited and {controls} control(s) not pressed"]
+  let coverage ← write discList transList maps errors.toList warnings pagesVisited urlsMatched
+    statesExplored stepsExecuted failedSteps budgetExhausted false
 
   let mut mappedScreens : Nat := 0
   let mut orphanComponents : Nat := 0
@@ -380,20 +569,23 @@ private def runTemplateCrawl (driver : AppDriver) (opts : ExploreOptions) : IO E
     transitionCount := transList.length
     stepsExecuted
     errorCount := errors.size
-    complete := coverage.complete
+    complete := coverage.complete && failedSteps == 0
     budgetExhausted
     mappedScreens
     orphanComponents
     codeDigest
+    warnings
+    failedSteps
   }
 
 /-- Run the complete Lean 4 verified BFS state-graph exploration in-process (Zero-Node, Zero-IPC). -/
 def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSummary := do
   if opts.templateDedup then
     return ← runTemplateCrawl driver opts
-
   let screensDir := opts.outDir / "screens"
   IO.FS.createDirAll screensDir
+  let web := driver.platform == "web" || driver.platform == "electron"
+  let (targets, sourceWarnings) ← sourceTargets opts.sourceDir driver.platform
 
   let cfg : ExplorerConfig := {
     maxDepth := opts.maxDepth
@@ -403,19 +595,46 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
   }
   let mut sess := initSession cfg
   let mut errors : Array CrawlErrorRecord := #[]
-  let mut examplesByState : Std.HashMap String (List ExampleRecord) := {}
-  let mut kindByState : Std.HashMap String String := {}
-  let mut patternByState : Std.HashMap String String := {}
-  let mut structByState : Std.HashMap String String := {}
+  let mut maps : StateMaps := {}
   let mut titleByState : Std.HashMap String String := {}
-  let mut capturedScreens : Std.HashMap String Bool := {}
+  let mut textByState : Std.HashMap String String := {}
+  let mut targetsByState : Std.HashMap String (List String) := {}
+  let mut warnings : List String := sourceWarnings
+  let mut noEffect : Array String := #[]
+  let mut textOnly : Array String := #[]
+  let mut failedSteps : Nat := 0
   let mut traceSteps : Array StepMarker := #[]
   let mut traceConsole : Array ConsoleEntry := #[]
   let mut traceNetwork : Array NetworkEntry := #[]
   let mut traceMotion : Array MotionSample := #[]
 
+  -- Where opening a URL from a page (not from behind a control) leads; `none` when it failed.
+  let mut opened : Std.HashMap String (Option String) := {}
+  let mut seenLinks : Std.HashSet String := {}
+  let mut scrolledLocations : Std.HashSet String := {}
+  -- Links behind a control whose URL was already opened from a page: tried again only at the end.
+  let mut later : List PendingWork := []
+  let mut lastPass := false
+
   let createdAt ← nowIsoUtc
   let startMonoMs ← IO.monoMsNow
+  let mut lastWriteMs := startMonoMs
+
+  let write (sess : InteractiveSession) (maps : StateMaps) (errors : List CrawlErrorRecord)
+      (warnings : List String) (failedSteps : Nat) (noEffect textOnly : Array String)
+      (budgetExhausted isPartial : Bool) : IO CoverageReport := do
+    let coverage := auditCoverage targets sess.discovered sess.transitions budgetExhausted
+    let durationMs := (← IO.monoMsNow) - startMonoMs
+    let titled := sess.discovered.map (titleWithTriggers sess.transitions)
+    writeReport (opts.outDir / "manifest.json")
+      (buildManifestJson driver.startTarget driver.viewportWidth driver.viewportHeight
+        sess.discovered.length 0 sess.stepsExecuted createdAt durationMs titled sess.transitions
+        maps errors).pretty
+    writeReport (opts.outDir / "qa-report.json")
+      (buildQaReportJson driver.platform driver.startTarget sess.stepsExecuted titled sess.transitions
+        (errors.map fun e => s!"{e.url}: {e.message}") coverage warnings failedSteps
+        noEffect.toList textOnly.toList isPartial).pretty
+    pure coverage
 
   try
     driver.reset
@@ -430,27 +649,40 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
       else startSnap.location
     if startSnap.httpStatus >= 400 then
       errors := errors.push { url := startSnap.url, message := s!"HTTP {startSnap.httpStatus}" }
-    let startStruct := structureOf startSnap.tree
-    let startId := makeStateId startLoc startStruct false
-    examplesByState := addExample examplesByState startId startSnap.url true
-    kindByState := kindByState.insert startId "page"
-    patternByState := patternByState.insert startId startLoc
-    structByState := structByState.insert startId startStruct
+    let stateIdOf (location : String) (snap : DriverSnapshot) : String :=
+      let sig := structureOf snap.tree
+      makeStateId location (if web then sig ++ "\n" ++ controlsKey snap else sig) false
+    let startId := stateIdOf startLoc startSnap
+    maps := (maps.addState startId "page" startLoc (structureOf startSnap.tree)).addExample startId startSnap.url true
     titleByState := titleByState.insert startId startSnap.title
+    textByState := textByState.insert startId startSnap.text
+    targetsByState := targetsByState.insert startId (startSnap.actions.map (·.target))
+    warnings := warnings ++ stateWarnings startId startSnap web
     try
       driver.screenshot (screensDir / (startId ++ ".png"))
-      capturedScreens := capturedScreens.insert startId true
     catch err =>
       errors := errors.push { url := startSnap.url, message := s!"screenshot {startId}: {err}" }
 
     sess := observeStart sess startId startSnap.title startLoc startSnap.actions
-    if !opts.quiet then
-      IO.println s!"state[d=0] {startId} {startSnap.location} \"{startSnap.title}\""
+    for a in startSnap.actions do
+      if a.kind == "navigate" then seenLinks := seenLinks.insert a.target
+      if a.kind == "scroll_reveal" then scrolledLocations := scrolledLocations.insert startLoc
+    progress opts.quiet s!"state[d=0] {startId} {startSnap.location} \"{startSnap.title}\""
 
     -- Deterministic Lean 4 BFS exploration loop
     let mut dirtyFromClick := false
-    while !sess.queue.isEmpty && sess.stepsExecuted < sess.config.maxSteps do
+    while sess.stepsExecuted < sess.config.maxSteps do
+      if sess.queue.isEmpty then
+        if later.isEmpty then break
+        sess := { sess with queue := later }
+        later := []
+        lastPass := true
+      let now ← IO.monoMsNow
+      if now - lastWriteMs > 5000 then
+        lastWriteMs := now
+        let _ ← write sess maps errors.toList warnings failedSteps noEffect textOnly true true
       let (cmd, sessNext) := popNext sess
+      let sessBefore := sess
       sess := sessNext
       match cmd with
       | .done _ => break
@@ -458,6 +690,19 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
           let stepIdx := traceSteps.size
           let tStepStart := (← IO.monoMsNow) - startMonoMs
           let isPureNav := work.action.kind == "navigate" && work.replayPath.all (fun a => a.kind == "navigate")
+          if web && work.action.kind == "navigate" then
+            if let some dest? := opened.get? work.action.target then
+              if isPureNav then
+                -- Opening the same URL from a page again leads to the same state: no browser step
+                sess := { sess with stepsExecuted := sessBefore.stepsExecuted }
+                if let some toId := dest? then
+                  let again : Transition := { fromState := work.fromState, action := work.action, toState := toId }
+                  sess := { sess with transitions := addTransition sess.transitions again }
+                continue
+              else if !lastPass then
+                sess := { sess with stepsExecuted := sessBefore.stepsExecuted }
+                later := later ++ [work]
+                continue
           let stepResult? : Except String DriverSnapshot ←
             try
               match driver.runPath with
@@ -479,14 +724,21 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
             catch err =>
               pure (Except.error (toString err))
           let tStepEnd := (← IO.monoMsNow) - startMonoMs
+          let label := actionLabel work.action
           match stepResult? with
           | .error msg =>
+              if isPureNav then opened := opened.insert work.action.target none
+              if (msg.splitOn noPageMarker).length > 1 then
+                warnings := warnings ++ [s!"{work.fromState} --[{label}]--> {msg}"]
+                continue
+              failedSteps := failedSteps + 1
               traceSteps := traceSteps.push {
                 stepIndex := stepIdx, action := work.action, label := work.action.name,
                 fromState := work.fromState, toState := "", tStartMs := tStepStart, tEndMs := tStepEnd
               }
               traceConsole := traceConsole.push { tMs := tStepEnd, level := "error", text := msg, stepIndex := some stepIdx }
-              errors := errors.push { url := driver.startTarget, message := s!"step {work.fromState} --[{work.action.name}]--> {msg}" }
+              errors := errors.push { url := driver.startTarget, message := s!"step {work.fromState} --[{label}]--> {msg}" }
+              progress opts.quiet s!"failed {work.fromState} --[{work.action.role} \"{label}\"]--> {msg}"
               sess := recordError sess work msg
           | .ok nextSnap =>
               for c in nextSnap.consoleEntries do traceConsole := traceConsole.push { c with stepIndex := some stepIdx }
@@ -500,64 +752,80 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
                 else nextSnap.httpStatus >= 400
               if isFatalHttp then
                 let msg := s!"HTTP {nextSnap.httpStatus}"
+                if isPureNav then opened := opened.insert work.action.target none
                 traceSteps := traceSteps.push {
                   stepIndex := stepIdx, action := work.action, label := work.action.name,
                   fromState := work.fromState, toState := s!"error:http_{nextSnap.httpStatus}",
                   tStartMs := tStepStart, tEndMs := tStepEnd
                 }
                 errors := errors.push { url := nextSnap.url, message := msg }
+                progress opts.quiet s!"error  {work.fromState} --[{work.action.role} \"{label}\"]--> {nextSnap.url} {msg}"
                 sess := recordError sess work msg
                 continue
               for e in nextSnap.errors do errors := errors.push { url := nextSnap.url, message := e }
-              let nextStruct := structureOf nextSnap.tree
-              let toId := makeStateId nextSnap.location nextStruct false
+              let isScroll := work.action.kind == "scroll_reveal"
+              -- After scrolling, only what was not there before is new; the rest is explored already
+              let before := targetsByState.getD work.fromState []
+              let shown := if isScroll then nextSnap.actions.filter (!before.contains ·.target) else nextSnap.actions
+              let toId :=
+                if isScroll && !shown.any (fun a => a.kind != "navigate" && a.kind != "scroll_reveal") then work.fromState
+                else stateIdOf nextSnap.location nextSnap
+              let actions := shown.filter fun a =>
+                a.kind != "scroll_reveal" || !scrolledLocations.contains nextSnap.location
+              if actions.any (·.kind == "scroll_reveal") then
+                scrolledLocations := scrolledLocations.insert nextSnap.location
+              if isPureNav then opened := opened.insert work.action.target (some toId)
               traceSteps := traceSteps.push {
                 stepIndex := stepIdx, action := work.action, label := work.action.name,
                 fromState := work.fromState, toState := toId, tStartMs := tStepStart, tEndMs := tStepEnd
               }
+              if toId == work.fromState && web && work.action.kind != "navigate" && !isScroll then
+                let line := s!"{work.fromState} --[{work.action.role} \"{label}\"]"
+                if textByState.getD work.fromState "" == nextSnap.text then noEffect := noEffect.push line
+                else textOnly := textOnly.push line
               let isNew := !sessionHasState sess toId
               let fromTitle := titleByState.getD work.fromState startSnap.title
               let displayTitle :=
                 if work.action.kind != "navigate" &&
                    (nextSnap.title == fromTitle || fromTitle.startsWith (nextSnap.title ++ " · ")) &&
                    toId != work.fromState then
-                  nextSnap.title ++ " · " ++ work.action.name
+                  nextSnap.title ++ " · " ++ label
                 else nextSnap.title
-              examplesByState := addExample examplesByState toId nextSnap.url true
-              if !opts.quiet then
-                IO.println s!"edge   {work.fromState} --[{work.action.role} \"{work.action.name}\"]--> {toId}"
-              if isNew then
-                if !opts.quiet then
-                  IO.println s!"state[d={work.depth + 1}] {toId} {nextSnap.location} \"{displayTitle}\""
-                kindByState := kindByState.insert toId (if work.action.kind == "navigate" then "page" else "state")
-                patternByState := patternByState.insert toId nextSnap.location
-                structByState := structByState.insert toId nextStruct
+              maps := maps.addExample toId nextSnap.url true
+              progress opts.quiet s!"edge   {work.fromState} --[{work.action.role} \"{label}\"]--> {toId}"
+              if isNew && sess.discovered.length < sess.config.maxStates then
+                progress opts.quiet s!"state[d={work.depth + 1}] {toId} {nextSnap.location} \"{displayTitle}\""
+                maps := maps.addState toId (if work.action.kind == "navigate" then "page" else "state")
+                  nextSnap.location (structureOf nextSnap.tree)
                 titleByState := titleByState.insert toId displayTitle
-                if !capturedScreens.contains toId then
-                  try
-                    driver.screenshot (screensDir / (toId ++ ".png"))
-                    capturedScreens := capturedScreens.insert toId true
-                  catch err =>
-                    errors := errors.push { url := nextSnap.url, message := s!"screenshot {toId}: {err}" }
-              sess := recordOutcome sess work toId displayTitle nextSnap.location nextSnap.actions
+                textByState := textByState.insert toId nextSnap.text
+                targetsByState := targetsByState.insert toId (nextSnap.actions.map (·.target))
+                warnings := warnings ++ stateWarnings toId nextSnap web
+                try
+                  driver.screenshot (screensDir / (toId ++ ".png"))
+                catch err =>
+                  errors := errors.push { url := nextSnap.url, message := s!"screenshot {toId}: {err}" }
+              sess := recordOutcome sess work toId displayTitle nextSnap.location actions
+              -- A known state can show links it did not show before ("Load more"): follow those too
+              if web && !isNew then
+                let fresh := actions.filter fun a => a.kind == "navigate" && !seenLinks.contains a.target
+                let more := enqueueActionsFor sess.config toId (work.depth + 1)
+                  (work.replayPath ++ [work.action]) fresh
+                sess := { sess with queue := sess.queue ++ more }
+              for a in actions do
+                if a.kind == "navigate" then seenLinks := seenLinks.insert a.target
   finally
     driver.close
 
   let durationMs := (← IO.monoMsNow) - startMonoMs
-  let budgetExhausted := sess.budgetExhausted || !sess.queue.isEmpty
-  let targets ← match opts.sourceDir with
-    | some sd => do
-        let all ← extractStaticInventory sd
-        pure (filterInventoryForPlatform all driver.platform)
-    | none => pure []
-  let coverage := auditCoverage targets sess.discovered sess.transitions budgetExhausted
-  let manifestJson := buildManifestJson driver.startTarget driver.viewportWidth driver.viewportHeight
-    sess.discovered.length 0 sess.stepsExecuted createdAt durationMs sess.discovered sess.transitions
-    examplesByState kindByState patternByState structByState errors.toList
-  let qaJson := buildQaReportJson driver.platform driver.startTarget sess.stepsExecuted
-    sess.discovered sess.transitions (errors.toList.map fun e => s!"{e.url}: {e.message}") coverage
-  IO.FS.writeFile (opts.outDir / "manifest.json") manifestJson.pretty
-  IO.FS.writeFile (opts.outDir / "qa-report.json") qaJson.pretty
+  -- What is left of the last pass only leads to pages that were explored from elsewhere
+  let budgetExhausted := sess.budgetExhausted || (!sess.queue.isEmpty && !lastPass)
+  let unchecked := later.length + (if lastPass then sess.queue.length else 0)
+  if unchecked > 0 then
+    warnings := warnings ++ [s!"{unchecked} link(s) to pages that were already explored were not opened again from a state behind a control"]
+  if budgetExhausted && !sess.queue.isEmpty then
+    warnings := warnings ++ [s!"the step budget ended with {sess.queue.length} action(s) not tried"]
+  let coverage ← write sess maps errors.toList warnings failedSteps noEffect textOnly budgetExhausted false
 
   -- Passive Causal Trace persisted on every explore_app run (`outDir/trace/`)
   let passiveId := (fnv1a64Hex (driver.startTarget ++ ":" ++ createdAt) |>.take 10).toString
@@ -592,11 +860,13 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
     transitionCount := sess.transitions.length
     stepsExecuted := sess.stepsExecuted
     errorCount := errors.size
-    complete := coverage.complete
+    complete := coverage.complete && failedSteps == 0
     budgetExhausted
     mappedScreens
     orphanComponents
     codeDigest
+    warnings
+    failedSteps
   }
 
 /-- Explore a source repository statically (`--platform code`) using `Flowshot.Codeflow.FlowDiscovery`:
@@ -615,20 +885,16 @@ def exploreCodeRepository (sourceDir outDir : System.FilePath) (opts : FlowDisco
   let (report, states, transitions) := discoverCodeStateGraph ir opts
   let durationMs := (← IO.monoMsNow) - startMonoMs
 
-  let mut examplesByState : Std.HashMap String (List ExampleRecord) := {}
-  let mut kindByState : Std.HashMap String String := {}
-  let mut patternByState : Std.HashMap String String := {}
-  let mut structByState : Std.HashMap String String := {}
+  let mut maps : StateMaps := {}
   let nodeById : Std.HashMap String AlgorithmNode :=
     report.graph.nodes.foldl (fun m n => m.insert n.id n) {}
 
   for st in states do
     let nd? := nodeById.get? st.id
     let ndKind := (nd?.map (·.kind)).getD "state"
-    examplesByState := addExample examplesByState st.id st.location true
-    kindByState := kindByState.insert st.id (if ndKind == "entry" then "page" else "state")
-    patternByState := patternByState.insert st.id st.location
-    structByState := structByState.insert st.id (fnv1a64Hex (st.id ++ "|" ++ st.location))
+    maps := (maps.addExample st.id st.location true).addState st.id
+      (if ndKind == "entry" then "page" else "state") st.location
+      (fnv1a64Hex (st.id ++ "|" ++ st.location))
     if let some nd := nd? then
       let card :=
         s!"# {nd.qualifiedName} ({nd.kind})\n" ++
@@ -641,7 +907,7 @@ def exploreCodeRepository (sourceDir outDir : System.FilePath) (opts : FlowDisco
   let coverage := auditCoverage [] states transitions (report.graph.nodes.length >= opts.maxNodes)
   let manifestJson := buildManifestJson sourceDir.toString 1280 800
     states.length 0 transitions.length createdAt durationMs states transitions
-    examplesByState kindByState patternByState structByState []
+    maps []
   let deadErrors := report.deadBlocks.map fun d =>
     s!"dead-block {d.file}:{d.line} ({d.qualifiedName}): unreachable `{d.label}`"
   let qaJson := buildQaReportJson "code" sourceDir.toString transitions.length

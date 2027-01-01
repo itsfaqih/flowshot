@@ -638,11 +638,27 @@ private def handleScreencastFrame (s : CdpSession) (params : Json) : IO Unit := 
         s.screencastFrames.modify (·.push { tMs, path })
       catch _ => pure ()
 
+/-- Path of the empty same-origin page flowshot serves itself (through `Fetch` interception), so
+    cookies and storage can be captured and restored while no application code is running. -/
+def blankPagePath : String := "/__flowshot_blank__"
+
+private def fulfillText (s : CdpSession) (rid contentType body : String) : IO Unit :=
+  fireAndForget s "Fetch.fulfillRequest" (Json.mkObj [
+    ("requestId", toJson rid),
+    ("responseCode", toJson (200 : Nat)),
+    ("responseHeaders", Json.arr #[Json.mkObj [
+      ("name", toJson "content-type"), ("value", toJson contentType)
+    ]]),
+    ("body", toJson (base64Encode body.toUTF8))
+  ])
+
 private def handleFetchRequestPaused (s : CdpSession) (params : Json) : IO Unit := do
   let rid := jStr params "requestId" ""
   if rid.isEmpty then return ()
   let req := (jField params "request").getD Json.null
   let url := jStr req "url" ""
+  if url.endsWith blankPagePath then
+    return ← fulfillText s rid "text/html" "<!doctype html><title>flowshot</title>"
   let routes ← s.mockRoutes.get
   match findMockRoute routes url with
   | none =>
@@ -654,16 +670,7 @@ private def handleFetchRequestPaused (s : CdpSession) (params : Json) : IO Unit 
         ])
       else
         match route.body with
-        | some body =>
-            let headers := Json.arr #[Json.mkObj [
-              ("name", toJson "content-type"), ("value", toJson "application/json")
-            ]]
-            fireAndForget s "Fetch.fulfillRequest" (Json.mkObj [
-              ("requestId", toJson rid),
-              ("responseCode", toJson (200 : Nat)),
-              ("responseHeaders", headers),
-              ("body", toJson (base64Encode body.toUTF8))
-            ])
+        | some body => fulfillText s rid "application/json" body
         | none =>
             fireAndForget s "Fetch.continueRequest" (Json.mkObj [("requestId", toJson rid)])
 
@@ -976,7 +983,7 @@ def CdpSession.close (s : CdpSession) : IO Unit := do
     removeDirWithRetry dir
 
 def CdpSession.open (sessionName? cdpUrl? : Option String := none)
-    (viewportW viewportH : Nat := 1280) (extraArgs : Array String := #[]) : IO CdpSession := do
+    (viewportW : Nat := 1280) (viewportH : Nat := 800) (extraArgs : Array String := #[]) : IO CdpSession := do
   let startMonoMs ← IO.monoMsNow
   let mut chromeChild? : Option (IO.Process.Child ChromeStdioCfg) := none
   let mut ephemeralProfileDir? : Option System.FilePath := none
@@ -1062,9 +1069,34 @@ def CdpSession.open (sessionName? cdpUrl? : Option String := none)
 -- High-level CDP operations
 -- ---------------------------------------------------------------------------
 
+/-- Part of the error `navigate` throws when the URL answered without a page to show. -/
+def noPageMarker : String := "did not open a page"
+
+/-- Open `url`, and throw when the browser could not show it: the error names the URL and the
+    network error. A download or an empty response leaves the current page in place and throws an
+    error that contains `noPageMarker`. -/
 def CdpSession.navigate (s : CdpSession) (url : String) : IO Unit := do
-  let _ ← s.call "Page.navigate" (Json.mkObj [("url", toJson url)])
-  pure ()
+  let res ← try s.call "Page.navigate" (Json.mkObj [("url", toJson url)]) 30000
+    catch e => throw (IO.userError s!"{url} did not load: {e}")
+  let err := jStr res "errorText" ""
+  if err == "net::ERR_ABORTED" then
+    throw (IO.userError s!"{url} {noPageMarker} (a download or an empty response)")
+  if !err.isEmpty then
+    throw (IO.userError s!"{url} did not load: {err}")
+
+/-- Open the empty same-origin page of `origin`. Answers false when it could not be opened. -/
+def CdpSession.openBlankPage (s : CdpSession) (origin : String) : IO Bool := do
+  try
+    if (← s.mockRoutes.get).isEmpty then
+      let _ ← s.call "Fetch.enable" (Json.mkObj [("patterns", Json.arr #[Json.mkObj [
+        ("urlPattern", toJson ("*" ++ blankPagePath)), ("requestStage", toJson "Request")
+      ]])])
+    -- A service worker would otherwise answer for the page before the interception sees it.
+    let _ ← s.call "Network.setBypassServiceWorker" (Json.mkObj [("bypass", toJson true)])
+    let opened ← try s.navigate (origin ++ blankPagePath); pure true catch _ => pure false
+    let _ ← s.call "Network.setBypassServiceWorker" (Json.mkObj [("bypass", toJson false)])
+    pure opened
+  catch _ => pure false
 
 def CdpSession.evalJson (s : CdpSession) (expr : String) : IO Json := do
   let res ← s.call "Runtime.evaluate" (Json.mkObj [
@@ -1219,17 +1251,14 @@ def CdpSession.scroll (s : CdpSession) (dir : String) (px : Nat) : IO Unit := do
   let _ ← s.evalJson ("(function(){window.scrollBy(" ++ dx ++ "," ++ dy ++ ");return true;})()")
   pure ()
 
-def CdpSession.getCookies (s : CdpSession) : IO Json :=
-  s.call "Network.getCookies" (Json.mkObj [])
+/-- Every cookie of the browser context, whatever its domain and path. -/
+def CdpSession.allCookies (s : CdpSession) : IO (Array Json) := do
+  pure (jArr (← s.call "Network.getAllCookies" (Json.mkObj [])) "cookies")
 
 def CdpSession.setCookie (s : CdpSession) (name value url : String) : IO Unit := do
   let _ ← s.call "Network.setCookie" (Json.mkObj [
     ("name", toJson name), ("value", toJson value), ("url", toJson url)
   ])
-  pure ()
-
-def CdpSession.clearCookies (s : CdpSession) : IO Unit := do
-  let _ ← s.call "Network.clearBrowserCookies" (Json.mkObj [])
   pure ()
 
 private def cookieToCdp (c : Json) : Option Json :=
@@ -1256,14 +1285,42 @@ private def cookieToCdp (c : Json) : Option Json :=
         | _ => pure ()
         match jField c "expires" with
         | some (.num n) =>
-            if n.exponent == 0 && n.mantissa > 0 then
+            if n.mantissa > 0 then
               pairs := pairs ++ [("expires", Json.num n)]
         | _ => pure ()
         some (Json.mkObj pairs)
   | _, _ => none
 
+/-- Put the cookies back to `baseline`: cookies added since are deleted and the baseline ones set
+    again. A browser flowshot did not start also holds other sites' cookies, so there only the
+    cookies of `host` and its parent domains are touched. -/
+def CdpSession.restoreCookies (s : CdpSession) (baseline : Array Json) (host : String) : IO Unit := do
+  let key (c : Json) := (jStr c "name", jStr c "domain", jStr c "path")
+  let ours (c : Json) : Bool :=
+    let d := jStr c "domain"
+    let bare := if d.startsWith "." then (d.drop 1).toString else d
+    s.ownsBrowser || host == bare || host.endsWith ("." ++ bare)
+  let known := baseline.map key
+  for c in ← s.allCookies do
+    if ours c && !known.contains (key c) then
+      let (name, domain, path) := key c
+      let _ ← s.call "Network.deleteCookies" (Json.mkObj [
+        ("name", toJson name), ("domain", toJson domain), ("path", toJson path)
+      ])
+  let back := (baseline.filter ours).filterMap cookieToCdp
+  if !back.isEmpty then
+    let _ ← s.call "Network.setCookies" (Json.mkObj [("cookies", Json.arr back)])
+
+/-- Count the fetch, XHR and script requests that started less than `maxAgeMs` ago and have not ended. -/
+def CdpSession.inflightRequests (s : CdpSession) (maxAgeMs : Nat := 5000) : IO Nat := do
+  let now ← relMs s
+  pure <| (← s.networkMap.get).fold (init := 0) fun n _ rec =>
+    if !rec.finished && ["fetch", "xhr", "script"].contains rec.resourceType &&
+        rec.tStartMs + maxAgeMs > now then n + 1 else n
+
 def CdpSession.loadStorageState (s : CdpSession) (path : System.FilePath) : IO Unit := do
-  if !(← path.pathExists) then return ()
+  if !(← path.pathExists) then
+    throw (IO.userError s!"storageState file not found: {path}")
   let raw ← IO.FS.readFile path
   match Json.parse raw.trimAscii.toString with
   | .error e => throw (IO.userError s!"Invalid storageState JSON at {path}: {e}")
@@ -1308,11 +1365,12 @@ def CdpSession.setOffline (s : CdpSession) (offline : Bool) : IO Unit := do
   ])
   pure ()
 
-def CdpSession.setReducedMotion (s : CdpSession) (reduced : Bool) : IO Unit := do
-  let val := if reduced then "reduce" else "no-preference"
-  let features := Json.arr #[Json.mkObj [
-    ("name", toJson "prefers-reduced-motion"), ("value", toJson val)
-  ]]
+/-- Emulate media preferences. One call sets them all: a later call replaces an earlier one. -/
+def CdpSession.setMediaPreferences (s : CdpSession) (reduced : Bool)
+    (colorScheme? : Option String := none) : IO Unit := do
+  let feature (name value : String) := Json.mkObj [("name", toJson name), ("value", toJson value)]
+  let features := Json.arr (#[feature "prefers-reduced-motion" (if reduced then "reduce" else "no-preference")] ++
+    (colorScheme?.map (feature "prefers-color-scheme")).toArray)
   let _ ← s.call "Emulation.setEmulatedMedia" (Json.mkObj [("features", features)])
   pure ()
 

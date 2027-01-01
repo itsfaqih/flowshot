@@ -23,7 +23,7 @@ open Flowshot.Runtime.Cdp
 open Flowshot.Runtime.Ansi
 open Flowshot.Runtime.Media
 open Flowshot.Runtime.NativeRecorder
-open Flowshot.Runtime.SurfaceDrivers
+open Flowshot.Runtime.Driver open Flowshot.Runtime.SurfaceDrivers
 open Flowshot.Runtime.Record
 open Flowshot.Runtime.Explore
 open Flowshot.Runtime.PersonaRunner
@@ -94,8 +94,25 @@ private def positionalArgs (args : List String) (valueFlags : List String) : Lis
         else a :: go rest
   go args
 
+/-- Flags of the web driver, shared by `explore`, `crawl`, `record` and `personas`. -/
+private def webValueFlags : List String :=
+  ["--theme", "--size", "--init-script", "--storage-state", "--settle-timeout", "--exclude-within", "--exclude"]
+
+/-- A flag that takes a number: absent is `none`, and anything else than a number is an error. -/
+private def natFlag (args : List String) (flag : String) : IO (Option Nat) :=
+  match parseFlagValue args flag with
+  | none => pure none
+  | some v => match v.toNat? with
+    | some n => pure (some n)
+    | none => throw (IO.userError s!"{flag} needs a number, not `{v}`")
+
+private def webOptionsOf (args : List String) : IO WebOptions := do
+  readWebOptions (hasFlag args "--reduced-motion") (parseFlagValue args "--theme") (parseFlagValue args "--size")
+    (parseFlagValue args "--init-script") (parseFlagValue args "--storage-state")
+    (parseFlagValue args "--exclude-within") (← natFlag args "--settle-timeout")
+
 -- ============================================================================
--- Comprehensive Pure Lean 4 Self-Test Suite (All Modules, 16 Languages & 5 Surfaces)
+-- Comprehensive Pure Lean 4 Self-Test Suite (All Modules, 17 Languages & 5 Surfaces)
 -- ============================================================================
 
 private def runSelfTest : IO UInt32 := do
@@ -243,7 +260,7 @@ private def runSelfTest : IO UInt32 := do
      !inv.any (fun t => t.id == "screen:CheckoutScreen") || inv.any (fun t => t.id == "screen:ProjectScreen") then
     IO.eprintln "self-test failed: native screen inventory mismatch"; return 1
 
-  -- 8. All 16-Language Codeflow Analyzers + Cross-Adapter TS<->Svelte + Edge Cases + Determinism
+  -- 8. All 17-Language Codeflow Analyzers + Cross-Adapter TS<->Svelte + Edge Cases + Determinism
   let polyFiles : List VirtualFile :=
     [ { path := "src/main.ts", content := "import App from \"./App.svelte\";\nif (import.meta.env.DEV) { void import(\"./Badge.svelte\"); }\nexport function boot() { return App; }\n" }
     , { path := "src/App.svelte", content := "<script lang=\"ts\">\nimport Editor from \"./Editor.svelte\";\nconst load = () => import(\"./accountUi\");\n</script>\n<main><Editor /></main>\n" }
@@ -620,6 +637,12 @@ private def runSelfTest : IO UInt32 := do
     let txt ← (first.getObjVal? "text" >>= Json.getStr?).toOption
     some (isErr, txt)
 
+  let listing := "== Devices ==\n-- iOS 27.2 --\n    iPhone 17 Pro (AAAA-1) (Booted)\n    iPad Pro (M5) (BBBB-2) (Booted) "
+  if parseBootedSimulators listing != [("AAAA-1", "iPhone 17 Pro"), ("BBBB-2", "iPad Pro (M5)")] then
+    IO.eprintln "self-test failed: booted simulators are not read from the simctl listing"; return 1
+  if parseSize "390x844" != some (390, 844) || parseSize "390" != none || parseSize "0x10" != none then
+    IO.eprintln "self-test failed: viewport size parsing"; return 1
+
   let stdioList ← handleJsonRpcMessage cmCtx (mkToolsList 1) false
   let some stdioTool := getFirstTool stdioList
     | do IO.eprintln "self-test failed: stdio tools/list did not return exactly 1 tool"; return 1
@@ -730,7 +753,7 @@ private def runSelfTest : IO UInt32 := do
       IO.eprintln "self-test failed: findMockRoute picked wrong route"; return 1
   | none => IO.eprintln "self-test failed: findMockRoute returned none"; return 1
 
-  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (104 theorems, Engine, Pathfind, Codeflow Algorithm & FSM Discovery, Trace, Persona/RBAC, Code Mode MCP, 9-Surface Discovery, RFC 6455 WS, CDP/Base64, ANSI/TUI, 16 languages)"
+  IO.println "flowshot (Lean 4 Zero-Node) self-test: PASS (104 theorems, Engine, Pathfind, Codeflow Algorithm & FSM Discovery, Trace, Persona/RBAC, Code Mode MCP, 9-Surface Discovery, RFC 6455 WS, CDP/Base64, ANSI/TUI, 17 languages)"
   return 0
 
 private def printUsage : IO Unit := do
@@ -742,9 +765,16 @@ private def printUsage : IO Unit := do
   IO.println "                            [--source <dir>] [-o <dir>] [--max-depth N] [--max-states N] [--max-steps N]"
   IO.println "                            [--focus <symbol>] [--session <name>] [--cdp <ws-url>] [--rune-bin <path>] [--scene <name>]"
   IO.println "                            [--ios-udid <udid>] [--android-serial <serial>] [--driver-cmd <bin>] [--arg <arg>] [--ws-msg <json>] [--seed <file>]"
+  IO.println "                            [--reset-cmd <shell>]  Put the app's own data back before each replay (server database, files)"
+  IO.println "  Web options (explore, crawl, record, personas):"
+  IO.println "                            [--theme light|dark] [--size WxH] [--reduced-motion] [--init-script <file.js>]"
+  IO.println "                            [--storage-state <file.json>] [--settle-timeout <ms>]"
+  IO.println "                            [--exclude <text>]...  Leave alone controls and links whose name or target has this text"
+  IO.println "                            [--exclude-within <css>]  Leave alone everything inside this region"
   IO.println "  flowshot flows <dir> [--focus <symbol>] [--depth N] [--max-nodes N] [--format json|mermaid] [-o <dir>]"
   IO.println "  flowshot crawl <url> [options]        Template-deduplicated web crawl"
   IO.println "  flowshot record <target> [-o <dir>] [--platform web|electron|ios|android|desktop] [--fps N] [--slow-mo 0.25|0.5]"
+  IO.println "                           [--steps <file.json|->]  Steps to run: [{kind, role?, name?, target?, value?}]; exits 1 when one fails"
   IO.println "                           [--workspace <dir> --from <id> --to <id>] [--playback-rate R] [--reduced-motion]"
   IO.println "                           [--check-reduced-motion] [--offline] [--mock-abort <pat>] [--baseline <dir>]"
   IO.println "  flowshot trace [dir] [--section summary|network|console|motion|anomalies|bugs|steps|all] [--failed] [--status S] [--level L] [--step N]"
@@ -930,8 +960,8 @@ def main (args : List String) : IO UInt32 := do
         | none => IO.eprintln "Missing required --source <dir>"; pure 2
         | some srcStr =>
             let report ← queryCoverage ctx (some outDir) (some srcStr) plat
-            IO.println (toJson report).pretty
-            pure (if report.complete then 0 else 1)
+            IO.println report.pretty
+            pure (if (report.getObjVal? "complete").bind Json.getBool? |>.toOption |>.getD false then 0 else 1)
   | "view" :: rest =>
       let valFlags := ["--port", "--viewer-dir"]
       let pos := positionalArgs rest valFlags
@@ -942,12 +972,14 @@ def main (args : List String) : IO UInt32 := do
       pure 0
   | "explore" :: rest =>
       let valFlags := ["-o", "--output", "--source", "--platform", "--max-depth", "--max-states", "--max-steps",
-        "--samples", "--session", "--cdp", "--rune-bin", "--scene", "--theme", "--size",
-        "--ios-udid", "--android-serial", "--driver-cmd", "--driver-arg", "--arg", "--ws-msg", "--seed", "--focus"]
+        "--samples", "--session", "--cdp", "--rune-bin", "--scene", "--reset-cmd",
+        "--ios-udid", "--android-serial", "--driver-cmd", "--driver-arg", "--arg", "--ws-msg", "--seed", "--focus"] ++ webValueFlags
       let pos := positionalArgs rest valFlags
       match pos.head? with
       | none => IO.eprintln "Missing required target URL, WS endpoint, command, or scene name"; pure 2
       | some target =>
+          -- On desktop, `--theme` and `--size` belong to the Rune app
+          let isDesktop := parseFlagValue rest "--platform" == some "desktop"
           let summary ← runExplore ctx {
             target
             outDir := System.FilePath.mk ((parseFlagValue rest "-o").orElse (fun _ => parseFlagValue rest "--output") |>.getD "flowshot-output")
@@ -968,17 +1000,19 @@ def main (args : List String) : IO UInt32 := do
             extraArgs := (parseMultiFlag rest "--arg").toArray, wsMessages := parseMultiFlag rest "--ws-msg"
             seedFile? := (parseFlagValue rest "--seed").map System.FilePath.mk
             focusSymbol? := parseFlagValue rest "--focus"
+            web := ← (if isDesktop then pure {} else webOptionsOf rest)
+            exclude := parseMultiFlag rest "--exclude", resetCmd? := parseFlagValue rest "--reset-cmd"
           }
-          let statusStr := if summary.complete then "COMPLETE" else if summary.budgetExhausted then "INCOMPLETE (budget exhausted)" else "INCOMPLETE"
-          IO.println s!"[flowshot 0.3.0 Lean 4 Zero-Node] {summary.platform} · {statusStr}"
+          IO.println s!"[flowshot 0.3.0 Lean 4 Zero-Node] {summary.platform} · {summary.statusLine}"
           IO.println s!"{summary.discoveredCount} states, {summary.transitionCount} transitions, {summary.stepsExecuted} steps, {summary.errorCount} errors."
+          for w in summary.warnings do IO.println s!"warning: {w}"
           IO.println s!"Wrote {summary.outDir}"
           if let some dig := summary.codeDigest then
             IO.println s!"Code links: {summary.mappedScreens}/{summary.discoveredCount} screens mapped, {summary.orphanComponents} orphan components (digest {dig})."
           pure 0
   | "crawl" :: rest =>
       let valFlags := ["-o", "--output", "--source", "--max-depth", "--max-pages", "--max-steps",
-        "--samples", "--session", "--cdp", "--seed"]
+        "--samples", "--session", "--cdp", "--seed", "--reset-cmd"] ++ webValueFlags
       let pos := positionalArgs rest valFlags
       match pos.head? with
       | none => IO.eprintln "Missing required target URL"; pure 2
@@ -996,21 +1030,32 @@ def main (args : List String) : IO UInt32 := do
             session? := parseFlagValue rest "--session", cdp? := parseFlagValue rest "--cdp"
             keepSession := hasFlag rest "--keep-session"
             seedFile? := (parseFlagValue rest "--seed").map System.FilePath.mk
+            web := ← webOptionsOf rest
+            exclude := parseMultiFlag rest "--exclude", resetCmd? := parseFlagValue rest "--reset-cmd"
           }
-          IO.println s!"[flowshot 0.3.0 Lean 4 Zero-Node] crawl · {summary.discoveredCount} screens, {summary.stepsExecuted} steps, {summary.errorCount} errors."
+          IO.println s!"[flowshot 0.3.0 Lean 4 Zero-Node] crawl · {summary.statusLine}: {summary.discoveredCount} screens, {summary.stepsExecuted} steps, {summary.errorCount} errors."
+          for w in summary.warnings do IO.println s!"warning: {w}"
           IO.println s!"Wrote {summary.outDir}"
           pure 0
   | "record" :: rest =>
       let valFlags := ["-o", "--output", "--platform", "--workspace", "--source", "--from", "--to",
         "--fps", "--slow-mo", "--frames", "--playback-rate", "--settle-ms", "--session", "--cdp",
-        "--ios-udid", "--android-serial", "--rune-bin", "--scene", "--theme", "--size", "--baseline",
-        "--mock-abort"]
+        "--ios-udid", "--android-serial", "--rune-bin", "--scene", "--baseline",
+        "--mock-abort", "--steps"] ++ webValueFlags
       let pos := positionalArgs rest valFlags
       let target := pos.headD ""
       let outDir := System.FilePath.mk ((parseFlagValue rest "-o").orElse (fun _ => parseFlagValue rest "--output") |>.getD "flowshot-trace")
       let mocks := (parseMultiFlag rest "--mock-abort").map fun pat => ({ urlPattern := pat, abort := true } : MockRouteRule)
+      let steps ← match parseFlagValue rest "--steps" with
+        | none => pure []
+        | some file =>
+            let text ← if file == "-" then readAllStdin else IO.FS.readFile file
+            let j ← IO.ofExcept (Json.parse text)
+            IO.ofExcept (parseWrittenSteps (Json.mkObj [("steps", j)]) "steps")
+      let isDesktop := parseFlagValue rest "--platform" == some "desktop"
       let (payload, _) ← runRecordFlow ctx {
-        target, outDir
+        target, outDir, steps
+        web := ← (if isDesktop then pure {} else webOptionsOf rest)
         workspaceDir? := parseFlagValue rest "--workspace"
         sourceDir? := parseFlagValue rest "--source"
         platform := (parseFlagValue rest "--platform").getD "web"
@@ -1041,7 +1086,7 @@ def main (args : List String) : IO UInt32 := do
         baselineTraceDir? := (parseFlagValue rest "--baseline").map System.FilePath.mk
       }
       IO.println payload.pretty
-      pure 0
+      pure (if (payload.getObjVal? "passed").bind Json.getBool? |>.toOption |>.getD true then 0 else 1)
   | "trace" :: rest =>
       let valFlags := ["--section", "--status", "--method", "--url", "--level", "--text", "--step", "--limit"]
       let pos := positionalArgs rest valFlags
@@ -1096,7 +1141,7 @@ def main (args : List String) : IO UInt32 := do
           pure (if diff.passed then 0 else 1)
       | _ => IO.eprintln "Usage: flowshot assert-trace <baselineDir> <currentDir> [--slow-ms N]"; pure 2
   | "personas" :: rest =>
-      let valFlags := ["--file", "-o", "--output", "--platform", "--source", "--max-depth", "--max-states", "--max-steps", "--cdp"]
+      let valFlags := ["--file", "-o", "--output", "--platform", "--source", "--max-depth", "--max-states", "--max-steps", "--cdp"] ++ webValueFlags
       let pos := positionalArgs rest valFlags
       match pos.head?, parseFlagValue rest "--file" with
       | some target, some pf =>
@@ -1108,7 +1153,7 @@ def main (args : List String) : IO UInt32 := do
             ((parseFlagValue rest "--max-depth").bind String.toNat? |>.getD 2)
             ((parseFlagValue rest "--max-states").bind String.toNat? |>.getD 35)
             ((parseFlagValue rest "--max-steps").bind String.toNat? |>.getD 60)
-            (parseFlagValue rest "--cdp") false
+            (parseFlagValue rest "--cdp") false (← webOptionsOf rest) (parseMultiFlag rest "--exclude")
           IO.println (toJson matrix).pretty
           pure (if matrix.passed then 0 else 1)
       | _, _ => IO.eprintln "Usage: flowshot personas <target> --file <personas.json> [-o <dir>] [--platform web|electron|http]"; pure 2

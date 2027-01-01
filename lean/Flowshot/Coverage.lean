@@ -49,6 +49,40 @@ def normalizePattern (p : String) : String :=
   else
     trimmed.toLower
 
+/-- Split `GET /path` into its method and path; the method is empty for a plain path. -/
+def splitMethod (p : String) : String × String :=
+  match p.splitOn " " with
+  | [m, r] => if r.startsWith "/" then (m, r) else ("", p)
+  | _ => ("", p)
+
+private def isParamSegment (s : String) : Bool :=
+  s.startsWith ":" || (s.startsWith "{" && s.endsWith "}")
+
+/-- Match the segments of a declared route against the segments of a visited path. A parameter takes
+    another parameter, and a literal too when `literals` allows it; the catch-all `:param` takes the
+    rest. With `subtree`, the path may go on below the route. -/
+def segmentsMatch (literals subtree : Bool) : List String → List String → Bool
+  | [], [] => true
+  | [], _ :: _ => subtree
+  | _ :: _, [] => false
+  | r :: rs, p :: ps =>
+      if isParamSegment r then
+        (literals || p.startsWith ":") &&
+          ((r == ":param" && rs.isEmpty) || segmentsMatch literals subtree rs ps)
+      else r == p && segmentsMatch literals subtree rs ps
+
+/-- Whether a visited location lies on a declared route: `GET /courses/{courseId}` is covered by
+    `GET /courses/:id` and by `GET /courses/intro`, but not by `GET /courses`. A route made only of
+    parameters (`/:id`) needs a parameter, or any page at that depth would cover it. A Go subtree
+    handler (`/auth/`) is covered by a path below it; the root handler only by the root. -/
+def routeMatchesLocation (route location : String) : Bool :=
+  let (rm, rp) := splitMethod route.trimAscii.toString.toLower
+  let (lm, lp) := splitMethod (stripQuery location).trimAscii.toString.toLower
+  let segs (p : String) := (p.splitOn "/").filter (!·.isEmpty)
+  let rs := segs rp
+  rm == lm && rp.startsWith "/" && lp.startsWith "/" &&
+    segmentsMatch (rs.any (!isParamSegment ·)) (!rm.isEmpty && rp.endsWith "/" && !rs.isEmpty) rs (segs lp)
+
 /-- Check whether a discovered state matches a static route/screen/state target.
     Prefix matching (`tPat ++ "/"`) applies only to non-URL scene/screen identifiers
     (e.g. Rune scene `board` matching `board/hq-board-tab-All`), never to web routes
@@ -61,7 +95,8 @@ def stateMatchesTarget (st : DiscoveredState) (target : StaticTarget) : Bool :=
   if tPat.isEmpty then false
   else
     sLoc == tPat || sBase == tPat ||
-      (!tPat.startsWith "/" && sBase.startsWith (tPat ++ "/")) ||
+      routeMatchesLocation target.pattern st.location ||
+      (!(splitMethod target.pattern).2.startsWith "/" && sBase.startsWith (tPat ++ "/")) ||
       st.id == target.id || sTitle == tPat
 
 def matchesAnyState (states : List DiscoveredState) (target : StaticTarget) : Bool :=

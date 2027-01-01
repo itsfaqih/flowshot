@@ -457,11 +457,18 @@ def isLayoutWrappingRoute (layoutPath childPath : String) : Bool :=
       | [] => false
     tanstackRoot || tanstackFlat || nextLayout || svelteLayout
 
+/-- The file name is one that `isLayoutWrappingRoute` accepts as a layout. -/
+def canBeLayout (path : String) : Bool :=
+  let file := ((normalizeRelPath path).splitOn "/").getLast?.getD ""
+  file.startsWith "_" || file.startsWith "layout." || file == "+layout.svelte"
+
 /-- Synthesize framework layout-inheritance edges (`childRoute -> layout`) so screens and
     change-impact analysis automatically include enclosing shell/layout modules. -/
 def layoutModuleEdges (modules : List CodeModule) : List CodeEdge :=
+  -- Every pair of modules is too many to compare, and only these few can be a layout
+  let layouts := modules.filter (fun m => canBeLayout m.path)
   modules.flatMap (fun child =>
-    (modules.filter (fun layout => isLayoutWrappingRoute layout.path child.path)).map (fun layout =>
+    (layouts.filter (fun layout => isLayoutWrappingRoute layout.path child.path)).map (fun layout =>
       { fromId := child.id, toId := layout.id, kind := "layout" }))
 
 def effectiveModuleEdges (graph : CodeGraph) : List CodeEdge :=
@@ -665,13 +672,22 @@ structure ImpactedState where
   depth : Nat
   replayPath : List Action
   reasons : List String
+  /-- The state's title or location names the changed file, like "Share" for `SharePopover`: of all
+      the states that import the change, these are the ones to look at first. -/
+  namesChange : Bool := false
   deriving Repr, BEq, Inhabited
 
 structure ImpactReport where
   changedModules : List String
   impactedModules : List String
   impactedStates : List ImpactedState
+  /-- States whose modules are known and do not depend on the change. -/
   unaffectedStateCount : Nat
+  /-- States that could not be cleared: no module is linked to them, or a changed path is not part
+      of the analyzed source. -/
+  unknownStateCount : Nat := 0
+  /-- Changed paths that match no analyzed module (a typo, or a file outside the source directory). -/
+  unmatchedPaths : List String := []
   digest : String
   deriving Repr, BEq, Inhabited
 
@@ -680,6 +696,15 @@ def hitModulesForLink (impactedModules : List String) (lnk : ScreenCodeLink) : L
 
 def linkHitsModules (impactedModules : List String) (lnk : ScreenCodeLink) : Bool :=
   !(hitModulesForLink impactedModules lnk).isEmpty
+
+/-- Words of a file name that say what it shows: `SharePopover.svelte` gives `share`. -/
+private def subjectWords (path : String) : List String :=
+  let base := ((path.splitOn "/").getLast?.getD "").splitOn "." |>.headD ""
+  let spaced := String.ofList (base.toList.flatMap fun c =>
+    if c.isUpper then [' ', c.toLower] else if c.isAlphanum then [c] else [' '])
+  let generic := ["popover", "dialog", "modal", "screen", "page", "view", "component", "index", "menu",
+    "button", "panel", "route", "layout", "list", "item", "form", "card", "main", "test", "utils", "store"]
+  (spaced.splitOn " ").filter fun w => w.length >= 4 && !generic.contains w
 
 /-- Given changed source paths, compute the exact set of transitively impacted modules
     and every UI screen/state + deterministic replay path that depends on them. -/
@@ -691,6 +716,10 @@ def computeCodeImpact (changedPaths : List String) (graph : CodeGraph)
   let impactedModules := reverseReachableNodes (effectiveModuleEdges graph) changedModules
   let hitLinks := links.filter (linkHitsModules impactedModules)
   let missLinks := links.filter (fun l => !linkHitsModules impactedModules l)
+  let unmatchedPaths := changedPaths.filter fun p =>
+    !graph.modules.any (fun m => pathMatchesSourceFile m.path p)
+  let cleared (l : ScreenCodeLink) : Bool := unmatchedPaths.isEmpty && isStateMapped l
+  let words := changedPaths.flatMap subjectWords
   let impactedStates := hitLinks.map (fun l =>
     { stateId := l.stateId
     , title := l.title
@@ -698,12 +727,15 @@ def computeCodeImpact (changedPaths : List String) (graph : CodeGraph)
     , depth := l.depth
     , replayPath := l.replayPath
     , reasons := hitModulesForLink impactedModules l
+    , namesChange := words.any fun w => (l.title.toLower ++ " " ++ l.location.toLower).contains w
     })
   let digest := fnv1a64Hex (joinComma impactedModules ++ "||" ++ joinComma (impactedStates.map (·.stateId)))
   { changedModules
   , impactedModules
   , impactedStates
-  , unaffectedStateCount := missLinks.length
+  , unaffectedStateCount := (missLinks.filter cleared).length
+  , unknownStateCount := (missLinks.filter (fun l => !cleared l)).length
+  , unmatchedPaths
   , digest
   }
 
@@ -728,13 +760,15 @@ theorem computeCodeImpact_sound_and_complete (changedPaths : List String) (graph
   · rintro ⟨l, hIn, hId, hHit⟩
     exact ⟨l, ⟨hIn, hHit⟩, hId⟩
 
-/-- Impacted and unaffected states partition all linked screens with exact count. -/
+/-- Impacted, unaffected, and unknown states partition all linked screens with exact count. -/
 theorem computeCodeImpact_partition (changedPaths : List String) (graph : CodeGraph)
     (links : List ScreenCodeLink) :
     (computeCodeImpact changedPaths graph links).impactedStates.length +
-    (computeCodeImpact changedPaths graph links).unaffectedStateCount =
+    (computeCodeImpact changedPaths graph links).unaffectedStateCount +
+    (computeCodeImpact changedPaths graph links).unknownStateCount =
     links.length := by
   simp only [computeCodeImpact, List.length_map]
+  rw [Nat.add_assoc, filter_split_length]
   exact filter_split_length (linkHitsModules _) links
 
 -- ============================================================================

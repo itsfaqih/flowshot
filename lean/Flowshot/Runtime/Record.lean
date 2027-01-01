@@ -61,6 +61,7 @@ structure RecordRequest where
   scene? : Option String := none
   theme : String := "dark"
   size : String := "1280x800"
+  web : WebOptions := {}
   linkedFiles : List String := []
   baselineTraceDir? : Option System.FilePath := none
   deriving Repr, Inhabited
@@ -193,39 +194,42 @@ private def finalizeMediaArtifacts (outDir : System.FilePath) (videoPath? : Opti
 
 /-- Execute a single action step inside an active CDP browser session. -/
 private def performRecordActionCdp (cdp : CdpSession) (act : Action) : IO Unit := do
-  if act.kind == "navigate" then
-    cdp.navigate act.target
-    waitForPageSettleCdp cdp
+  let ensureProbe : IO Unit := do
     let _ ← try cdp.evalString motionAndWsProbeInitJs catch _ => pure ""
-    pure ()
-  else if act.kind == "wait" then
-    let ms := act.target.toNat?.getD (act.value.bind String.toNat? |>.getD 300)
-    IO.sleep ms.toUInt32
-  else if act.kind == "press" then
-    cdp.pressKey act.target
-  else if act.kind == "fill" then
-    cdp.fillSelector act.target (act.value.getD "")
-  else if act.kind == "hover" then
-    cdp.hoverSelector act.target
-  else if act.kind == "scroll" then
-    let dir := if act.target.isEmpty then "down" else act.target
-    let px := (act.value.getD "400").toNat?.getD 400
-    cdp.scroll dir px
-  else if act.kind == "mark" then
-    pure ()
-  else if act.kind == "submit_form" then
-    let out ← cdp.evalString (submitFormByTargetJs act.target "{}")
-    if out.startsWith "ERR:" then
-      throw (IO.userError s!"submit_form failed for {act.target}: {out.trimAscii}")
-    waitForPageSettleCdp cdp 8
-  else
-    -- Support both Flowshot semantic targets (`button:Save`) and CSS/ref selectors (`#btn`, `@e1`)
-    if act.target.contains ':' && !act.target.startsWith "http" && !act.target.startsWith "#" && !act.target.startsWith "." then
-      let out ← cdp.evalString (clickByTargetJs act.target)
+  match act.kind with
+  | "navigate" =>
+      cdp.navigate act.target
+      waitForPageSettleCdp cdp
+      ensureProbe
+  | "reload" =>
+      -- Offline, the page comes back only when a service worker answers for it
+      let _ ← cdp.call "Page.reload"
+      IO.sleep 150
+      waitForPageSettleCdp cdp
+      if (← cdp.evalString "location.href").startsWith "chrome-error:" then
+        throw (IO.userError "the page did not load again (offline without a service worker, or the server is gone)")
+      ensureProbe
+  | "offline" => cdp.setOffline true
+  | "online" => cdp.setOffline false
+  | "wait" =>
+      let ms := act.target.toNat?.getD (act.value.bind String.toNat? |>.getD 300)
+      IO.sleep ms.toUInt32
+  | "press" => cdp.pressKey act.target
+  | "fill" => fillByTarget cdp act.target (act.value.getD "")
+  | "hover" => cdp.hoverSelector act.target
+  | "scroll" =>
+      let dir := if act.target.isEmpty then "down" else act.target
+      let px := (act.value.getD "400").toNat?.getD 400
+      cdp.scroll dir px
+  | "scroll_reveal" =>
+      let _ ← cdp.evalString scrollRevealJs
+  | "mark" => pure ()
+  | "submit_form" =>
+      let out ← evalActionWithRetry cdp (submitFormByTargetJs act.target "{}")
       if out.startsWith "ERR:" then
-        throw (IO.userError s!"click failed for {act.target}: {out.trimAscii}")
-    else
-      cdp.clickSelector act.target
+        throw (IO.userError s!"submit_form failed for {act.target}: {out.trimAscii}")
+      waitForPageSettleCdp cdp 8
+  | _ => clickByTarget cdp act.target
 
 -- ============================================================================
 -- 1. Live Interactive / Session Recording (`record_start` / `record_mark` / `record_stop`)
@@ -262,15 +266,14 @@ def startLiveRecording (req : RecordRequest) : IO LiveRecording := do
   let validRate? := req.playbackRate?.bind fun pr =>
     if (parseValidPlaybackRate pr).isSome then some pr else none
   let framesDir := req.outDir / "media" / "frames"
-  let cdp ← CdpSession.open req.session? req.cdp?
+  let cdp ← CdpSession.open req.session? req.cdp? req.web.viewportWidth req.web.viewportHeight
   try
     -- Persist the Motion/WS telemetry probe across full page navigations, then bootstrap
     -- persona auth (storage state / headers / cookies / login steps) before any reset.
     cdp.addInitScript motionAndWsProbeInitJs
+    applyWebOptions cdp { req.web with reducedMotion := req.reducedMotion || req.web.reducedMotion }
     if let some boot := req.bootstrap? then
       applyWebBootstrap cdp req.target boot
-    if req.reducedMotion then
-      cdp.setReducedMotion true
     if req.offline then
       cdp.setOffline true
     if !req.mockRoutes.isEmpty then
@@ -374,7 +377,7 @@ def stopLiveRecording (liveRec : LiveRecording) (baselineTraceDir? : Option Syst
               try
                 if liveRec.offline then cdp.setOffline false
                 if !liveRec.mockRoutes.isEmpty then cdp.clearMockRoutes
-                if liveRec.reducedMotion then cdp.setReducedMotion false
+                if liveRec.reducedMotion then cdp.setMediaPreferences false
                 if liveRec.playbackRate != "1.0" then
                   let _ ← cdp.setAnimationPlaybackRate "1.0"
                 pure ()
@@ -523,14 +526,18 @@ private def recordRuneFlow (req : RecordRequest) (runeBin : String) :
   saveTraceBundle req.outDir finalBundle motionAudit bugs reg?
   pure (finalBundle, motionAudit, bugs, reg?)
 
-/-- Record a complete flow (verified path or explicit action script) end-to-end across
+/-- The last part of the result names the step that failed, if one did; the recording then ends there.
+
+    Record a complete flow (verified path or explicit action script) end-to-end across
     Web, Electron, iOS, Android, or Rune desktop, outputting a complete `TraceBundle`. -/
 def recordFlow (req : RecordRequest) :
-    IO (TraceBundle × MotionAuditReport × List BugBundle × Option RegressionDiff) := do
+    IO (TraceBundle × MotionAuditReport × List BugBundle × Option RegressionDiff × Option String) := do
   if let some rb := req.runeBin? then
-    return ← recordRuneFlow req rb
+    let (bundle, audit, bugs, reg?) ← recordRuneFlow req rb
+    return (bundle, audit, bugs, reg?, none)
 
   let liveRec ← startLiveRecording req
+  let failedRef ← IO.mkRef (none : Option String)
   let execErrsRef ← IO.mkRef (#[] : Array ConsoleEntry)
   let (bundle0, _, _, reg?) ←
     try
@@ -548,6 +555,9 @@ def recordFlow (req : RecordRequest) :
           catch err =>
             let tNow := (← IO.monoMsNow) - liveRec.startMonoMs
             execErrsRef.modify (·.push { tMs := tNow, level := "error", text := s!"Step `{act.name}` failed: {err}" })
+            -- The steps after a failed one would act on the wrong page, so the recording ends here
+            failedRef.set (some s!"step {idx + 1} of {req.steps.length} (`{act.name}`) failed: {err}")
+            break
       stopLiveRecording liveRec req.baselineTraceDir?
     catch err =>
       let _ ← try stopLiveRecording liveRec none catch _ => pure (({ id := liveRec.id, platform := liveRec.platform, target := liveRec.target } : TraceBundle), auditMotion [] none, [], none)
@@ -577,7 +587,7 @@ def recordFlow (req : RecordRequest) :
               try
                 let _ ← markLiveRecording rmRec act.name (some act) req.settleMs
                 pure ()
-              catch _ => pure ()
+              catch _ => break
             stopLiveRecording rmRec none
           catch err =>
             let _ ← try stopLiveRecording rmRec none catch _ => pure (({ id := rmRec.id, platform := rmRec.platform, target := rmRec.target } : TraceBundle), auditMotion [] none, [], none)
@@ -591,7 +601,7 @@ def recordFlow (req : RecordRequest) :
   let finalBundle := { bundle1 with anomalies := bundle1.anomalies ++ extraRmAnoms }
   let bugs := buildBugBundles finalBundle req.steps req.linkedFiles
   saveTraceBundle req.outDir finalBundle finalAudit bugs reg?
-  pure (finalBundle, finalAudit, bugs, reg?)
+  pure (finalBundle, finalAudit, bugs, reg?, ← failedRef.get)
 
 -- ============================================================================
 -- 3. Frame Extraction & Before/After Side-by-Side Motion Diff

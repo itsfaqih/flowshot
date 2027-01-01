@@ -5,6 +5,7 @@ import Flowshot.Graph
 import Flowshot.Trace
 import Flowshot.UrlPattern
 import Flowshot.Inventory
+import Flowshot.Persona
 import Flowshot.Protocol
 import Flowshot.Runtime.Cdp
 import Flowshot.Runtime.NativeRecorder
@@ -31,6 +32,11 @@ structure DriverSnapshot where
   networkEntries : List NetworkEntry := []
   motionSamples : List MotionSample := []
   httpStatus : Nat := 200
+  /-- Controls left out of `actions` because only `opacity: 0` hides them, as `role:name`. -/
+  transparentControls : List String := []
+  /-- Visible text with digit runs replaced, to tell a press that changed only text from one that
+      changed nothing. -/
+  text : String := ""
   deriving Repr, BEq, Inhabited
 
 structure AppDriver where
@@ -86,7 +92,7 @@ private def disambiguateTarget (base : String) (counts : Std.HashMap String Nat)
 -- ============================================================================
 
 private def sharedDomHelpersJs : String :=
-  "const isVis=(el)=>{if(!(el instanceof Element))return false;" ++
+  "const isVisWith=(el,allowTransparent)=>{if(!(el instanceof Element))return false;" ++
   "if(el.closest('[inert],[aria-hidden=\"true\"],dialog:not([open])'))return false;" ++
   "const csEl=getComputedStyle(el);if(csEl.pointerEvents==='none')return false;" ++
   "const r=el.getBoundingClientRect();if(r.width<=1||r.height<=1)return false;" ++
@@ -95,9 +101,35 @@ private def sharedDomHelpersJs : String :=
   "if(s.display==='none'||s.visibility==='hidden')return false;" ++
   "if(parseFloat(s.opacity||'1')===0){" ++
   "const tl=s.animationTimeline||'auto';const hasScrollTl=(tl!=='auto'&&tl!=='none');" ++
-  "if(inVp&&!hasScrollTl)return false;}" ++
+  "if(inVp&&!hasScrollTl&&!allowTransparent)return false;}" ++
   "a=a.parentElement;}" ++
   "return true;};" ++
+  "const isVis=(el)=>isVisWith(el,false);" ++
+  "const isTransparent=(el)=>!isVis(el)&&isVisWith(el,true);" ++
+  "const exSel=window.__flowshotExclude||'';const excluded=(el)=>!!(exSel&&el.closest(exSel));" ++
+  -- How a node takes part in the tree: 0 left out with its subtree, 1 only its children, 2 kept.
+  -- A wrapper without a box of its own (`display:contents`, a zero-size overlay root) and one that
+  -- ignores the pointer still show their children.
+  "const treeMode=(el)=>{if(el.matches('[inert],[aria-hidden=\"true\"],dialog:not([open])'))return 0;" ++
+  "const s=getComputedStyle(el);if(s.display==='none')return 0;if(s.display==='contents')return 2;" ++
+  "const r=el.getBoundingClientRect();" ++
+  "if(parseFloat(s.opacity||'1')===0){const tl=s.animationTimeline||'auto';" ++
+  "if(r.bottom>0&&r.top<innerHeight&&r.right>0&&r.left<innerWidth&&(tl==='auto'||tl==='none'))return 0;}" ++
+  "if(s.visibility!=='visible')return 1;" ++
+  "if(r.width<=1||r.height<=1)return s.overflowX!=='visible'||s.overflowY!=='visible'?0:1;" ++
+  "return 2;};" ++
+  -- The part of the page that scrolls: the document, or the largest pane that fills half the view.
+  "const mainScroller=()=>{const d=document.scrollingElement||document.documentElement;" ++
+  "const hid=[document.documentElement,document.body].some(e=>e&&getComputedStyle(e).overflowY==='hidden');" ++
+  "if(!hid&&d.scrollHeight>innerHeight*1.25)return d;let best=null,area=0;" ++
+  "for(const e of document.querySelectorAll('main,div,section,article,ul')){" ++
+  "if(e.clientHeight<innerHeight*.5||e.scrollHeight<=e.clientHeight*1.25)continue;" ++
+  "const o=getComputedStyle(e).overflowY;if(o!=='auto'&&o!=='scroll')continue;" ++
+  "const a=e.clientWidth*e.clientHeight;if(a>area){area=a;best=e;}}return best;};" ++
+  "const press=(el)=>{if(typeof el.click==='function'){el.click();return;}" ++
+  "const r=el.getBoundingClientRect();const o={bubbles:true,cancelable:true,view:window,clientX:r.left+r.width/2,clientY:r.top+r.height/2};" ++
+  "for(const t of ['pointerdown','mousedown','pointerup','mouseup','click'])" ++
+  "el.dispatchEvent(t.startsWith('pointer')?new PointerEvent(t,o):new MouseEvent(t,o));};" ++
   "const unocc=(el)=>{const r=el.getBoundingClientRect();" ++
   "const l=Math.max(0,r.left),t=Math.max(0,r.top),ri=Math.min(innerWidth,r.right),b=Math.min(innerHeight,r.bottom);" ++
   "if(ri-l<=1||b-t<=1)return true;" ++
@@ -154,10 +186,11 @@ private def sharedDomHelpersJs : String :=
 def domCollectJs : String :=
   "(function(){" ++ sharedDomHelpersJs ++
   "const activeScope=getActiveScope();" ++
-  "const buildTree=(el,depth)=>{if(!el||depth>14)return null;" ++
-  "if(el instanceof Element&&!isVis(el))return null;" ++
-  "const role=roleOf(el);const kids=[];" ++
+  "const buildTree=(el,depth)=>{if(!el||depth>200)return null;" ++
+  "const mode=treeMode(el);if(mode===0)return null;" ++
+  "const role=mode===1?'generic':roleOf(el);const kids=[];" ++
   "if(role!=='graphics-document'){for(const c of el.children){const k=buildTree(c,depth+1);if(k)kids.push(k);}}" ++
+  "if(mode===1)return kids.length===0?null:kids.length===1?kids[0]:{role,children:kids};" ++
   "const isPop=(()=>{try{return el.matches(':popover-open');}catch(_){return false;}})();" ++
   "const isExp=el.getAttribute('aria-expanded')==='true'||(el.tagName.toLowerCase()==='details'&&el.hasAttribute('open'))||isPop;" ++
   "if(role==='generic'&&!isExp&&kids.length===1)return kids[0];" ++
@@ -181,7 +214,9 @@ def domCollectJs : String :=
   "if(kids.length)out.children=kids;return out;};" ++
   "const els=[...document.querySelectorAll(sel)];const ctrls=[];" ++
   "const bulkMap=new Map();" ++
-  "els.forEach((el)=>{if(!isVis(el))return;if(activeScope&&!activeScope.contains(el))return;if(!unocc(el))return;" ++
+  "const heads=[...document.querySelectorAll('h1,h2,h3,h4,h5,h6,legend')].filter(isVis);" ++
+  "const headOf=(el)=>{let t='';for(const h of heads){if(!(h.compareDocumentPosition(el)&4))break;t=normTx(h.innerText||h.textContent||'').slice(0,40)||t;}return t;};" ++
+  "els.forEach((el)=>{if(!isVis(el)||excluded(el))return;if(activeScope&&!activeScope.contains(el))return;if(!unocc(el))return;" ++
   "const dis=el.hasAttribute('disabled')||el.getAttribute('aria-disabled')==='true'||!!el.disabled;if(dis)return;" ++
   "const tag=el.tagName.toLowerCase();const role=roleOf(el);const href=el.getAttribute('href')||'';" ++
   "if(role==='separator'||role==='presentation'||role==='none'||role==='scrollbar'||role==='slider'||role==='region'||role==='tabpanel')return;" ++
@@ -190,7 +225,7 @@ def domCollectJs : String :=
   "if(role==='tab'&&el.getAttribute('aria-selected')==='true')return;" ++
   "if(el.getAttribute('aria-pressed')==='true'){const grp=el.closest('[role=\"group\"]');if(grp&&grp.querySelector('[aria-pressed=\"false\"]'))return;}" ++
   "const name=nameOf(el);" ++
-  "if(tag==='a'&&href){ctrls.push({kind:'navigate',role:'link',name,href});}" ++
+  "if(tag==='a'&&href){if(el.hasAttribute('download'))return;ctrls.push({kind:'navigate',role:'link',name,href});}" ++
   "else if(name){" ++
   "let kind='click';" ++
   "if(isDisclose(el,role,name)){kind='disclose';}" ++
@@ -198,8 +233,8 @@ def domCollectJs : String :=
   "const grp=el.closest('[role=\"region\"],section,nav,ul')||el.parentElement;" ++
   "if(grp){const sibs=[...grp.querySelectorAll('button,[role=\"button\"]')].filter(s=>isVis(s)&&!isDisclose(s,roleOf(s),nameOf(s)));" ++
   "if(sibs.length>=5){const cur=bulkMap.get(grp)||0;bulkMap.set(grp,cur+1);if(cur>=2)kind='bulk_click';}}}" ++
-  "ctrls.push({kind,role,name,href:''});}});" ++
-  "const forms=[...document.querySelectorAll('form')].filter(f=>isVis(f)&&(!activeScope||activeScope.contains(f)));" ++
+  "ctrls.push({kind,role,name,href:'',context:headOf(el)});}});" ++
+  "const forms=[...document.querySelectorAll('form')].filter(f=>isVis(f)&&!excluded(f)&&(!activeScope||activeScope.contains(f)));" ++
   "const formScopes=forms.length?forms:(document.querySelector('main')?[document.querySelector('main')]:[]);" ++
   "formScopes.forEach((fm)=>{" ++
   "if(!isVis(fm)||(activeScope&&!activeScope.contains(fm)))return;" ++
@@ -216,7 +251,15 @@ def domCollectJs : String :=
   "const dt=(document.documentElement.dataset&&document.documentElement.dataset.theme)||(document.body&&document.body.dataset&&document.body.dataset.theme)||'';" ++
   "const isDark=document.documentElement.classList.contains('dark')||dt.toLowerCase()==='dark';" ++
   "if(root){const rs=root.states||[];if(dt)rs.push('theme:'+dt.toLowerCase());else if(isDark)rs.push('theme:dark');if(rs.length)root.states=rs;}" ++
-  "return JSON.stringify({url:location.href,title:document.title||'',status,tree:root?[root]:[],controls:ctrls});" ++
+  "const transparent=els.filter(el=>isTransparent(el)&&(!activeScope||activeScope.contains(el))).map(el=>roleOf(el)+':'+(nameOf(el)||'(unnamed)'));" ++
+  -- A page that draws itself (canvas) can describe its state and controls to flowshot.
+  "const call=(k)=>{try{const f=window[k];return typeof f==='function'?f():null;}catch(_){return null;}};" ++
+  "const own=call('__flowshotState');" ++
+  "const ownKids=own===null||own===undefined?[]:[{role:'app',states:['app:'+(typeof own==='string'?own:JSON.stringify(own))]}];" ++
+  "for(const c of call('__flowshotControls')||[])if(c&&c.name&&typeof c.press==='function')ctrls.push({kind:'click',role:'app',name:normTx(String(c.name)),href:''});" ++
+  "const sc=activeScope?null:mainScroller();" ++
+  "const text=(document.body?document.body.innerText:'').replace(/\\s+/g,' ').trim().slice(0,20000);" ++
+  "return JSON.stringify({url:location.href,title:document.title||'',status,tree:[...(root?[root]:[]),...ownKids],controls:ctrls,transparent,text,canScroll:!!sc&&sc.scrollTop<50});" ++
   "})()"
 
 /-- Stable semantic control locator: finds the exact control by `(role, name, occurrence)` at click time,
@@ -236,12 +279,16 @@ def clickByTargetJs (target : String) : String :=
   "(function(){" ++ sharedDomHelpersJs ++
   "const activeScope=getActiveScope();" ++
   s!"const wantRole={roleJson};const wantName={nameJson};const wantOcc={occIdx};" ++
-  "const els=[...document.querySelectorAll(sel)];let seen=0;" ++
-  "for(const el of els){if(!isVis(el))continue;if(activeScope&&!activeScope.contains(el))continue;if(!unocc(el))continue;" ++
+  "if(wantRole==='app'){const c=(window.__flowshotControls?window.__flowshotControls():[]).filter(c=>normTx(String(c.name))===wantName)[wantOcc];" ++
+  "if(!c)return 'ERR:not_found:app:'+wantName;c.press();return 'OK:'+location.href;}" ++
+  -- Plain links come second: `explore` opens them by URL, so its numbering counts the rest only.
+  "const els=[...document.querySelectorAll(sel)];" ++
+  "for(const links of [false,true]){let seen=0;" ++
+  "for(const el of els){if(!isVis(el)||excluded(el))continue;if(activeScope&&!activeScope.contains(el))continue;if(!unocc(el))continue;" ++
   "const dis=el.hasAttribute('disabled')||el.getAttribute('aria-disabled')==='true'||!!el.disabled;if(dis)continue;" ++
   "const tag=el.tagName.toLowerCase();const role=roleOf(el);const href=el.getAttribute('href')||'';" ++
   "if(role==='separator'||role==='presentation'||role==='none'||role==='scrollbar'||role==='slider'||role==='region'||role==='tabpanel')continue;" ++
-  "if(tag==='a'&&href)continue;" ++
+  "if((tag==='a'&&!!href)!==links)continue;" ++
   "if(el instanceof HTMLInputElement&&el.type==='radio'&&el.checked)continue;" ++
   "if(role==='radio'&&el.getAttribute('aria-checked')==='true')continue;" ++
   "if(role==='tab'&&el.getAttribute('aria-selected')==='true')continue;" ++
@@ -259,12 +306,39 @@ def clickByTargetJs (target : String) : String :=
   "if(role==='treeitem'&&el.hasAttribute('aria-expanded')){" ++
   "const before=el.getAttribute('aria-expanded');" ++
   "const tog=el.querySelector('button,[data-toggle]');" ++
-  "if(tog)tog.click();else el.click();" ++
+  "press(tog||el);" ++
   "if(el.getAttribute('aria-expanded')===before){el.dispatchEvent(new KeyboardEvent('keydown',{key:before==='true'?'ArrowLeft':'ArrowRight',bubbles:true}));}" ++
   "return 'OK:'+u0;}" ++
-  "el.click();return 'OK:'+u0;}seen++;}}" ++
+  -- A recording follows the page it shows, so the link opens there and not in another tab.
+  "if(links)el.removeAttribute('target');" ++
+  "press(el);return 'OK:'+u0;}seen++;}}}" ++
   "return 'ERR:not_found:' + wantRole + ':' + wantName + '#' + wantOcc;" ++
   "})()"
+
+/-- Scroll the page to its end in steps, so lazy lists load and scroll-revealed parts appear, then
+    rest one view below the top, where sticky bars and "back to top" buttons show. -/
+def scrollRevealJs : String :=
+  "(async function(){" ++ sharedDomHelpersJs ++
+  "const s=mainScroller();if(!s)return 'OK:'+location.href;" ++
+  "const vh=s.clientHeight||innerHeight;const wait=(ms)=>new Promise(r=>setTimeout(r,ms));" ++
+  "const to=async(top,ms)=>{s.scrollTo({top,behavior:'instant'});await wait(ms);};" ++
+  "for(let i=0,y=0;i<14&&y+vh<s.scrollHeight-2;i++){y+=vh*.8;await to(y,110);}" ++
+  "await to(s.scrollHeight,250);await to(vh,100);return 'OK:'+location.href;" ++
+  "})()"
+
+/-- Fill the visible field whose label, placeholder or `name` attribute is `label`. -/
+private def fillByLabelJs (label value : String) : String :=
+  "(function(){" ++ sharedDomHelpersJs ++
+  s!"const want={(toJson label).compress}.trim().toLowerCase();const val={(toJson value).compress};" ++
+  "const norm=(t)=>(t||'').trim().toLowerCase().replace(/\\s*[*:]+$/,'');" ++
+  "const fields=[...document.querySelectorAll('input:not([type=\"hidden\"]),textarea')].filter(isVis);" ++
+  "const keys=(el)=>[nameOf(el),el.placeholder,el.name,el.id].map(norm);" ++
+  "const el=fields.find(f=>keys(f).includes(want))||fields.find(f=>keys(f).some(k=>k.startsWith(want)));" ++
+  "if(!el)return 'ERR:no visible field labelled '+want+'; fields: '+(fields.map(f=>norm(nameOf(f))||f.name||f.type).join(', ')||'none');" ++
+  "el.focus();const proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;" ++
+  "Object.getOwnPropertyDescriptor(proto,'value').set.call(el,val);" ++
+  "el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));" ++
+  "return 'OK:'+location.href;})()"
 
 /-- Safely fill visible empty required inputs and consent checkboxes in a form and submit it
     using React-compatible value setters + synthetic input/change events. -/
@@ -286,7 +360,7 @@ def submitFormByTargetJs (target : String) (seedValuesJson : String := "{}") : S
   "const setVal=(el,val)=>{try{const proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;" ++
   "const d=Object.getOwnPropertyDescriptor(proto,'value');if(d&&d.set)d.set.call(el,val);else el.value=val;}catch(_){el.value=val;}" ++
   "el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));};" ++
-  "const forms=[...document.querySelectorAll('form')].filter(f=>isVis(f)&&(!activeScope||activeScope.contains(f)));" ++
+  "const forms=[...document.querySelectorAll('form')].filter(f=>isVis(f)&&!excluded(f)&&(!activeScope||activeScope.contains(f)));" ++
   "const scopes=forms.length?forms:(document.querySelector('main')?[document.querySelector('main')]:[]);" ++
   "let seen=0;" ++
   "for(const fm of scopes){" ++
@@ -312,19 +386,34 @@ def submitFormByTargetJs (target : String) (seedValuesJson : String := "{}") : S
   "else v='QA Learner';}" ++
   "setVal(i,v);}" ++
   "try{sub.scrollIntoView({block:'center',inline:'nearest'});}catch(_){}" ++
-  "sub.click();return 'OK:'+u0;}" ++
+  "press(sub);return 'OK:'+u0;}" ++
   "return 'ERR:form_not_found:' + wantBtn + '#' + wantOcc;" ++
   "})()"
 
-/-- Check whether the current page has settled past SPA loading skeletons, chunk fetches, and `aria-busy`. -/
+/-- Check whether the current page has settled past SPA loading skeletons, chunk fetches, `aria-busy`,
+    and entrance animations. `anim` counts finite animations ending within 5 s that change whether a
+    control can be seen or hit; `vis` and `hid` count the controls that are shown and the ones only
+    `opacity: 0` keeps from being shown. -/
 private def pageSettleProbeJs : String :=
-  "(function(){" ++
+  "(function(){" ++ sharedDomHelpersJs ++
+  "const revealProps=['opacity','visibility','display','transform','translate','scale','clipPath'];" ++
+  "const anim=document.getAnimations?document.getAnimations().filter(a=>{" ++
+  "if(a.playState!=='running'||!a.effect||!a.effect.getKeyframes)return false;" ++
+  "if(a.timeline&&!(a.timeline instanceof DocumentTimeline))return false;" ++
+  "const end=Number(a.effect.getComputedTiming().endTime);if(!isFinite(end))return false;" ++
+  "const left=(end-Number(a.currentTime||0))/(Math.abs(a.playbackRate)||1);if(left<=0||left>5000)return false;" ++
+  "return a.effect.getKeyframes().some(k=>revealProps.some(p=>p in k));}).length:0;" ++
+  "const all=[...document.querySelectorAll(sel)];" ++
+  "const vis=all.filter(isVis).length;const hid=all.filter(isTransparent).length;" ++
   "const busy=!!document.querySelector('[aria-busy=\"true\"],.skeleton,[data-skeleton=\"true\"]');" ++
   "const ready=document.readyState==='complete';" ++
   "const a=document.querySelectorAll('a[href]').length;" ++
+  "const tx=(document.body&&document.body.innerText?document.body.innerText:'').trim();" ++
+  "const media=[...document.querySelectorAll('canvas,iframe,video,embed,object')].some(e=>{const r=e.getBoundingClientRect();return r.width>100&&r.height>100;});" ++
+  "const blank=!media&&vis===0&&(!tx||(tx.length<60&&/^\\W*(loading|please wait|initiali[sz]ing|starting)/i.test(tx)));" ++
   "const btn=document.querySelectorAll('button,[role=\"button\"],[role=\"tab\"],[role=\"switch\"],[role=\"combobox\"],[role=\"radio\"],[role=\"checkbox\"],input,select').length;" ++
   "const res=(performance.getEntriesByType?performance.getEntriesByType('resource').length:0);" ++
-  "return JSON.stringify({ready,busy,a,btn,res,url:location.href,title:document.title||'',len:(document.body&&document.body.innerText?document.body.innerText.trim().length:0)});" ++
+  "return JSON.stringify({ready,busy,blank,anim,vis,hid,a,btn,res,url:location.href,title:document.title||'',len:tx.length});" ++
   "})()"
 
 /-- Inject non-intrusive Motion (WAAPI/CSS animations, CLS, LoAF) + WebSocket/SSE telemetry probe. -/
@@ -380,29 +469,105 @@ private def probeBool (j : Json) (k : String) : Bool :=
 private def probeStr (j : Json) (k : String) : String :=
   (j.getObjVal? k).bind Json.getStr? |>.toOption |>.getD ""
 
-/-- Wait deterministically for SPA hydration, lazy route chunks, and loading skeletons to settle
-    by watching the in-page settle probe until its UI signature is stable. -/
-def waitForPageSettleCdp (cdp : CdpSession) (maxTicks : Nat := 14) : IO Unit := do
+/-- Ticks of 160 ms that `waitForSettle` allows a page that still loads, shows a skeleton, or has
+    nothing on it yet: about 10 s. -/
+def defaultSlowTicks : Nat := 62
+
+/-- Wait for SPA hydration, lazy route chunks, and loading skeletons to settle by watching the
+    in-page settle probe until its UI signature is stable. `slowTicks` is the extra budget for a
+    page that still loads or is blank; once a page used it up, later waits get a short one, so a
+    page that never settles costs it once. With `quick`, one unchanged probe is enough. -/
+def waitForSettle (cdp : CdpSession) (slowTicks : IO.Ref Nat) (maxTicks : Nat := 14)
+    (quick : Bool := false) : IO Unit := do
   let mut prevSig := ""
   let mut stableTicks : Nat := 0
-  for _ in [0:maxTicks] do
+  let mut animTicks : Nat := 36
+  let mut hiddenTicks : Nat := 18
+  let mut requestTicks : Nat := 18
+  let mut slowLeft : Nat ← slowTicks.get
+  let mut ticks : Nat := 0
+  while ticks < maxTicks do
+    let mut waiting := false
     let j? ← try some <$> evalProbeJson cdp pageSettleProbeJs catch _ => pure none
     if let some j := j? then
-      let ready := probeBool j "ready"
-      let busy := probeBool j "busy"
       let aCnt := probeNat j "a"
       let btnCnt := probeNat j "btn"
       let resCnt := probeNat j "res"
       let len := probeNat j "len"
-      let sig := s!"{resCnt}:{aCnt}:{btnCnt}:{len}:{probeStr j "title"}"
-      let needTicks : Nat := if btnCnt == 0 && len < 140 then 4 else 2
-      if ready && !busy && len > 0 && sig == prevSig then
+      let vis := probeNat j "vis"
+      let sig := s!"{probeStr j "url"}:{resCnt}:{aCnt}:{btnCnt}:{vis}:{len}:{probeStr j "title"}"
+      -- Entrance animations get their own bounded budget (about 6 s), and so do a page whose every
+      -- control is still transparent (about 3 s, for fades driven by script timers) and open
+      -- requests (about 3 s).
+      if (probeBool j "blank" || probeBool j "busy" || !probeBool j "ready") && slowLeft > 0 then
+        waiting := true
+        slowLeft := slowLeft - 1
+        if slowLeft == 0 then slowTicks.modify (min 12)
+      else if probeNat j "anim" > 0 && animTicks > 0 then
+        waiting := true
+        animTicks := animTicks - 1
+      else if vis == 0 && probeNat j "hid" > 0 && hiddenTicks > 0 then
+        waiting := true
+        hiddenTicks := hiddenTicks - 1
+      else if requestTicks > 0 then
+        if (← cdp.inflightRequests) > 0 then
+          waiting := true
+          requestTicks := requestTicks - 1
+      let needTicks : Nat := if quick then 1 else if btnCnt == 0 && len < 140 then 4 else 3
+      if !waiting && sig == prevSig then
         stableTicks := stableTicks + 1
         if stableTicks >= needTicks then break
       else
         stableTicks := 0
         prevSig := sig
+    if !waiting then ticks := ticks + 1
     IO.sleep 160
+
+/-- `waitForSettle` with its own slow-page budget, for one-off waits. -/
+def waitForPageSettleCdp (cdp : CdpSession) (maxTicks : Nat := 14) : IO Unit := do
+  waitForSettle cdp (← IO.mkRef defaultSlowTicks) maxTicks
+
+/-- Evaluate a click or submit script that answers `OK:<url>` or `ERR:<reason>`, retrying for about
+    3 s while it answers `ERR`, because a control found at discovery can render or fade in later on
+    a replay. Returns the last answer. -/
+def evalActionWithRetry (cdp : CdpSession) (script : String) : IO String := do
+  let attempt : IO String :=
+    try cdp.evalString script catch e => pure s!"ERR:eval_failed:{e}"
+  let mut out ← attempt
+  for _ in [0:12] do
+    if !out.startsWith "ERR:" then break
+    IO.sleep 250
+    out ← attempt
+  pure out
+
+/-- Whether a click target is flowshot's `role:name` form rather than a CSS selector. -/
+def isSemanticTarget (target : String) : Bool :=
+  target.contains ':' && !["http", "#", ".", "[", "input", "@"].any (fun (p : String) => target.startsWith p) &&
+    !target.contains '>' && !target.contains '['
+
+/-- Fill a field given as `label:<label>` or as a CSS selector, retrying while it is not there. -/
+def fillByTarget (cdp : CdpSession) (target value : String) : IO Unit := do
+  if target.startsWith "label:" then
+    let out ← evalActionWithRetry cdp (fillByLabelJs (target.drop 6).toString value)
+    if out.startsWith "ERR:" then
+      throw (IO.userError s!"fill failed for {target}: {(out.drop 4).toString}")
+  else
+    for _ in [0:12] do
+      if (← try cdp.fillSelector target value; pure true catch _ => pure false) then return ()
+      IO.sleep 250
+    cdp.fillSelector target value
+
+/-- Click a control given as `role:name` or as a CSS selector, retrying while it is not there. -/
+def clickByTarget (cdp : CdpSession) (target : String) : IO Unit := do
+  if isSemanticTarget target then
+    let out ← evalActionWithRetry cdp (clickByTargetJs target)
+    if out.startsWith "ERR:" then
+      throw (IO.userError s!"click failed for {target}: {out.trimAscii}")
+  else
+    for _ in [0:12] do
+      if (← try cdp.clickSelector target; pure true catch _ => pure false) then return ()
+      IO.sleep 250
+    cdp.clickSelector target
 
 /-- Harvest motion samples and WS/SSE frame logs from the in-page `__flowshotTrace` probe. -/
 def harvestMotionAndWsProbeCdp (cdp : CdpSession) : IO (List MotionSample × List NetworkEntry) := do
@@ -428,29 +593,56 @@ def harvestMotionAndWsProbeCdp (cdp : CdpSession) : IO (List MotionSample × Lis
         | .error _ => []
       pure (motion, wsEntries)
 
+/-- IndexedDB helpers. A copy is made inside the browser with structured clones, so blobs and
+    crypto keys survive; `shadow` is the name a database's baseline copy is kept under. -/
+private def idbHelpersJs : String :=
+  "const shadow='__flowshot_backup__:';" ++
+  "const done=(q,what)=>new Promise((res,rej)=>{const t=setTimeout(()=>rej(new Error('IndexedDB '+what+' timed out')),5000);" ++
+  "q.onsuccess=()=>{clearTimeout(t);res(q.result);};q.onerror=()=>{clearTimeout(t);rej(q.error);};});" ++
+  "const names=async()=>(await indexedDB.databases()).map(d=>d.name).filter(Boolean);" ++
+  "const drop=(n)=>done(indexedDB.deleteDatabase(n),'delete of '+n);" ++
+  "const copyDb=async(from,to)=>{await drop(to);const a=await done(indexedDB.open(from),'open of '+from);" ++
+  "const stores=[...a.objectStoreNames];const rows=[];" ++
+  "if(stores.length){const tx=a.transaction(stores,'readonly');for(const s of stores){const o=tx.objectStore(s);" ++
+  "const ix=[...o.indexNames].map(i=>{const x=o.index(i);return [i,x.keyPath,{unique:x.unique,multiEntry:x.multiEntry}];});" ++
+  "const keys=done(o.getAllKeys(),'read');const vals=done(o.getAll(),'read');" ++
+  "rows.push({s,kp:o.keyPath,ai:o.autoIncrement,ix,keys:await keys,vals:await vals});}}" ++
+  "const q=indexedDB.open(to,a.version);q.onupgradeneeded=()=>{for(const r of rows){" ++
+  "const o=q.result.createObjectStore(r.s,{keyPath:r.kp,autoIncrement:r.ai});for(const i of r.ix)o.createIndex(...i);}};" ++
+  "const b=await done(q,'open of '+to);" ++
+  "if(stores.length){const tx=b.transaction(stores,'readwrite');for(const r of rows){const o=tx.objectStore(r.s);" ++
+  "r.vals.forEach((v,i)=>r.kp===null?o.put(v,r.keys[i]):o.put(v));}" ++
+  "await new Promise((res,rej)=>{tx.oncomplete=res;tx.onabort=tx.onerror=()=>rej(tx.error);});}" ++
+  "a.close();b.close();};"
+
 private def captureOriginStorageJs (expectedOrigin : String) : String :=
   let origJson := (toJson expectedOrigin).compress
-  "(async function(){" ++
+  "(async function(){" ++ idbHelpersJs ++
   s!"const exp={origJson};" ++
-  "if(exp&&location.origin!==exp)return JSON.stringify({matched:false,ls:{},ss:{},idbs:[]});" ++
+  "if(exp&&location.origin!==exp)return JSON.stringify({matched:false});" ++
   "const ls={};try{for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k!==null)ls[k]=localStorage.getItem(k);}}catch(_){}" ++
   "const ss={};try{for(let i=0;i<sessionStorage.length;i++){const k=sessionStorage.key(i);if(k!==null)ss[k]=sessionStorage.getItem(k);}}catch(_){}" ++
-  "let idbs=[];try{if(indexedDB&&indexedDB.databases){const d=await indexedDB.databases();idbs=d.map(x=>x.name).filter(Boolean);}}catch(_){}" ++
+  "const idbs=[];let all=[];try{all=await names();}catch(_){}" ++
+  "for(const n of all){if(n.startsWith(shadow))continue;await copyDb(n,shadow+n);idbs.push(n);}" ++
   "return JSON.stringify({matched:true,ls,ss,idbs});" ++
   "})()"
 
 private def restoreOriginStorageJs (expectedOrigin lsJson ssJson idbsJson : String) : String :=
   let origJson := (toJson expectedOrigin).compress
-  "(async function(){" ++
-  s!"const exp={origJson};const initLs={lsJson};const initSs={ssJson};const keepIdbs=new Set({idbsJson});" ++
+  "(async function(){" ++ idbHelpersJs ++
+  s!"const exp={origJson};const initLs={lsJson};const initSs={ssJson};const base={idbsJson};" ++
   "if(exp&&location.origin!==exp)return 'SKIP';" ++
   "try{localStorage.clear();for(const [k,v] of Object.entries(initLs)){if(typeof v==='string')localStorage.setItem(k,v);}}catch(_){}" ++
   "try{sessionStorage.clear();for(const [k,v] of Object.entries(initSs)){if(typeof v==='string')sessionStorage.setItem(k,v);}}catch(_){}" ++
-  "try{if(indexedDB&&indexedDB.databases){const dbs=await indexedDB.databases();" ++
-  "const dels=dbs.filter(d=>d&&d.name&&!keepIdbs.has(d.name)).map(d=>new Promise(r=>{try{const req=indexedDB.deleteDatabase(d.name);req.onsuccess=req.onerror=req.onblocked=r;}catch(_){r();}}));" ++
-  "if(dels.length)await Promise.race([Promise.all(dels),new Promise(r=>setTimeout(r,300))]);}}catch(_){}" ++
+  "let all=[];try{all=await names();}catch(_){return 'OK';}" ++
+  "for(const n of all)if(!n.startsWith(shadow)&&!base.includes(n))await drop(n);" ++
+  "for(const n of base)await copyDb(shadow+n,n);" ++
   "return 'OK';" ++
   "})()"
+
+private def dropShadowDatabasesJs : String :=
+  "(async function(){" ++ idbHelpersJs ++
+  "for(const n of await names())if(n.startsWith(shadow))await drop(n);return 'OK';})()"
 
 private def navQueryGroupKey (href curUrl : String) : Option String :=
   match parseHref href curUrl with
@@ -475,7 +667,78 @@ structure WebBootstrapConfig where
   storageStatePath? : Option System.FilePath := none
   loginSteps : List Action := []
   loginTarget? : Option String := none
+  /-- Where the browser must be once the login steps ran, as a location pattern like `/home`. -/
+  expectLocation? : Option String := none
+  /-- Text the page must show once the login steps ran. -/
+  expectText? : Option String := none
   deriving Repr, Inhabited
+
+/-- Settings of a web run that the person picks: what the browser pretends to be, what it loads
+    before the page's own scripts, and what is left unexplored. -/
+structure WebOptions where
+  reducedMotion : Bool := false
+  colorScheme? : Option String := none
+  viewportWidth : Nat := 1280
+  viewportHeight : Nat := 800
+  initScript? : Option System.FilePath := none
+  storageState? : Option System.FilePath := none
+  settleTimeoutMs : Nat := 10000
+  /-- CSS selector of a region whose links and controls are not explored. -/
+  excludeWithin? : Option String := none
+  deriving Repr, Inhabited
+
+/-- `1280x800` as (width, height). -/
+def parseSize (s : String) : Option (Nat × Nat) :=
+  match s.toLower.splitOn "x" with
+  | [w, h] => match w.trimAscii.toString.toNat?, h.trimAscii.toString.toNat? with
+    | some w, some h => if w > 0 && h > 0 then some (w, h) else none
+    | _, _ => none
+  | _ => none
+
+/-- Web options from the values of the command line or of a tool call. A value that cannot be read is
+    an error, so a typo never runs with the default instead. -/
+def readWebOptions (reducedMotion : Bool) (theme? size? initScript? storageState? excludeWithin? : Option String)
+    (settleTimeoutMs? : Option Nat) : IO WebOptions := do
+  if let some t := theme? then
+    if t != "light" && t != "dark" then
+      throw (IO.userError s!"theme must be `light` or `dark`, not `{t}`")
+  let (w, h) ← match size? with
+    | none => pure (1280, 800)
+    | some s => match parseSize s with
+      | some wh => pure wh
+      | none => throw (IO.userError s!"size must look like 1280x800, not `{s}`")
+  for f? in [initScript?, storageState?] do
+    if let some f := f? then
+      if !(← System.FilePath.pathExists f) then throw (IO.userError s!"file not found: {f}")
+  pure {
+    reducedMotion, colorScheme? := theme?, viewportWidth := w, viewportHeight := h
+    initScript? := initScript?.map System.FilePath.mk, storageState? := storageState?.map System.FilePath.mk
+    settleTimeoutMs := settleTimeoutMs?.getD ({} : WebOptions).settleTimeoutMs, excludeWithin? }
+
+/-- Wait up to 5 s for the page to show that the login worked, and throw when it does not. Without
+    an expectation, a password field that is still on screen counts as a failed login. -/
+private def checkLogin (cdp : CdpSession) (boot : WebBootstrapConfig) : IO Unit := do
+  let probe := "(function(){" ++ sharedDomHelpersJs ++
+    "return JSON.stringify({url:location.href,path:location.pathname,text:document.body?document.body.innerText:''," ++
+    "pw:[...document.querySelectorAll('input[type=\"password\"]')].some(isVis)});})()"
+  let mut problem := ""
+  for _ in [0:20] do
+    let j ← try evalProbeJson cdp probe catch _ => pure (Json.mkObj [])
+    let url := probeStr j "url"
+    let atLocation (want : String) : Bool :=
+      [probeStr j "path", locationPatternOf url].any
+        (Flowshot.Persona.locationMatchesAccessPattern · want)
+    problem :=
+      match boot.expectLocation?, boot.expectText? with
+      | none, none => if probeBool j "pw" then s!"a password field is still shown at {url}" else ""
+      | loc?, txt? =>
+          if !(loc?.all atLocation) then s!"expected to be at {loc?.getD ""} but the page is {url}"
+          else if !(txt?.all fun t => (probeStr j "text").contains t) then
+            s!"expected the text \"{txt?.getD ""}\" at {url}"
+          else ""
+    if problem.isEmpty && !url.isEmpty then return ()
+    IO.sleep 250
+  throw (IO.userError s!"login did not work: {if problem.isEmpty then "the page did not answer" else problem}")
 
 def applyWebBootstrap (cdp : CdpSession) (startTarget : String)
     (boot : WebBootstrapConfig) : IO Unit := do
@@ -493,27 +756,35 @@ def applyWebBootstrap (cdp : CdpSession) (startTarget : String)
         cdp.navigate step.target
         waitForPageSettleCdp cdp
       else if step.kind == "fill" then
-        cdp.fillSelector step.target (step.value.getD "")
+        fillByTarget cdp step.target (step.value.getD "")
       else if step.kind == "press" then
         cdp.pressKey step.target
         IO.sleep 80
       else if step.kind == "wait" then
         IO.sleep (step.target.toNat?.getD 300).toUInt32
       else if step.kind == "submit_form" then
-        let out ← cdp.evalString (submitFormByTargetJs step.target "{}")
+        let out ← evalActionWithRetry cdp (submitFormByTargetJs step.target "{}")
         if out.startsWith "ERR:" then
           throw (IO.userError s!"login submit_form failed for {step.target}: {out.trimAscii}")
         waitForPageSettleCdp cdp 8
       else
-        -- Support both Flowshot semantic targets (`button:Save`) and CSS selectors (`#btn`)
-        if step.target.contains ':' && !step.target.startsWith "http" &&
-            !step.target.startsWith "#" && !step.target.startsWith "." then
-          let out ← cdp.evalString (clickByTargetJs step.target)
-          if out.startsWith "ERR:" then
-            throw (IO.userError s!"login click failed for {step.target}: {out.trimAscii}")
-        else
-          cdp.clickSelector step.target
+        clickByTarget cdp step.target
         waitForPageSettleCdp cdp 4
+    checkLogin cdp boot
+
+/-- Apply the person's web settings to a fresh session, before the first page is opened. -/
+def applyWebOptions (cdp : CdpSession) (opts : WebOptions) : IO Unit := do
+  if opts.reducedMotion || opts.colorScheme?.isSome then
+    cdp.setMediaPreferences opts.reducedMotion opts.colorScheme?
+  if let some css := opts.excludeWithin? then
+    let quoted := (toJson css).compress
+    let _ ← try cdp.evalJson s!"document.querySelector({quoted})"
+      catch _ => throw (IO.userError s!"Not a valid CSS selector to exclude: {css}")
+    cdp.addInitScript s!"window.__flowshotExclude={quoted};"
+  if let some path := opts.initScript? then
+    cdp.addInitScript (← IO.FS.readFile path)
+  if let some path := opts.storageState? then
+    cdp.loadStorageState path
 
 /-- Create a Zero-Node Web / Electron driver over one persistent native CDP session.
     The same session backs `reset`, `snapshot`, `perform`, and `screenshot`. `close` always
@@ -522,15 +793,21 @@ def applyWebBootstrap (cdp : CdpSession) (startTarget : String)
     nothing is lost), while an external `--cdp` browser is only disconnected. -/
 def createCdpWebDriver (startTarget : String) (platform : String := "web")
     (sessionName? cdpUrl? : Option String := none) (seedForm? : Option Json := none)
-    (keepSessionOpen : Bool := false) (bootstrap? : Option WebBootstrapConfig := none) :
-    IO AppDriver := do
+    (keepSessionOpen : Bool := false) (bootstrap? : Option WebBootstrapConfig := none)
+    (opts : WebOptions := {}) : IO AppDriver := do
   let startOriginStr := (parseHref startTarget startTarget).map (·.origin) |>.getD ""
-  let initStorageRef ← IO.mkRef (none : Option (String × String × String × Bool))
+  let startHost := ((startOriginStr.splitOn "://").getLast?.getD "" |>.splitOn ":").headD ""
+  -- Storage and cookies as they were before the application first ran: (ls, ss, IndexedDB, cookies)
+  let baselineRef ← IO.mkRef (none : Option (String × String × String × Array Json))
+  let slowTicks ← IO.mkRef (max 1 (opts.settleTimeoutMs / 160))
   let seedFormJson : String := (seedForm?.getD (Json.mkObj [])).compress
-  let cdp ← CdpSession.open sessionName? cdpUrl?
+  let cdp ← CdpSession.open sessionName? cdpUrl? opts.viewportWidth opts.viewportHeight
+  let settle (maxTicks : Nat := 14) (quick : Bool := false) : IO Unit :=
+    waitForSettle cdp slowTicks maxTicks quick
   try
     -- Persist the Motion/WS telemetry probe across full page navigations
     cdp.addInitScript motionAndWsProbeInitJs
+    applyWebOptions cdp opts
     applyWebBootstrap cdp startTarget (bootstrap?.getD {})
   catch e =>
     try cdp.close catch _ => pure ()
@@ -541,54 +818,28 @@ def createCdpWebDriver (startTarget : String) (platform : String := "web")
     let _ ← try cdp.evalString motionAndWsProbeInitJs catch _ => pure ""
     pure ()
 
-  let restoreStorageIfNeeded : IO Bool := do
-    if let some (lsJ, ssJ, idbsJ, clearCookies) ← initStorageRef.get then
-      let out? ← try
-        some <$> cdp.evalString (restoreOriginStorageJs startOriginStr lsJ ssJ idbsJ)
-      catch _ => pure none
-      if clearCookies then
-        try cdp.clearCookies catch _ => pure ()
-      pure (out? != some "SKIP")
-    else
-      pure true
+  -- Storage is captured and restored on an empty page of the start origin, so the application never
+  -- runs with half-restored data and holds no database open. Other schemes use the start page.
+  let openStoragePage : IO Bool := do
+    if startOriginStr.startsWith "http" then cdp.openBlankPage startOriginStr else pure false
 
   let reset : IO Unit := do
-    let firstReset := (← initStorageRef.get).isNone
-    if firstReset then
-      -- Land on the start origin first so any pre-loaded auth storage & cookies (bootstrap
-      -- `state load` / cookies on a persistent profile) can be captured for hermetic later resets.
-      cdp.clearBuffers
+    let onBlank ← openStoragePage
+    if !onBlank then
       cdp.navigate startTarget
-      waitForPageSettleCdp cdp
-      let mut lsJ := "{}"
-      let mut ssJ := "{}"
-      let mut idbsJ := "[]"
-      let ckCount ← try
-        let ckj ← cdp.getCookies
-        pure (((ckj.getObjVal? "cookies").bind Json.getArr? |>.toOption).getD #[]).size
-      catch _ => pure 0
-      let mut clearCookies := ckCount == 0
-      let j? ← try some <$> evalProbeJson cdp (captureOriginStorageJs startOriginStr) catch _ => pure none
-      if let some cj := j? then
-        if probeBool cj "matched" then
-          lsJ := ((cj.getObjVal? "ls").toOption.map Json.compress).getD "{}"
-          ssJ := ((cj.getObjVal? "ss").toOption.map Json.compress).getD "{}"
-          idbsJ := ((cj.getObjVal? "idbs").toOption.map Json.compress).getD "[]"
-      initStorageRef.set (some (lsJ, ssJ, idbsJ, clearCookies))
-      if clearCookies then
-        try cdp.clearCookies catch _ => pure ()
-    else
-      let restored ← restoreStorageIfNeeded
-      if !restored then
-        -- Currently on an external origin (e.g. OAuth/checkout): bounce back to startOrigin to
-        -- restore same-origin localStorage/IndexedDB cleanly before reopening startTarget.
-        cdp.navigate startTarget
-        waitForPageSettleCdp cdp 6
-        let _ ← restoreStorageIfNeeded
-        pure ()
-      cdp.clearBuffers
-      cdp.navigate startTarget
-      waitForPageSettleCdp cdp
+      settle
+    match ← baselineRef.get with
+    | none =>
+        let cookies ← try cdp.allCookies catch _ => pure #[]
+        let j ← evalProbeJson cdp (captureOriginStorageJs startOriginStr)
+        let part (k fallback : String) := ((j.getObjVal? k).toOption.map Json.compress).getD fallback
+        baselineRef.set (some (part "ls" "{}", part "ss" "{}", part "idbs" "[]", cookies))
+    | some (ls, ss, idbs, cookies) =>
+        let _ ← cdp.evalString (restoreOriginStorageJs startOriginStr ls ss idbs)
+        try cdp.restoreCookies cookies startHost catch _ => pure ()
+    cdp.clearBuffers
+    cdp.navigate startTarget
+    settle
     ensureProbe
 
   let snapshot : IO DriverSnapshot := do
@@ -610,6 +861,10 @@ def createCdpWebDriver (startTarget : String) (platform : String := "web")
     let curCanon := canonicalNavHref curUrl curUrl
     let mut actions : Array Action := #[]
     let mut counts : Std.HashMap String Nat := {}
+    let mut totals : Std.HashMap String Nat := {}
+    if let .ok (.arr ctrls) := j.getObjVal? "controls" then
+      for c in ctrls do
+        totals := totals.alter (probeStr c "role" ++ ":" ++ probeStr c "name") fun n? => some (n?.getD 0 + 1)
     let mut queryGroupCounts : Std.HashMap String Nat := {}
     if let .ok (.arr ctrls) := j.getObjVal? "controls" then
       for c in ctrls do
@@ -639,7 +894,12 @@ def createCdpWebDriver (startTarget : String) (platform : String := "web")
           let actKind :=
             if kind == "disclose" || kind == "submit_form" || kind == "bulk_click" then kind
             else "click"
-          actions := actions.push { kind := actKind, role, name, target := tgt }
+          -- Controls that share a role and name are told apart by the heading above them
+          let heading := probeStr c "context"
+          let context := if totals.getD (role ++ ":" ++ name) 0 > 1 && !heading.isEmpty then some heading else none
+          actions := actions.push { kind := actKind, role, name, target := tgt, context }
+    if probeBool j "canScroll" then
+      actions := actions.push { kind := "scroll_reveal", role := "page", name := "Scroll down the page", target := "page" }
     let consoleEntries ← cdp.drainConsole true
     let networkEntries ← cdp.drainNetwork true false
     let (motionSamples, wsEntries) ← harvestMotionAndWsProbeCdp cdp
@@ -649,27 +909,22 @@ def createCdpWebDriver (startTarget : String) (platform : String := "web")
     pure {
       location, url := curUrl, title := if title.isEmpty then location else title,
       tree, actions := actions.toList, errors := errLines,
-      consoleEntries, networkEntries := networkEntries ++ wsEntries, motionSamples, httpStatus
+      consoleEntries, networkEntries := networkEntries ++ wsEntries, motionSamples, httpStatus,
+      transparentControls := match (j.getObjVal? "transparent").bind Json.getArr? with
+        | .ok arr => arr.toList.filterMap (·.getStr?.toOption)
+        | .error _ => []
+      text := probeStr j "text"
     }
 
-  let extractBeforeUrl (rawOut : String) : String :=
-    if rawOut.startsWith "OK:" then (rawOut.drop 3).toString else ""
-
-  let settleAfterClick (beforeUrl : String) : IO Unit := do
-    IO.sleep 180
-    let pj? ← try some <$> evalProbeJson cdp pageSettleProbeJs catch _ => pure none
-    if let some pj := pj? then
-      let nowUrl := probeStr pj "url"
-      let busy := probeBool pj "busy"
-      let btn := probeNat pj "btn"
-      if (!beforeUrl.isEmpty && nowUrl != beforeUrl) || busy || btn == 0 then
-        waitForPageSettleCdp cdp 12
-        ensureProbe
+  let settleAfterClick : IO Unit := do
+    IO.sleep 120
+    settle 12 true
+    ensureProbe
 
   let perform (action : Action) : IO Unit := do
     if action.kind == "navigate" then
       cdp.navigate action.target
-      waitForPageSettleCdp cdp
+      settle
       ensureProbe
     else if action.kind == "wait" then
       let ms := action.target.toNat?.getD (action.value.bind String.toNat? |>.getD 250)
@@ -678,7 +933,7 @@ def createCdpWebDriver (startTarget : String) (platform : String := "web")
       cdp.pressKey action.target
       IO.sleep 80
     else if action.kind == "fill" then
-      cdp.fillSelector action.target (action.value.getD "")
+      fillByTarget cdp action.target (action.value.getD "")
       IO.sleep 80
     else if action.kind == "hover" then
       cdp.hoverSelector action.target
@@ -689,32 +944,19 @@ def createCdpWebDriver (startTarget : String) (platform : String := "web")
       cdp.scroll dir px
       IO.sleep 120
     else if action.kind == "submit_form" then
-      let out? ← try some <$> cdp.evalString (submitFormByTargetJs action.target seedFormJson)
-        catch _ => pure none
-      let out := out?.getD "ERR:eval_failed"
+      let out ← evalActionWithRetry cdp (submitFormByTargetJs action.target seedFormJson)
       if out.startsWith "ERR:" then
-        -- Retry once after a brief settle in case a SPA transition just rendered the form
-        waitForPageSettleCdp cdp 4
-        let out2 ← cdp.evalString (submitFormByTargetJs action.target seedFormJson)
-        if out2.startsWith "ERR:" then
-          throw (IO.userError s!"submit_form failed for {action.target}: {out2.trimAscii}")
-        settleAfterClick (extractBeforeUrl out2)
-      else
-        settleAfterClick (extractBeforeUrl out)
+        throw (IO.userError s!"submit_form failed for {action.target}: {out.trimAscii}")
+      settleAfterClick
+    else if action.kind == "scroll_reveal" then
+      let _ ← cdp.evalString scrollRevealJs
+      settleAfterClick
     else
       -- Stable semantic control lookup eliminates DOM-index ref-shift across reloads
-      let out? ← try some <$> cdp.evalString (clickByTargetJs action.target)
-        catch _ => pure none
-      let out := out?.getD "ERR:eval_failed"
+      let out ← evalActionWithRetry cdp (clickByTargetJs action.target)
       if out.startsWith "ERR:" then
-        -- Retry once after a brief settle in case a SPA transition just rendered the control
-        waitForPageSettleCdp cdp 4
-        let out2 ← cdp.evalString (clickByTargetJs action.target)
-        if out2.startsWith "ERR:" then
-          throw (IO.userError s!"click failed for {action.target}: {out2.trimAscii}")
-        settleAfterClick (extractBeforeUrl out2)
-      else
-        settleAfterClick (extractBeforeUrl out)
+        throw (IO.userError s!"click failed for {action.target}: {out.trimAscii}")
+      settleAfterClick
 
   let screenshot (filePath : System.FilePath) : IO Unit := do
     cdp.screenshot filePath
@@ -725,9 +967,14 @@ def createCdpWebDriver (startTarget : String) (platform : String := "web")
     -- `keepSessionOpen` only ever relaxed teardown for external `--cdp` browsers, which
     -- `CdpSession.close` never kills anyway.
     let _ := keepSessionOpen
+    -- A profile that outlives the run must not keep the database copies.
+    if (cdpUrl?.isSome || sessionName?.isSome) && (← baselineRef.get).any (·.2.2.1 != "[]") then
+      if ← openStoragePage then
+        let _ ← try cdp.evalString dropShadowDatabasesJs catch _ => pure ""
     try cdp.close catch _ => pure ()
 
-  pure { platform, startTarget, reset, snapshot, perform, screenshot, close }
+  pure { platform, startTarget, reset, snapshot, perform, screenshot, close,
+         viewportWidth := opts.viewportWidth, viewportHeight := opts.viewportHeight }
 
 -- ============================================================================
 -- 2. Native Anomaly Rune Desktop Driver (`--rune-bin`) in Pure Lean 4
@@ -1455,13 +1702,32 @@ def createAndroidAdbDriver (pkgId : String) (androidSerial? : Option String := n
     close := pure ()
   }
 
-private def iosSimAxSnapshotJxa : String :=
+/-- Booted devices as (UDID, name) from `simctl list devices booted`. -/
+def parseBootedSimulators (listing : String) : List (String × String) :=
+  (listing.splitOn "\n").filterMap fun line =>
+    match line.splitOn " (Booted)" with
+    | before :: _ :: _ =>
+        match before.splitOn " (" |>.reverse with
+        | udid :: nameParts =>
+            some ((udid.splitOn ")").headD "", (String.intercalate " (" nameParts.reverse).trimAscii.toString)
+        | [] => none
+    | _ => none
+
+/-- Find the Simulator window of one device. Its title is the device's name, with or without the iOS
+    version after a dash, so `iPhone 17 Pro` must not pick the window of `iPhone 17 Pro Max`. -/
+private def iosPickWindowJs (deviceName : String) : String :=
+  s!"const wantDevice = {(toJson deviceName).compress};" ++
+  "const wins = []; for (let i = 0; i < proc.windows.length; i++) wins.push(proc.windows[i]);" ++
+  "const win = wins.find(w => { let t = ''; try { t = String(w.name() || ''); } catch(_) {}" ++
+  " return t === wantDevice || (t.startsWith(wantDevice) && /^\\s*[-\u2013\u2014]/.test(t.slice(wantDevice.length))); }) || null;"
+
+private def iosSimAxSnapshotJxa (deviceName : String) : String :=
   "(function(){" ++
   "const se = Application('System Events');" ++
   "const proc = se.processes.byName('Simulator');" ++
   "if (!proc.exists()) return JSON.stringify({ error: 'Simulator is not running' });" ++
-  "const win = proc.windows.length > 0 ? proc.windows[0] : null;" ++
-  "if (!win) return JSON.stringify({ error: 'Simulator has no open window' });" ++
+  iosPickWindowJs deviceName ++
+  "if (!win) return JSON.stringify({ error: 'Simulator has no open window for ' + wantDevice });" ++
   "const title = String(win.name() || 'Simulator');" ++
   "const interactiveRoles = new Set(['AXButton','AXPopUpButton','AXMenuButton','AXDisclosureTriangle','AXCheckBox','AXRadioButton','AXTab','AXMenuItem','AXComboBox','AXTextField','AXTextArea','AXSearchField','AXSwitch','AXSlider','AXLink']);" ++
   "const ctrls = []; let count = 0;" ++
@@ -1491,7 +1757,7 @@ private def iosSimAxSnapshotJxa : String :=
   "return JSON.stringify({ title, tree: root ? [root] : [], controls: ctrls });" ++
   "})()"
 
-private def iosSimAxPerformJxa (kind role name : String) (occ : Nat) (value : String) : String :=
+private def iosSimAxPerformJxa (deviceName kind role name : String) (occ : Nat) (value : String) : String :=
   let kindJson := (toJson kind).compress
   let roleJson := (toJson role).compress
   let nameJson := (toJson name).compress
@@ -1500,7 +1766,7 @@ private def iosSimAxPerformJxa (kind role name : String) (occ : Nat) (value : St
   "const se = Application('System Events');" ++
   "const proc = se.processes.byName('Simulator');" ++
   "if (!proc.exists()) return 'ERR:simulator_not_running';" ++
-  "const win = proc.windows.length > 0 ? proc.windows[0] : null;" ++
+  iosPickWindowJs deviceName ++
   "if (!win) return 'ERR:no_window';" ++
   s!"const wantKind = {kindJson}; const wantRole = {roleJson}; const wantName = {nameJson}; const wantOcc = {occ}; const wantValue = {valJson};" ++
   "if (wantKind === 'scroll') {" ++
@@ -1533,7 +1799,8 @@ private def iosSimAxPerformJxa (kind role name : String) (occ : Nat) (value : St
 /-- Native iOS Simulator explorer driver (`--platform ios|mobile`) using only Apple's
     official `xcrun simctl` plus macOS `System Events` Accessibility on `Simulator`. -/
 def createIosSimctlDriver (bundleId : String) (iosUdid? : Option String := none) : IO AppDriver := do
-  let udid := (iosUdid?.getD "booted").trimAscii.toString
+  let wanted := (iosUdid?.getD "booted").trimAscii.toString
+  let udid := wanted
   if !Flowshot.Runtime.NativeRecorder.isValidDeviceId udid then
     throw (IO.userError s!"Invalid iOS Simulator UDID: `{udid}`")
   let (code, out, err) ←
@@ -1548,10 +1815,17 @@ def createIosSimctlDriver (bundleId : String) (iosUdid? : Option String := none)
   else
     if (out.splitOn udid).length <= 1 then
       throw (IO.userError s!"iOS Simulator `{udid}` is not booted — run `xcrun simctl boot {udid}`, or use --driver-cmd for a custom XCUITest driver.")
+  let booted := parseBootedSimulators out
+  let (udid, deviceName) ← match booted.filter (fun d => wanted == "booted" || d.1 == wanted) with
+    | [d] => pure d
+    | [] => throw (IO.userError s!"Could not read the name of iOS Simulator `{wanted}` from `xcrun simctl list devices booted`")
+    | many =>
+        let listed := String.intercalate ", " (many.map fun d => s!"{d.2} ({d.1})")
+        throw (IO.userError s!"{many.length} iOS Simulators are booted, so pass --ios-udid to choose one: {listed}")
 
   let snapshot : IO DriverSnapshot := do
     let (code, out, err) ←
-      try runCmd "osascript" #["-l", "JavaScript", "-e", iosSimAxSnapshotJxa]
+      try runCmd "osascript" #["-l", "JavaScript", "-e", iosSimAxSnapshotJxa deviceName]
       catch e =>
         throw (IO.userError s!"macOS Accessibility snapshot failed — grant Accessibility permission to your terminal in System Settings > Privacy & Security > Accessibility, or use --driver-cmd for a custom XCUITest driver: {e}")
     if code != 0 then
@@ -1583,7 +1857,7 @@ def createIosSimctlDriver (bundleId : String) (iosUdid? : Option String := none)
             | r :: rest => (r, String.intercalate ":" rest)
             | [] => ("button", base)
           ((if act.kind == "fill" then "fill" else "click"), r, n, occIdx)
-      let script := iosSimAxPerformJxa wantKind wantRole wantName occ (act.value.getD "qa@example.test")
+      let script := iosSimAxPerformJxa deviceName wantKind wantRole wantName occ (act.value.getD "qa@example.test")
       let (code, out, err) ← runCmd "osascript" #["-l", "JavaScript", "-e", script]
       let res := out.trimAscii.toString
       if code != 0 || (res.splitOn "ERR:").length > 1 || res != "OK" then

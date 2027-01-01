@@ -68,6 +68,29 @@ private def arrP (name doc : String) (required : Bool := false) : ParamSpec :=
 private def jsonP (name doc : String) (required : Bool := false) : ParamSpec :=
   { name := name, kind := .json, required := required, doc := doc }
 
+/-- How a page is opened and what is left alone in it, for the operations that drive a web page. -/
+private def webPs : List ParamSpec := [
+  strP "theme" "Color scheme: light | dark (for desktop: the Rune theme)",
+  strP "size" "Viewport WxH (default 1280x800)",
+  pathP "initScript" "Optional JavaScript file that runs before the page's own scripts on every load",
+  pathP "storageState" "Optional storage state file (cookies and localStorage) to start from",
+  natP "settleTimeoutMs" "Longest wait for a page to stop changing (default 10000)",
+  arrP "exclude" "Leave alone controls and links whose name or target contains one of these",
+  strP "excludeWithin" "Leave alone everything inside the region this CSS selector matches"
+]
+
+private def reducedMotionP : ParamSpec :=
+  boolP "reducedMotion" "Emulate prefers-reduced-motion: reduce (default false)"
+
+private def resetCmdP : ParamSpec :=
+  strP "resetCmd" "Shell command that puts the app's own data back (server database, files) before each replay"
+
+private def stepDoc : String :=
+  "{kind, role?, name?, target?, value?}. kind: navigate | click | fill | press | hover | scroll | wait | " ++
+  "submit_form | offline | online | reload | mark. click needs role + name (role defaults to button) or a CSS target; " ++
+  "fill needs name (the field's label) or a CSS target, plus value; navigate needs target. " ++
+  "A step that names nothing to act on is an error"
+
 /-- Single source of truth for all 27 flowshot operations exposed through Code Mode MCP. -/
 def catalogOps : List OperationMeta := [
   {
@@ -88,7 +111,7 @@ def catalogOps : List OperationMeta := [
     params := [
       strP "target" "Start URL, WS URL, CLI/TUI/MCP command, Rune scene name, or source directory (for platform: code)" (required := true),
       pathP "outputDir" "Output directory (default: flowshot-output)",
-      pathP "sourceDir" "Optional source directory for static coverage diff & 16-language code linking",
+      pathP "sourceDir" "Optional source directory for static coverage diff & 17-language code linking",
       strP "platform" "web | electron | desktop | mobile | ios | android | cli | tui | http | ws | mcp | code",
       strP "focusSymbol" "Optional focus symbol/function name when platform is code",
       natP "maxDepth" "Max BFS depth (default 2)",
@@ -98,16 +121,15 @@ def catalogOps : List OperationMeta := [
       strP "cdp" "Optional Chrome/Electron DevTools WebSocket URL",
       strP "runeBin" "Optional Anomaly Rune desktop binary path",
       strP "scene" "Optional Rune scene name (or 'all' for multi-scene discovery)",
-      strP "theme" "Optional Rune theme: dark | light",
-      strP "size" "Optional Rune viewport WxH (default 1280x800)",
       strP "iosUdid" "Optional iOS Simulator UDID (or 'booted') for mobile/ios exploration",
       strP "androidSerial" "Optional Android Emulator/device serial for mobile/android exploration",
       strP "driverCmd" "Optional external JSON-stdio driver binary (custom native drivers)",
       arrP "driverArgs" "Optional arguments for driverCmd",
       arrP "extraArgs" "Optional arguments for cli/tui/mcp target commands",
       arrP "wsMessages" "Optional seed JSON frames for ws platform",
-      strP "seedFile" "Optional flowshot.seed.json path"
-    ]
+      strP "seedFile" "Optional flowshot.seed.json path",
+      reducedMotionP, resetCmdP
+    ] ++ webPs
     access := .spawns
     http := .localOnly
   },
@@ -124,8 +146,9 @@ def catalogOps : List OperationMeta := [
       natP "maxSteps" "Max total steps (default 120)",
       natP "samples" "Samples loaded per URL pattern before matching without visit (default 2)",
       strP "session" "Optional persistent Chromium profile session name",
-      strP "cdp" "Optional Chrome DevTools WebSocket URL"
-    ]
+      strP "cdp" "Optional Chrome DevTools WebSocket URL",
+      reducedMotionP, resetCmdP
+    ] ++ webPs
     access := .spawns
     http := .localOnly
   },
@@ -208,9 +231,10 @@ def catalogOps : List OperationMeta := [
   {
     name := "get_qa_checklist"
     category := "screens"
-    summary := "Read the Lean 4 verified QA checklist, transitions, errors, and coverage report from qa-report.json."
+    summary := "Read the Lean 4 verified QA checklist, transitions, errors, and coverage report from qa-report.json. With a source directory, its coverage is checked against that source; `coverageSource` says which source was used."
     params := [
-      pathP "outputDir" "Optional crawl/explore output directory (defaults to active workspace)"
+      pathP "outputDir" "Optional crawl/explore output directory (defaults to active workspace)",
+      pathP "sourceDir" "Optional source code directory to check coverage against (defaults to active workspace)"
     ]
     access := .readOnly
     http := .allowed
@@ -241,7 +265,7 @@ def catalogOps : List OperationMeta := [
   {
     name := "analyze_code"
     category := "code"
-    summary := "Deterministically analyze source code across 16 languages (cached per session) and return Mermaid diagram (including inter-procedural algorithm mode) or Codeflow IR."
+    summary := "Deterministically analyze source code across 17 languages (cached per session) and return Mermaid diagram (including inter-procedural algorithm mode) or Codeflow IR."
     params := [
       pathP "sourceDir" "Optional directory to analyze (defaults to active workspace)",
       strP "mode" "code | components | data | algorithm | flows",
@@ -255,7 +279,7 @@ def catalogOps : List OperationMeta := [
   {
     name := "discover_code_flows"
     category := "code"
-    summary := "Automatically discover the complete inter-procedural algorithm graph, static finite state machines (switch/match/reducer/state-setter transitions), end-to-end execution paths, error/throw paths, dead/unreachable CFG blocks, cycle witnesses, and cyclomatic complexity across all 16 languages."
+    summary := "Automatically discover the complete inter-procedural algorithm graph, static finite state machines (switch/match/reducer/state-setter transitions), end-to-end execution paths, error/throw paths, dead/unreachable CFG blocks, cycle witnesses, and cyclomatic complexity across all 17 languages."
     params := [
       pathP "sourceDir" "Optional source directory to analyze (defaults to active workspace)",
       strP "focusSymbol" "Optional function/method/class name or file substring to start discovery from",
@@ -270,7 +294,7 @@ def catalogOps : List OperationMeta := [
   {
     name := "link_code"
     category := "code"
-    summary := "Link discovered screens/states to source modules & components across 16 languages and persist code-graph.json."
+    summary := "Link discovered screens/states to source modules & components across 17 languages and persist code-graph.json."
     params := [
       pathP "outputDir" "Optional crawl/explore output directory (defaults to active workspace)",
       pathP "sourceDir" "Optional source code directory (defaults to active workspace)"
@@ -316,7 +340,7 @@ def catalogOps : List OperationMeta := [
       strP "to" "Optional goal state ID/location for verified path replay",
       arrP "mustVisit" "Optional ordered checkpoint states for constrained path replay",
       arrP "avoidStates" "Optional states to avoid during path replay",
-      jsonP "steps" "Optional explicit Action objects [{kind, role, name, target, value?}]",
+      jsonP "steps" ("Optional explicit steps, an array of " ++ stepDoc ++ ". Recording stops at the first step that fails, and `passed` is false"),
       boolP "video" "Record video (default true)",
       natP "fps" "Capture FPS 1-60 (default 30; use 60 for motion/animation debugging)",
       boolP "cursor" "Render animated pointer overlay in video (default true)",
@@ -340,7 +364,7 @@ def catalogOps : List OperationMeta := [
       strP "scene" "Optional Rune scene name",
       jsonP "persona" "Optional PersonaSpec for authenticated recording",
       pathP "baselineTraceDir" "Optional baseline trace directory for automatic regression gating"
-    ]
+    ] ++ webPs.filter (fun p => p.name != "exclude" && p.name != "excludeWithin")
     access := .spawns
     http := .localOnly
     returnsImage := true
@@ -375,7 +399,7 @@ def catalogOps : List OperationMeta := [
     summary := "Insert a named timeline checkpoint (and optionally execute an action) during an active live recording."
     params := [
       strP "label" "Human-readable marker label (e.g. 'open-drawer')" (required := true),
-      jsonP "action" "Optional Action {kind, role, name, target, value?} to execute inside this marker window",
+      jsonP "action" ("Optional step to run inside this marker window: " ++ stepDoc),
       natP "settleMs" "Post-action settle wait in ms (default 150)"
     ]
     access := .mutates
@@ -461,15 +485,16 @@ def catalogOps : List OperationMeta := [
     params := [
       strP "target" "Target base URL" (required := true),
       pathP "outputDir" "Output directory for personas/* and persona-matrix.json",
-      jsonP "personas" "Array of PersonaSpec objects {id, role, authKind?, storageStatePath?, sessionName?, headers?, cookies?, loginSteps?, startTarget?, allowedPatterns?, forbiddenPatterns?}",
+      jsonP "personas" "Array of PersonaSpec objects {id, role, authKind?, storageStatePath?, sessionName?, headers?, cookies?, loginSteps?, expectLocation?, expectText?, startTarget?, allowedPatterns?, forbiddenPatterns?}. loginSteps are steps as in record_flow. expectLocation (path) or expectText (text on the page) says what a successful login shows; without either, a password field still on screen counts as a failed login",
       pathP "personasFile" "Alternative JSON file path containing personas array",
       strP "platform" "web | electron | http (default web)",
       pathP "sourceDir" "Optional source directory for coverage & code links",
       natP "maxDepth" "Max BFS depth per persona (default 2)",
       natP "maxStates" "Max states per persona (default 35)",
       natP "maxSteps" "Max steps per persona (default 60)",
-      strP "cdp" "Optional Chrome/Electron CDP URL"
-    ]
+      strP "cdp" "Optional Chrome/Electron CDP URL",
+      reducedMotionP
+    ] ++ webPs
     access := .spawns
     http := .localOnly
   },
@@ -589,6 +614,10 @@ def validateArgs (op : OperationMeta) (args : Lean.Json) : Except String Unit :=
     | .null => pure (Json.mkObj [])
     | .obj _ => pure args
     | _ => throw "arguments must be a JSON object"
+  if let .obj fields := obj then
+    for (key, _) in fields.toList do
+      if !op.params.any (·.name == key) then
+        throw s!"Unknown parameter `{key}` of {op.name}. It takes: {String.intercalate ", " (op.params.map (·.name))}"
   for p in op.params do
     let v? : Option Json := match obj.getObjVal? p.name with
       | .ok v => some v

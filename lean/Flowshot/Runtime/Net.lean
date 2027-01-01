@@ -438,18 +438,45 @@ private partial def readUntilChunkedComplete (sock : Socket) (acc : ByteArray) (
         if chunk.isEmpty then pure acc
         else readUntilChunkedComplete sock (acc ++ chunk) bodyStart
 
-/-- Execute a local HTTP/1.1 request in pure Lean 4 (zero Node, zero curl).
-    Explicitly rejects `https://` since this pure TCP client is plaintext localhost only. -/
-def httpRequest (method url : String) (headers : List (String × String) := [])
+/-- Send a request through the system's `curl`: for HTTPS, and for hosts other than an IPv4 address or
+    `localhost`. The request goes to curl on stdin, so headers never show up in the process list.
+    A local development host is trusted without checking its certificate. -/
+private def curlRequest (method url host : String) (headers : List (String × String)) (body : String) :
+    IO HttpResponse := do
+  let quote (s : String) : String :=
+    "\"" ++ ((((s.replace "\\" "\\\\").replace "\"" "\\\"").replace "\n" "\\n").replace "\r" "\\r") ++ "\""
+  let isLocal := host == "localhost" || host.endsWith ".localhost" || host.startsWith "127."
+  let config := String.intercalate "\n" <|
+    [s!"url = {quote url}", s!"request = {quote method}", "silent", "show-error", "include",
+     "http1.1", "max-time = 30", s!"header = {quote "Accept: application/json, text/plain, */*"}"] ++
+    (if isLocal then ["insecure"] else []) ++
+    headers.map (fun (k, v) => s!"header = {quote s!"{k}: {v}"}") ++
+    (if body.isEmpty then [] else
+      (if headers.any (·.1.toLower == "content-type") then [] else [s!"header = {quote "Content-Type: application/json"}"]) ++
+      [s!"data-binary = {quote body}"])
+  let child ← IO.Process.spawn { cmd := "curl", args := #["-K", "-"], stdin := .piped, stdout := .piped, stderr := .piped }
+  -- curl starts once stdin closes, which happens when this block lets go of it
+  let child ← do
+    let (stdin, child) ← child.takeStdin
+    stdin.putStr (config ++ "\n")
+    stdin.flush
+    pure child
+  let out ← child.stdout.readBinToEnd
+  let err ← child.stderr.readToEnd
+  let code ← child.wait
+  if code != 0 then throw (IO.userError s!"{err.trimAscii}")
+  match findSubBytes out "\r\n\r\n".toUTF8 0 with
+  | none => pure { status := 0, headers := [], body := "" }
+  | some splitAt =>
+      let head := bytesToUtf8Safe (out.extract 0 splitAt)
+      let status := (((head.splitOn "\r\n").headD "").splitOn " ").getD 1 "0"
+      pure {
+        status := status.toNat?.getD 0, headers := parseHttpHeaders head
+        body := bytesToUtf8Safe (out.extract (splitAt + 4) out.size) }
+
+/-- Execute a plaintext HTTP/1.1 request to this machine in pure Lean 4. -/
+private def tcpRequest (ep : EndpointUrl) (ip : IPv4Addr) (method : String) (headers : List (String × String) := [])
     (body : String := "") : IO HttpResponse := do
-  let ep ← match parseEndpointUrl url with
-    | some e => pure e
-    | none => throw (IO.userError s!"Invalid HTTP URL: {url}")
-  if ep.scheme != "http" then
-    throw (IO.userError s!"Unsupported scheme `{ep.scheme}` in local TCP HTTP client (use http://)")
-  let ip ← match parseIpv4Host ep.host with
-    | some addr => pure addr
-    | none => throw (IO.userError s!"Unsupported non-local IPv4 host in pure TCP client: {ep.host}")
   let client ← Socket.new
   let connP ← client.connect (.v4 (SocketAddressV4.mk ip ep.port))
   let _ ← awaitUv connP
@@ -494,6 +521,20 @@ def httpRequest (method url : String) (headers : List (String × String) := [])
         pure { status, headers := parsedHdrs, body := bytesToUtf8Safe decodedBytes }
   let _ ← try let sp ← client.shutdown; awaitUv sp catch _ => pure ()
   pure result
+
+/-- Execute an HTTP or HTTPS request. A failure names the request that failed. -/
+def httpRequest (method url : String) (headers : List (String × String) := [])
+    (body : String := "") : IO HttpResponse := do
+  let ep ← match parseEndpointUrl url with
+    | some e => pure e
+    | none => throw (IO.userError s!"Invalid HTTP URL: {url}")
+  if ep.scheme != "http" && ep.scheme != "https" then
+    throw (IO.userError s!"Unsupported scheme `{ep.scheme}` in {url} (use http:// or https://)")
+  try
+    match if ep.scheme == "http" then parseIpv4Host ep.host else none with
+    | some ip => tcpRequest ep ip method headers body
+    | none => curlRequest method url ep.host headers body
+  catch e => throw (IO.userError s!"{method} {url} failed: {e}")
 
 -- ============================================================================
 -- 5. Pure Lean 4 RFC 6455 WebSocket Client (Local TCP via Std.Internal.UV.TCP)
@@ -584,6 +625,15 @@ partial def wsRecvFrame? (c : WsClient) : IO (Option WsFrame) := do
             c.bufRef.set (buf ++ chunk)
             wsRecvFrame? c
 
+/-- Give up on a promise after a while. The timer has its own thread and ends as soon as the answer
+    is there: timers that sleep on in the shared pool keep every later task waiting. -/
+def resolveNoneAfter {α : Type} (promise : IO.Promise (Option α)) (timeoutMs : UInt32) : IO Unit := do
+  let _ ← IO.asTask (prio := .dedicated) do
+    let deadline := (← IO.monoMsNow) + timeoutMs.toNat
+    while !(← promise.isResolved) && (← IO.monoMsNow) < deadline do
+      IO.sleep 20
+    promise.resolve none
+
 private def recvChunkWithTimeout (sock : Socket) (timeoutMs : UInt32) : IO (Option ByteArray) := do
   let winner ← IO.Promise.new
   let _ ← IO.asTask do
@@ -593,9 +643,7 @@ private def recvChunkWithTimeout (sock : Socket) (timeoutMs : UInt32) : IO (Opti
       winner.resolve res
     catch _ =>
       winner.resolve none
-  let _ ← IO.asTask do
-    IO.sleep timeoutMs
-    winner.resolve none
+  resolveNoneAfter winner timeoutMs
   pure winner.result!.get
 
 /-- Receive the next RFC 6455 text/binary frame with a bounded timeout (auto-answering

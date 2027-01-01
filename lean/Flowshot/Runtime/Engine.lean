@@ -44,7 +44,7 @@ open Flowshot.Runtime.Record
 open Flowshot.Runtime.PersonaRunner
 
 /-- Unified stateful engine context shared across CLI, TUI, HTTP, WebSocket, and MCP.
-    Tracks active workspace directories, live recording session, and cached 16-language IR
+    Tracks active workspace directories, live recording session, and cached 17-language IR
     so repeated agent queries (path-finding, traces, personas, code-links, impact) are instant. -/
 structure EngineContext where
   activeOutDir : IO.Ref (Option System.FilePath)
@@ -272,13 +272,24 @@ def queryCodeImpact (ctx : EngineContext) (outDir? sourceDir? : Option String)
   pure (computeCodeImpact changedPaths (irToCodeGraph ir) linkRep.links)
 
 def queryCoverage (ctx : EngineContext) (outDir? sourceDir? : Option String)
-    (platform : String := "web") : IO CoverageReport := do
+    (platform : String := "web") : IO Json := do
   let outDir ← resolveOutDir ctx outDir?
   let srcDir ← resolveSourceDir ctx sourceDir?
   let bundle ← loadGraphBundle outDir
   let allTargets ← extractStaticInventory srcDir
-  let targets := filterInventoryForPlatform allTargets platform
-  pure (auditCoverage targets bundle.states bundle.transitions false)
+  let targets := auditedTargets allTargets platform
+  -- What the run itself reported: an audit of a run with failed steps or a spent budget is not complete
+  let run ← try
+      pure ((Json.parse (← IO.FS.readFile (outDir / "qa-report.json"))).toOption.getD Json.null)
+    catch _ => pure Json.null
+  let stat (k : String) := ((run.getObjVal? "stats").bind (·.getObjVal? k)).toOption
+  let failed := (stat "failedSteps").bind (·.getNat?.toOption) |>.getD 0
+  let spent := (stat "budgetExhausted").bind (·.getBool?.toOption) |>.getD false
+  let report := auditCoverage targets bundle.states bundle.transitions spent
+  let warnings := inventoryWarnings targets platform srcDir ++
+    (if failed > 0 then [s!"{failed} step(s) of this run failed, so what they lead to is not in the map"] else [])
+  pure (((toJson report).setObjVal! "complete" (toJson (report.complete && failed == 0 && !targets.isEmpty)))
+    |>.setObjVal! "failedSteps" (toJson failed) |>.setObjVal! "warnings" (toJson warnings))
 
 /-- Resolve and load cached Codeflow IR for `/api/code-zoom` from `outDir/code-graph.json`. -/
 def queryCodeZoomFromOutDir (ctx : EngineContext) (outDir : System.FilePath)
@@ -348,7 +359,23 @@ structure ExploreRequest where
   wsMessages : List String := []
   seedFile? : Option System.FilePath := none
   focusSymbol? : Option String := none
+  web : WebOptions := {}
+  /-- Controls and links whose name or target contains one of these are left alone. -/
+  exclude : List String := []
+  /-- Shell command that puts the application's own data back before each replay. -/
+  resetCmd? : Option String := none
   deriving Repr, Inhabited
+
+/-- Run the person's reset command before every reset of the driver, and fail when it fails. -/
+private def withResetCommand (driver : AppDriver) (cmd? : Option String) : AppDriver :=
+  match cmd? with
+  | none => driver
+  | some cmd => { driver with
+      reset := do
+        let (code, out, err) ← runCmd "sh" #["-c", cmd]
+        if code != 0 then
+          throw (IO.userError s!"the reset command exited {code}: {(out ++ err).trimAscii}")
+        driver.reset }
 
 /-- Instantiate the appropriate surface driver and run `exploreApp` through one unified entry point,
     updating `ctx.activeOutDir` and `ctx.activeSourceDir` on completion. -/
@@ -394,9 +421,9 @@ def runExplore (ctx : EngineContext) (req : ExploreRequest) : IO ExploreSummary 
         else
           createCdpWebDriver req.target req.platform req.session? req.cdp?
             (seed?.map fun sd => Json.mkObj (sd.formValues.map fun fv => (fv.matchPattern, toJson fv.value)))
-            (req.keepSession || req.session?.isSome)
+            (req.keepSession || req.session?.isSome) none req.web
   let kw := (seed?.bind (·.destructiveKeywords)).getD ({} : ExplorerConfig).destructiveKeywords
-  let summary ← exploreApp driver {
+  let summary ← exploreApp (withResetCommand driver req.resetCmd?) {
     outDir := req.outDir
     sourceDir := req.sourceDir?
     maxDepth := req.maxDepth
@@ -405,7 +432,7 @@ def runExplore (ctx : EngineContext) (req : ExploreRequest) : IO ExploreSummary 
     samplesPerPattern := req.samples
     templateDedup := req.templateDedup
     quiet := req.quiet
-    destructiveKeywords := kw
+    destructiveKeywords := kw ++ req.exclude
   }
   ctx.activeOutDir.set (some req.outDir)
   ctx.activeSourceDir.set req.sourceDir?
@@ -452,6 +479,7 @@ structure FlowRecordInput where
   scene? : Option String := none
   theme : String := "dark"
   size : String := "1280x800"
+  web : WebOptions := {}
   persona? : Option PersonaSpec := none
   baselineTraceDir? : Option System.FilePath := none
   deriving Repr, Inhabited
@@ -512,7 +540,7 @@ def runRecordFlow (ctx : EngineContext) (inp : FlowRecordInput) : IO (Json × Op
         boot? := some (← personaWebBootstrap persona target)
     if target.isEmpty then target := persona.startTarget.getD ""
 
-  let (bundle, mAudit, bugs, reg?) ←
+  let (bundle, mAudit, bugs, reg?, failed?) ←
     recordFlow {
       target, outDir := inp.outDir, platform := inp.platform, steps, stepStates,
       video := inp.video, fps := inp.fps, cursor := inp.cursor, slowMo? := inp.slowMo?,
@@ -524,7 +552,7 @@ def runRecordFlow (ctx : EngineContext) (inp : FlowRecordInput) : IO (Json × Op
       bootstrap? := boot?,
       iosUdid? := inp.iosUdid?, androidSerial? := inp.androidSerial?,
       runeBin? := inp.runeBin?, scene? := inp.scene?, theme := inp.theme, size := inp.size,
-      linkedFiles, baselineTraceDir? := inp.baselineTraceDir?
+      web := inp.web, linkedFiles, baselineTraceDir? := inp.baselineTraceDir?
     }
 
   ctx.activeTraceDir.set (some inp.outDir)
@@ -537,6 +565,8 @@ def runRecordFlow (ctx : EngineContext) (inp : FlowRecordInput) : IO (Json × Op
   let payload := Json.mkObj [
     ("traceDir", toJson inp.outDir.toString),
     ("id", toJson bundle.id),
+    ("passed", toJson failed?.isNone),
+    ("failedStep", toJson failed?),
     ("platform", toJson bundle.platform),
     ("target", toJson bundle.target),
     ("durationMs", toJson bundle.durationMs),
@@ -683,8 +713,10 @@ def runExplorePersonas (ctx : EngineContext) (target : String) (personas : List 
     (outDir : System.FilePath) (platform : String := "web")
     (sourceDir? : Option System.FilePath := none)
     (maxDepth : Nat := 2) (maxStates : Nat := 35) (maxSteps : Nat := 60)
-    (cdp? : Option String := none) (quiet : Bool := true) : IO PersonaMatrixReport := do
-  let (matrix, _) ← runMultiPersonaExplore target personas outDir platform sourceDir? maxDepth maxStates maxSteps cdp? quiet
+    (cdp? : Option String := none) (quiet : Bool := true) (web : WebOptions := {})
+    (exclude : List String := []) : IO PersonaMatrixReport := do
+  let (matrix, _) ← runMultiPersonaExplore target personas outDir platform sourceDir? maxDepth maxStates maxSteps cdp? quiet web
+    (({} : ExplorerConfig).destructiveKeywords ++ exclude)
   ctx.activeOutDir.set (some outDir)
   ctx.activeSourceDir.set sourceDir?
   pure matrix
