@@ -21,6 +21,7 @@ const QaReport = z.object({
   ),
   noEffect: z.array(z.string()).default([]),
   textOnlyChanges: z.array(z.string()).default([]),
+  failedRequests: z.array(z.string()).default([]),
   markupOnlyChanges: z.array(z.string()).default([]),
   textVariants: z.array(z.string()).default([]),
   errors: z.array(z.string()),
@@ -237,6 +238,10 @@ caches.has("copy").then((kept) => { m.innerHTML = kept ? "<h1>Kept</h1><nav>Read
   [
     "/poll",
     `<!doctype html><title>Poll</title><h1>Poll</h1><button onclick="fetch('/slow-answer').then(() => { location.href = '/portal'; })">Open portal</button><script>fetch("/never");</script>`,
+  ],
+  [
+    "/refused",
+    `<!doctype html><title>Refused</title><h1>Refused</h1><button onclick="fetch('/missing?x=1')">Pay</button>`,
   ],
   [
     "/worker",
@@ -552,6 +557,15 @@ const cases: readonly (readonly [string, () => Promise<void>])[] = [
       const poll = await explore("/poll");
       assert(locations(poll) === "/poll,/portal,/a", poll.stdout);
       assert(poll.qa.warnings.join().includes("/never"), poll.qa.warnings.join());
+    },
+  ],
+  [
+    "names a request that the server refused and the press it came after",
+    async () => {
+      const refused = await explore("/refused");
+      const [request = ""] = refused.qa.failedRequests;
+      assert(request.includes("/missing answered 404 (after ") && request.includes("Pay"), request);
+      assert(refused.qa.failedRequests.length === 1, refused.qa.failedRequests.join());
     },
   ],
   [

@@ -252,7 +252,7 @@ private structure StateFacts where
 private def buildQaReportJson (platform startTarget : String) (stepsExecuted : Nat)
     (discovered : List DiscoveredState) (transitions : List Transition)
     (errors : List String) (coverage : CoverageReport) (warnings : List String := [])
-    (failedSteps : Nat := 0) (quiet : Array QuietPress := #[]) (isPartial : Bool := false) : Json :=
+    (failedSteps : Nat := 0) (quiet : Array QuietPress := #[]) (refused : Array String := #[]) (isPartial : Bool := false) : Json :=
   let presses (effect : QuietEffect) : Json :=
     toJson ((quiet.filter (·.effect == effect)).map (·.press))
   Json.mkObj [
@@ -276,6 +276,8 @@ private def buildQaReportJson (platform startTarget : String) (stepsExecuted : N
     ("markupOnlyChanges", presses .markupOnlyChanges),
     ("textOnlyChanges", presses .textOnlyChanges),
     ("textVariants", presses .textVariants),
+    -- Requests of the page that the server answered with an error, and the press they came after.
+    ("failedRequests", toJson refused),
     -- True while the run is going on, and so also after it was stopped half-way.
     ("partial", toJson isPartial),
     ("coverage", toJson coverage)
@@ -626,6 +628,13 @@ private def runTemplateCrawl (driver : AppDriver) (opts : ExploreOptions) : IO E
     failedSteps
   }
 
+/-- The page's own requests that got an error answer, as `POST <address> answered 409`. -/
+private def refusedRequests (snap : DriverSnapshot) : List String :=
+  snap.networkEntries.filterMap fun n =>
+    if ["fetch", "xhr"].contains n.resourceType && n.status >= 400 then
+      some s!"{n.method} {(n.url.splitOn "?").headD ""} answered {n.status}"
+    else none
+
 private def factsOf (title : String) (snap : DriverSnapshot) : StateFacts :=
   { title, text := snap.text, markup := snap.markup, targets := snap.actions.map (·.target) }
 
@@ -651,6 +660,8 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
   let mut warnings : List String := sourceWarnings
   let mut gaps : Gaps := {}
   let mut quiet : Array QuietPress := #[]
+  let mut refused : Array String := #[]
+  let mut refusedKeys : Std.HashSet String := {}
   let mut failedSteps : Nat := 0
   let mut traceSteps : Array StepMarker := #[]
   let mut traceConsole : Array ConsoleEntry := #[]
@@ -670,7 +681,7 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
   let mut lastWriteMs := startMonoMs
 
   let write (sess : InteractiveSession) (maps : StateMaps) (errors : List CrawlErrorRecord)
-      (warnings : List String) (failedSteps : Nat) (quiet : Array QuietPress)
+      (warnings : List String) (failedSteps : Nat) (quiet : Array QuietPress) (refused : Array String)
       (budgetExhausted isPartial : Bool) : IO CoverageReport := do
     let coverage := auditCoverage targets sess.discovered sess.transitions budgetExhausted
     let durationMs := (← IO.monoMsNow) - startMonoMs
@@ -682,7 +693,7 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
     writeReport (opts.outDir / "qa-report.json")
       (buildQaReportJson driver.platform driver.startTarget sess.stepsExecuted titled sess.transitions
         (errors.map fun e => s!"{e.url}: {e.message}") coverage warnings failedSteps
-        quiet isPartial).pretty
+        quiet refused isPartial).pretty
     pure coverage
 
   try
@@ -691,6 +702,9 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
     for e in startSnap.errors do errors := errors.push { url := startSnap.url, message := e }
     for c in startSnap.consoleEntries do traceConsole := traceConsole.push c
     for n in startSnap.networkEntries do traceNetwork := traceNetwork.push n
+    for request in refusedRequests startSnap do
+      refusedKeys := refusedKeys.insert request
+      refused := refused.push s!"{request} (when the start page opened)"
     for m in startSnap.motionSamples do traceMotion := traceMotion.push m
     let startLoc :=
       if startSnap.httpStatus >= 400 then
@@ -727,7 +741,7 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
       let now ← IO.monoMsNow
       if now - lastWriteMs > 5000 then
         lastWriteMs := now
-        let _ ← write sess maps errors.toList warnings failedSteps quiet true true
+        let _ ← write sess maps errors.toList warnings failedSteps quiet refused true true
       let (cmd, sessNext) := popNext sess
       let sessBefore := sess
       sess := sessNext
@@ -794,6 +808,11 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
               for c in nextSnap.consoleEntries do traceConsole := traceConsole.push { c with stepIndex := some stepIdx }
               for n in nextSnap.networkEntries do traceNetwork := traceNetwork.push { n with stepIndex := some stepIdx }
               for m in nextSnap.motionSamples do traceMotion := traceMotion.push { m with stepIndex := some stepIdx }
+              if web then
+                for request in refusedRequests nextSnap do
+                  if !refusedKeys.contains request then
+                    refusedKeys := refusedKeys.insert request
+                    refused := refused.push s!"{request} (after {work.fromState} --[{work.action.role} \"{label}\"])"
               -- On HTTP APIs, 400/401/403/405/422 are legitimate auth/validation boundary states,
               -- not crawl crashes; only 500+ (or 404 on guessed routes) are recorded as errors.
               let isFatalHttp :=
@@ -891,7 +910,7 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
   let gone := errors.toList.countP fun e => (e.message.splitOn "not_found:").length > 1
   if web && gone > 0 && !opts.hasResetCmd then
     warnings := warnings ++ [s!"{gone} step(s) failed because a control seen earlier was gone. If presses save data on a server, put it back before every replay with --reset-cmd (resetCmd)"]
-  let coverage ← write sess maps errors.toList warnings failedSteps quiet budgetExhausted false
+  let coverage ← write sess maps errors.toList warnings failedSteps quiet refused budgetExhausted false
 
   -- Passive Causal Trace persisted on every explore_app run (`outDir/trace/`)
   let passiveId := (fnv1a64Hex (driver.startTarget ++ ":" ++ createdAt) |>.take 10).toString
