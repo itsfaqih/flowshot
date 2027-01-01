@@ -737,6 +737,7 @@ private def printUsage : IO Unit := do
   IO.println "  flowshot audit [dir] --source <dir>"
   IO.println "  flowshot inventory <dir> [--platform web|mobile|desktop|cli|tui|http|ws|mcp]"
   IO.println "  flowshot self-test                    Run pure Lean 4 verification self-test suite"
+  IO.println "  flowshot doctor [--json] [--strict]   Probe Chromium/ffmpeg runtime dependencies (strict exits 1 unless Web/Electron ready)"
   IO.println "  flowshot version"
 
 def main (args : List String) : IO UInt32 := do
@@ -753,6 +754,13 @@ def main (args : List String) : IO UInt32 := do
       pure 0
   | ["self-test"] =>
       runSelfTest
+  | "doctor" :: rest =>
+      let rep ← runDoctor
+      if hasFlag rest "--json" then
+        IO.println (toJson rep).pretty
+      else
+        IO.println (formatDoctorReport rep)
+      pure (if hasFlag rest "--strict" && !rep.allWebReady then 1 else 0)
   | ["mcp"] =>
       runMcpServer
   | "tui" :: rest =>

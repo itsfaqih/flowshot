@@ -6,6 +6,7 @@ import Flowshot.Codeflow
 import Flowshot.Runtime.Fs
 import Flowshot.Runtime.Net
 import Flowshot.Runtime.Driver
+import Flowshot.Runtime.Cdp
 import Flowshot.Runtime.Media
 import Flowshot.Runtime.NativeRecorder
 
@@ -19,6 +20,7 @@ open Flowshot.Codeflow (fnv1a64Hex)
 open Flowshot.Runtime.Fs
 open Flowshot.Runtime.Net
 open Flowshot.Runtime.Driver
+open Flowshot.Runtime.Cdp
 open Flowshot.Runtime.Media
 open Flowshot.Runtime.NativeRecorder
 
@@ -52,6 +54,7 @@ structure RecordRequest where
   session? : Option String := none
   cdp? : Option String := none
   keepSession : Bool := false
+  bootstrap? : Option WebBootstrapConfig := none
   iosUdid? : Option String := none
   androidSerial? : Option String := none
   runeBin? : Option String := none
@@ -78,9 +81,8 @@ structure LiveRecording where
   filmstripFrames : Nat
   playbackRate : String
   reducedMotion : Bool
-  session? : Option String
-  cdp? : Option String
-  keepSession : Bool
+  cdp? : Option CdpSession
+  framesDir? : Option System.FilePath
   mockRoutes : List MockRouteRule
   offline : Bool
   videoPath : System.FilePath
@@ -136,38 +138,9 @@ def saveTraceBundle (outDir : System.FilePath) (bundle : TraceBundle)
   if let some reg := regression? then
     IO.FS.writeFile (outDir / "regression-diff.json") (toJson reg).pretty
 
-/-- Apply network fault injection (`offline` and `mockRoutes`) on a Web/Electron session. -/
-private def applyFaultInjection (session? cdp? : Option String) (offline : Bool)
-    (mockRoutes : List MockRouteRule) : IO Unit := do
-  if offline then
-    let _ ← runAgentBrowser session? cdp? #["set", "offline", "on"]
-    pure ()
-  for rule in mockRoutes do
-    if rule.abort then
-      let _ ← runAgentBrowser session? cdp? #["network", "route", rule.urlPattern, "--abort"]
-      pure ()
-    else if let some body := rule.body then
-      let _ ← runAgentBrowser session? cdp? #["network", "route", rule.urlPattern, "--body", body]
-      pure ()
-    else
-      let _ ← runAgentBrowser session? cdp? #["network", "route", rule.urlPattern, "--abort"]
-      pure ()
-
-private def clearFaultInjection (session? cdp? : Option String) (offline : Bool)
-    (mockRoutes : List MockRouteRule) : IO Unit := do
-  if offline then
-    let _ ← runAgentBrowser session? cdp? #["set", "offline", "off"]
-    pure ()
-  if !mockRoutes.isEmpty then
-    let _ ← runAgentBrowser session? cdp? #["network", "unroute"]
-    pure ()
-
-private def getActiveCdpUrl (session? cdp? : Option String) : IO (Option String) := do
-  if cdp?.isSome then return cdp?
-  let (code, out, _) ← runAgentBrowser session? none #["get", "cdp-url"]
-  let s := out.trimAscii.toString
-  if code == 0 && (s.startsWith "ws://" || s.startsWith "wss://") then pure (some s)
-  else pure none
+/-- Convert recorder mock-route rules into the pure-CDP `Fetch` interception routes. -/
+private def toCdpMockRoutes (rules : List MockRouteRule) : List MockRoute :=
+  rules.map fun r => { urlPattern := r.urlPattern, abort := r.abort, body := r.body }
 
 /-- Scale a wall-clock millisecond timestamp into the actual screencast video duration
     (Chrome screencasts only emit frames on repaint, so video duration can be shorter than wall-clock). -/
@@ -218,52 +191,41 @@ private def finalizeMediaArtifacts (outDir : System.FilePath) (videoPath? : Opti
               clips := clips.push (st.stepIndex, s!"media/clips/{clipName}")
       pure (some "media/recording.mp4", slowRel?, stripRel?, clips.toList)
 
-/-- Execute a single action step inside an active web/Electron browser session. -/
-private def performRecordAction (session? cdp? : Option String) (act : Action) : IO Unit := do
+/-- Execute a single action step inside an active CDP browser session. -/
+private def performRecordActionCdp (cdp : CdpSession) (act : Action) : IO Unit := do
   if act.kind == "navigate" then
-    let (code, _, err) ← runAgentBrowser session? cdp? #["open", act.target]
-    if code != 0 then throw (IO.userError s!"navigate failed: {err.trimAscii}")
-    waitForPageSettle session? cdp?
-    let _ ← runAgentBrowser session? cdp? #["eval", motionAndWsProbeInitJs]
+    cdp.navigate act.target
+    waitForPageSettleCdp cdp
+    let _ ← try cdp.evalString motionAndWsProbeInitJs catch _ => pure ""
     pure ()
   else if act.kind == "wait" then
     let ms := act.target.toNat?.getD (act.value.bind String.toNat? |>.getD 300)
-    let _ ← runAgentBrowser session? cdp? #["wait", toString ms]
-    pure ()
+    IO.sleep ms.toUInt32
   else if act.kind == "press" then
-    let (code, _, err) ← runAgentBrowser session? cdp? #["press", act.target]
-    if code != 0 then throw (IO.userError s!"press failed: {err.trimAscii}")
-    pure ()
+    cdp.pressKey act.target
   else if act.kind == "fill" then
-    let (code, _, err) ← runAgentBrowser session? cdp? #["fill", act.target, act.value.getD ""]
-    if code != 0 then throw (IO.userError s!"fill failed: {err.trimAscii}")
-    pure ()
+    cdp.fillSelector act.target (act.value.getD "")
   else if act.kind == "hover" then
-    let (code, _, err) ← runAgentBrowser session? cdp? #["hover", act.target]
-    if code != 0 then throw (IO.userError s!"hover failed: {err.trimAscii}")
-    pure ()
+    cdp.hoverSelector act.target
   else if act.kind == "scroll" then
     let dir := if act.target.isEmpty then "down" else act.target
-    let px := act.value.getD "400"
-    let (code, _, err) ← runAgentBrowser session? cdp? #["scroll", dir, px]
-    if code != 0 then throw (IO.userError s!"scroll failed: {err.trimAscii}")
-    pure ()
+    let px := (act.value.getD "400").toNat?.getD 400
+    cdp.scroll dir px
   else if act.kind == "mark" then
     pure ()
   else if act.kind == "submit_form" then
-    let (code, out, err) ← runAgentBrowser session? cdp? #["eval", submitFormByTargetJs act.target]
-    if code != 0 || (out.splitOn "ERR:").length > 1 then
-      throw (IO.userError s!"submit_form failed for {act.target}: {err.trimAscii} {out.trimAscii}")
-    waitForPageSettle session? cdp? 8
+    let out ← cdp.evalString (submitFormByTargetJs act.target "{}")
+    if out.startsWith "ERR:" then
+      throw (IO.userError s!"submit_form failed for {act.target}: {out.trimAscii}")
+    waitForPageSettleCdp cdp 8
   else
-    -- Support both Flowshot semantic target (`button:Save`) and CSS/ref selectors (`#btn`, `@e1`)
+    -- Support both Flowshot semantic targets (`button:Save`) and CSS/ref selectors (`#btn`, `@e1`)
     if act.target.contains ':' && !act.target.startsWith "http" && !act.target.startsWith "#" && !act.target.startsWith "." then
-      let (code, out, err) ← runAgentBrowser session? cdp? #["eval", clickByTargetJs act.target]
-      if code != 0 || (out.splitOn "ERR:").length > 1 then
-        throw (IO.userError s!"click failed for {act.target}: {err.trimAscii} {out.trimAscii}")
+      let out ← cdp.evalString (clickByTargetJs act.target)
+      if out.startsWith "ERR:" then
+        throw (IO.userError s!"click failed for {act.target}: {out.trimAscii}")
     else
-      let (code, _, err) ← runAgentBrowser session? cdp? #["click", act.target]
-      if code != 0 then throw (IO.userError s!"click failed for {act.target}: {err.trimAscii}")
+      cdp.clickSelector act.target
 
 -- ============================================================================
 -- 1. Live Interactive / Session Recording (`record_start` / `record_mark` / `record_stop`)
@@ -289,103 +251,95 @@ def startLiveRecording (req : RecordRequest) : IO LiveRecording := do
           createdAt, startMonoMs, fps := req.fps, cursor := false, video := req.video,
           har := false, slowMo? := req.slowMo?, filmstrip := req.filmstrip,
           filmstripFrames := req.filmstripFrames, playbackRate := "1.0",
-          reducedMotion := false, session? := none, cdp? := none, keepSession := false,
+          reducedMotion := false, cdp? := none, framesDir? := none,
           mockRoutes := [], offline := false, videoPath, harPath,
           nativeHandle? := some handle, steps := stepsRef,
           stepConsole := stepConRef, stepNetwork := stepNetRef, linkedFiles := req.linkedFiles
         }
 
-  -- Web / Electron live recording via `agent-browser` + optional CDP animation clock control
-  let session := req.session?.orElse (fun _ => some ("flowshot-rec-" ++ recId))
-  let keepSess := req.keepSession || req.session?.isSome
+  -- Web / Electron live recording over one native CDP session. Without `--session` the
+  -- recording runs in an ephemeral Chromium profile that is removed again on close.
   let validRate? := req.playbackRate?.bind fun pr =>
     if (parseValidPlaybackRate pr).isSome then some pr else none
+  let framesDir := req.outDir / "media" / "frames"
+  let cdp ← CdpSession.open req.session? req.cdp?
   try
+    -- Persist the Motion/WS telemetry probe across full page navigations, then bootstrap
+    -- persona auth (storage state / headers / cookies / login steps) before any reset.
+    cdp.addInitScript motionAndWsProbeInitJs
+    if let some boot := req.bootstrap? then
+      applyWebBootstrap cdp req.target boot
     if req.reducedMotion then
-      let _ ← runAgentBrowser session req.cdp? #["set", "media", "light", "reduced-motion"]
-      pure ()
-    applyFaultInjection session req.cdp? req.offline req.mockRoutes
-    let _ ← runAgentBrowser session req.cdp? #["console", "--clear"]
-    let _ ← runAgentBrowser session req.cdp? #["errors", "--clear"]
-    let _ ← runAgentBrowser session req.cdp? #["network", "requests", "--clear"]
+      cdp.setReducedMotion true
+    if req.offline then
+      cdp.setOffline true
+    if !req.mockRoutes.isEmpty then
+      cdp.setMockRoutes (toCdpMockRoutes req.mockRoutes)
+    cdp.clearBuffers
     if !req.target.isEmpty then
-      let (code, _, err) ← runAgentBrowser session req.cdp? #["open", req.target]
-      if code != 0 then throw (IO.userError s!"record_start open failed: {err.trimAscii}")
-      waitForPageSettle session req.cdp?
+      cdp.navigate req.target
+      waitForPageSettleCdp cdp
     if req.motionTelemetry then
-      let _ ← runAgentBrowser session req.cdp? #["eval", motionAndWsProbeInitJs]
+      -- Idempotent: the probe returns 'ALREADY' if `window.__flowshotTrace` exists
+      let _ ← try cdp.evalString motionAndWsProbeInitJs catch _ => pure ""
       pure ()
     if let some pr := validRate? then
-      if let some wsUrl ← getActiveCdpUrl session req.cdp? then
-        let _ ← setCdpAnimationPlaybackRate wsUrl pr
-        pure ()
+      let _ ← cdp.setAnimationPlaybackRate pr
+      pure ()
+    -- CDP screencast captures repaints as JPEG frames; the cursor is not rendered headlessly.
     if req.video then
-      let mut recArgs : Array String := #["record", "start", videoPath.toString, "--fps", toString (max 1 (min req.fps 60))]
-      if req.cursor then recArgs := recArgs.push "--cursor"
-      let (rCode, _, rErr) ← runAgentBrowser session req.cdp? recArgs
-      if rCode != 0 then
-        throw (IO.userError s!"agent-browser record start failed: {rErr.trimAscii}")
+      cdp.startScreencast framesDir (max 1 (min req.fps 60))
+    pure {
+      id := recId, platform := req.platform, target := req.target, outDir := req.outDir,
+      createdAt, startMonoMs, fps := req.fps, cursor := req.cursor, video := req.video,
+      har := req.har, slowMo? := req.slowMo?, filmstrip := req.filmstrip,
+      filmstripFrames := req.filmstripFrames, playbackRate := validRate?.getD "1.0",
+      reducedMotion := req.reducedMotion,
+      cdp? := some cdp, framesDir? := (if req.video then some framesDir else none),
+      mockRoutes := req.mockRoutes, offline := req.offline,
+      videoPath, harPath, nativeHandle? := none, steps := stepsRef,
+      stepConsole := stepConRef, stepNetwork := stepNetRef, linkedFiles := req.linkedFiles
+    }
   catch err =>
-    -- Roll back any partial setup so sessions, routes, media, and playback rate never leak
-    try clearFaultInjection session req.cdp? req.offline req.mockRoutes catch _ => pure ()
-    if req.reducedMotion then
-      try
-        let _ ← runAgentBrowser session req.cdp? #["set", "media", "light"]
-        pure ()
-      catch _ => pure ()
-    if validRate?.isSome then
-      try
-        if let some wsUrl ← getActiveCdpUrl session req.cdp? then
-          let _ ← setCdpAnimationPlaybackRate wsUrl "1.0"
-          pure ()
-      catch _ => pure ()
-    if !keepSess then
-      try
-        let _ ← runAgentBrowser session req.cdp? #["close"]
-        pure ()
-      catch _ => pure ()
+    -- Roll back the whole session so no browser process, route, or emulation state leaks
+    try cdp.close catch _ => pure ()
     throw err
-
-  pure {
-    id := recId, platform := req.platform, target := req.target, outDir := req.outDir,
-    createdAt, startMonoMs, fps := req.fps, cursor := req.cursor, video := req.video,
-    har := req.har, slowMo? := req.slowMo?, filmstrip := req.filmstrip,
-    filmstripFrames := req.filmstripFrames, playbackRate := validRate?.getD "1.0",
-    reducedMotion := req.reducedMotion, session? := session, cdp? := req.cdp?,
-    keepSession := keepSess, mockRoutes := req.mockRoutes, offline := req.offline,
-    videoPath, harPath, nativeHandle? := none, steps := stepsRef,
-    stepConsole := stepConRef, stepNetwork := stepNetRef, linkedFiles := req.linkedFiles
-  }
 
 def markLiveRecording (liveRec : LiveRecording) (label : String) (action? : Option Action := none)
     (settleMs : Nat := 150) (fromState : String := "") (toState : String := "") : IO StepMarker := do
   let cur ← liveRec.steps.get
   let idx := cur.size
   let tStart := (← IO.monoMsNow) - liveRec.startMonoMs
-  -- Flush any pre-step ambient console/network logs before starting this step window
-  if liveRec.nativeHandle?.isNone then
-    let preCon ← collectBrowserConsole liveRec.session? liveRec.cdp? tStart true
-    let preNet ← collectBrowserNetwork liveRec.session? liveRec.cdp? tStart true true
+  -- Only web/Electron recordings have a CDP session; native captures feed OS logs in later.
+  if let some cdp := liveRec.cdp? then
+    -- Flush any pre-step ambient console/network logs before starting this step window
+    let preCon ← cdp.drainConsole true
+    let preNet ← cdp.drainNetwork true true
     for c in preCon do liveRec.stepConsole.modify (·.push c)
     for n in preNet do liveRec.stepNetwork.modify (·.push n)
-  let act := action?.getD { kind := "mark", role := "mark", name := label, target := label }
-  if liveRec.nativeHandle?.isNone && action?.isSome then
-    performRecordAction liveRec.session? liveRec.cdp? act
+    if let some act := action? then
+      performRecordActionCdp cdp act
     if settleMs > 0 then
-      let _ ← runAgentBrowser liveRec.session? liveRec.cdp? #["wait", toString settleMs]
-      pure ()
-  let tEnd := (← IO.monoMsNow) - liveRec.startMonoMs
-  -- Harvest and causally stamp console & network events emitted during this step window
-  if liveRec.nativeHandle?.isNone then
-    let stepCon ← collectBrowserConsole liveRec.session? liveRec.cdp? tEnd true
-    let stepNet ← collectBrowserNetwork liveRec.session? liveRec.cdp? tEnd true true
+      IO.sleep settleMs.toUInt32
+    let tEnd := (← IO.monoMsNow) - liveRec.startMonoMs
+    -- Harvest and causally stamp console & network events emitted during this step window
+    let stepCon ← cdp.drainConsole true
+    let stepNet ← cdp.drainNetwork true true
     for c in stepCon do liveRec.stepConsole.modify (·.push { c with stepIndex := some idx })
     for n in stepNet do liveRec.stepNetwork.modify (·.push { n with stepIndex := some idx })
-  let marker : StepMarker := {
-    stepIndex := idx, action := act, label, fromState, toState, tStartMs := tStart, tEndMs := tEnd
-  }
-  liveRec.steps.modify (·.push marker)
-  pure marker
+    let marker : StepMarker := {
+      stepIndex := idx, action := action?.getD { kind := "mark", role := "mark", name := label, target := label },
+      label, fromState, toState, tStartMs := tStart, tEndMs := tEnd
+    }
+    liveRec.steps.modify (·.push marker)
+    pure marker
+  else
+    let act := action?.getD { kind := "mark", role := "mark", name := label, target := label }
+    let marker : StepMarker := {
+      stepIndex := idx, action := act, label, fromState, toState, tStartMs := tStart, tEndMs := tStart
+    }
+    liveRec.steps.modify (·.push marker)
+    pure marker
 
 def stopLiveRecording (liveRec : LiveRecording) (baselineTraceDir? : Option System.FilePath := none) :
     IO (TraceBundle × MotionAuditReport × List BugBundle × Option RegressionDiff) := do
@@ -393,6 +347,7 @@ def stopLiveRecording (liveRec : LiveRecording) (baselineTraceDir? : Option Syst
   let steps := (← liveRec.steps.get).toList
 
   let mut videoFile? : Option System.FilePath := none
+  let mut cdpStrip := false
   let mut consoleEntries : List ConsoleEntry := (← liveRec.stepConsole.get).toList
   let mut networkEntries : List NetworkEntry := (← liveRec.stepNetwork.get).toList
   let mut motionSamples : List MotionSample := []
@@ -403,40 +358,65 @@ def stopLiveRecording (liveRec : LiveRecording) (baselineTraceDir? : Option Syst
       videoFile? := vid?
       consoleEntries := consoleEntries ++ osLogs
   | none =>
+      let cleanup : IO Unit := do
+        -- Remove the temporary screencast frames directory (frames live inside the MP4/filmstrip now)
+        if let some fDir := liveRec.framesDir? then
+          try
+            if ← fDir.pathExists then IO.FS.removeDirAll fDir
+          catch _ => pure ()
+        if let some cdp := liveRec.cdp? then
+          try cdp.close catch _ => pure ()
       try
-        if liveRec.video then
-          let _ ← runAgentBrowser liveRec.session? liveRec.cdp? #["record", "stop"]
-          if ← liveRec.videoPath.pathExists then videoFile? := some liveRec.videoPath
-        let tailCon ← collectBrowserConsole liveRec.session? liveRec.cdp? durationMs false
-        let tailNet ← collectBrowserNetwork liveRec.session? liveRec.cdp? durationMs false true
-        let (mSamples, wsEntries) ← harvestMotionAndWsProbe liveRec.session? liveRec.cdp?
-        consoleEntries := consoleEntries ++ tailCon
-        networkEntries := networkEntries ++ tailNet ++ wsEntries
-        motionSamples := mSamples
-      finally
-        try clearFaultInjection liveRec.session? liveRec.cdp? liveRec.offline liveRec.mockRoutes catch _ => pure ()
-        if liveRec.reducedMotion then
-          try
-            let _ ← runAgentBrowser liveRec.session? liveRec.cdp? #["set", "media", "light"]
-            pure ()
-          catch _ => pure ()
-        if liveRec.playbackRate != "1.0" then
-          try
-            if let some wsUrl ← getActiveCdpUrl liveRec.session? liveRec.cdp? then
-              let _ ← setCdpAnimationPlaybackRate wsUrl "1.0"
-              pure ()
-          catch _ => pure ()
-        if !liveRec.keepSession then
-          try
-            let _ ← runAgentBrowser liveRec.session? liveRec.cdp? #["close"]
-            pure ()
-          catch _ => pure ()
+        if let some cdp := liveRec.cdp? then
+          let restoreEmulation : IO Unit := do
+            -- Restore emulation state when attached to an external (--cdp) browser
+            if !cdp.ownsBrowser then
+              try
+                if liveRec.offline then cdp.setOffline false
+                if !liveRec.mockRoutes.isEmpty then cdp.clearMockRoutes
+                if liveRec.reducedMotion then cdp.setReducedMotion false
+                if liveRec.playbackRate != "1.0" then
+                  let _ ← cdp.setAnimationPlaybackRate "1.0"
+                pure ()
+              catch _ => pure ()
+          let mut frames : List ScreencastFrame := []
+          if liveRec.video then
+            frames ← cdp.stopScreencast
+            if frames.isEmpty then
+              -- Static pages can emit zero screencast frames: capture a fallback JPEG so the
+              -- MP4 / filmstrip pipeline still has at least one frame to work with.
+              if let some fDir := liveRec.framesDir? then
+                let fPath := fDir / "frame-000000.jpg"
+                if ← cdp.captureJpeg fPath then
+                  frames := [{ tMs := durationMs, path := fPath }]
+          let tailCon ← cdp.drainConsole true
+          let tailNet ← cdp.drainNetwork true true
+          let (mSamples, wsEntries) ← harvestMotionAndWsProbeCdp cdp
+          consoleEntries := consoleEntries ++ tailCon
+          networkEntries := networkEntries ++ tailNet ++ wsEntries
+          motionSamples := mSamples
+          -- Encode the MP4 before teardown; the pure-CDP canvas filmstrip fallback must run
+          -- while the session is still connected.
+          if !frames.isEmpty then
+            if ← screencastFramesToVideo (frames.map fun f => (f.tMs, f.path)) liveRec.videoPath liveRec.fps then
+              videoFile? := some liveRec.videoPath
+          if videoFile?.isNone && liveRec.filmstrip && !frames.isEmpty then
+            if ← cdp.renderFilmstripFromFrames frames (liveRec.outDir / "media" / "filmstrip.png")
+                liveRec.filmstripFrames 3 then
+              cdpStrip := true
+          restoreEmulation
+      catch e =>
+        cleanup
+        throw e
+      cleanup
 
   let attrConsole := attributeConsole steps consoleEntries
   let attrNetwork := attributeNetwork steps networkEntries
   let attrMotion := attributeMotion steps motionSamples
   let (vidRel?, slowRel?, stripRel?, clips) ←
     finalizeMediaArtifacts liveRec.outDir videoFile? steps durationMs liveRec.slowMo? liveRec.filmstrip liveRec.filmstripFrames true
+  -- Report the pure-CDP canvas filmstrip even when ffmpeg produced no MP4
+  let stripRel? := if stripRel?.isNone && cdpStrip then some "media/filmstrip.png" else stripRel?
 
   let baseBundle : TraceBundle := {
     id := liveRec.id, platform := liveRec.platform, target := liveRec.target,
@@ -555,10 +535,7 @@ def recordFlow (req : RecordRequest) :
   let (bundle0, _, _, reg?) ←
     try
       if req.steps.isEmpty then
-        if liveRec.nativeHandle?.isNone && req.settleMs > 0 then
-          let _ ← runAgentBrowser liveRec.session? liveRec.cdp? #["wait", toString req.settleMs]
-          pure ()
-        else if req.settleMs > 0 then
+        if req.settleMs > 0 then
           IO.sleep req.settleMs.toUInt32
         else
           pure ()

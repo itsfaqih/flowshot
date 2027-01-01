@@ -6,6 +6,7 @@ import Flowshot.Trace
 import Flowshot.UrlPattern
 import Flowshot.Inventory
 import Flowshot.Protocol
+import Flowshot.Runtime.Cdp
 
 namespace Flowshot.Runtime.Driver
 
@@ -15,6 +16,7 @@ open Flowshot.Graph
 open Flowshot.Trace
 open Flowshot.UrlPattern
 open Flowshot.Inventory
+open Flowshot.Runtime.Cdp
 open Flowshot.Protocol (parseA11yTree)
 
 structure DriverSnapshot where
@@ -79,7 +81,7 @@ private def disambiguateTarget (base : String) (counts : Std.HashMap String Nat)
   (out, counts.insert base (seen + 1))
 
 -- ============================================================================
--- 1. Web & Electron Driver via native `agent-browser` CLI / CDP (Zero Node!)
+-- 1. Web & Electron Driver over the Pure-Lean CDP Client (Zero Node, Zero CLI!)
 -- ============================================================================
 
 private def sharedDomHelpersJs : String :=
@@ -146,7 +148,7 @@ private def sharedDomHelpersJs : String :=
   "if(dialogs.length)return dialogs[dialogs.length-1];" ++
   "return null;};"
 
-/-- Self-contained JS snippet evaluated inside the page via `agent-browser eval` to capture
+/-- Self-contained JS snippet evaluated inside the page over CDP to capture
     the current URL, title, semantic ARIA accessibility tree, and visible unoccluded interactive controls. -/
 def domCollectJs : String :=
   "(function(){" ++ sharedDomHelpersJs ++
@@ -360,41 +362,70 @@ def parseEvalJsonOutput (raw : String) : Except String Json := do
   | .ok obj => pure obj
   | .error e => Except.error s!"eval JSON parse failed: {e}"
 
-def runAgentBrowser (session? cdp? : Option String) (subArgs : Array String) :
-    IO (UInt32 × String × String) := do
-  let mut args : Array String := #[]
-  if let some s := session? then args := args ++ #["--session", s]
-  if let some c := cdp? then args := args ++ #["--cdp", c]
-  args := args ++ subArgs
-  runCmd "agent-browser" args
+/-- Evaluate an in-page probe that returns a `JSON.stringify` payload over CDP and decode it
+    into `Json` (`evalString` already unwraps the single `Runtime.evaluate` string value). -/
+def evalProbeJson (cdp : CdpSession) (expr : String) : IO Json := do
+  let raw ← cdp.evalString expr
+  match parseEvalJsonOutput raw with
+  | .ok j => pure j
+  | .error e => throw (IO.userError e)
 
-/-- Wait deterministically for SPA hydration, lazy route chunks, and loading skeletons to settle. -/
-def waitForPageSettle (session? cdp? : Option String) (maxTicks : Nat := 14) : IO Unit := do
+private def probeNat (j : Json) (k : String) : Nat :=
+  (j.getObjVal? k).bind Json.getNat? |>.toOption |>.getD 0
+
+private def probeBool (j : Json) (k : String) : Bool :=
+  (j.getObjVal? k).bind Json.getBool? |>.toOption |>.getD false
+
+private def probeStr (j : Json) (k : String) : String :=
+  (j.getObjVal? k).bind Json.getStr? |>.toOption |>.getD ""
+
+/-- Wait deterministically for SPA hydration, lazy route chunks, and loading skeletons to settle
+    by watching the in-page settle probe until its UI signature is stable. -/
+def waitForPageSettleCdp (cdp : CdpSession) (maxTicks : Nat := 14) : IO Unit := do
   let mut prevSig := ""
   let mut stableTicks : Nat := 0
   for _ in [0:maxTicks] do
-    let (code, out, _) ← runAgentBrowser session? cdp? #["eval", pageSettleProbeJs]
-    if code == 0 then
-      match parseEvalJsonOutput out with
-      | .ok j =>
-          let ready := (j.getObjVal? "ready").bind Json.getBool? |>.toOption |>.getD false
-          let busy := (j.getObjVal? "busy").bind Json.getBool? |>.toOption |>.getD false
-          let aCnt := (j.getObjVal? "a").bind Json.getNat? |>.toOption |>.getD 0
-          let btnCnt := (j.getObjVal? "btn").bind Json.getNat? |>.toOption |>.getD 0
-          let resCnt := (j.getObjVal? "res").bind Json.getNat? |>.toOption |>.getD 0
-          let len := (j.getObjVal? "len").bind Json.getNat? |>.toOption |>.getD 0
-          let ttl := (j.getObjVal? "title").bind Json.getStr? |>.toOption |>.getD ""
-          let sig := s!"{resCnt}:{aCnt}:{btnCnt}:{len}:{ttl}"
-          let needTicks : Nat := if btnCnt == 0 && len < 140 then 4 else 2
-          if ready && !busy && len > 0 && sig == prevSig then
-            stableTicks := stableTicks + 1
-            if stableTicks >= needTicks then break
-          else
-            stableTicks := 0
-            prevSig := sig
-      | .error _ => pure ()
-    let _ ← runAgentBrowser session? cdp? #["wait", "160"]
-    pure ()
+    let j? ← try some <$> evalProbeJson cdp pageSettleProbeJs catch _ => pure none
+    if let some j := j? then
+      let ready := probeBool j "ready"
+      let busy := probeBool j "busy"
+      let aCnt := probeNat j "a"
+      let btnCnt := probeNat j "btn"
+      let resCnt := probeNat j "res"
+      let len := probeNat j "len"
+      let sig := s!"{resCnt}:{aCnt}:{btnCnt}:{len}:{probeStr j "title"}"
+      let needTicks : Nat := if btnCnt == 0 && len < 140 then 4 else 2
+      if ready && !busy && len > 0 && sig == prevSig then
+        stableTicks := stableTicks + 1
+        if stableTicks >= needTicks then break
+      else
+        stableTicks := 0
+        prevSig := sig
+    IO.sleep 160
+
+/-- Harvest motion samples and WS/SSE frame logs from the in-page `__flowshotTrace` probe. -/
+def harvestMotionAndWsProbeCdp (cdp : CdpSession) : IO (List MotionSample × List NetworkEntry) := do
+  let j? ← try some <$> evalProbeJson cdp motionAndWsProbeHarvestJs catch _ => pure none
+  match j? with
+  | none => pure ([], [])
+  | some j =>
+      let motion : List MotionSample := match (j.getObjVal? "motion").bind Json.getArr? with
+        | .ok arr => arr.toList.filterMap fun item => (fromJson? item).toOption
+        | .error _ => []
+      let wsEntries : List NetworkEntry := match (j.getObjVal? "ws").bind Json.getArr? with
+        | .ok arr => arr.toList.filterMap fun item =>
+            let url := (item.getObjVal? "url").bind Json.getStr? |>.toOption |>.getD ""
+            if url.isEmpty then none
+            else
+              let tStart := (item.getObjVal? "tStartMs").bind Json.getNat? |>.toOption |>.getD 0
+              let rtype := (item.getObjVal? "resourceType").bind Json.getStr? |>.toOption |>.getD "websocket"
+              let frames := match (item.getObjVal? "frames").bind Json.getArr? with
+                | .ok fa => fa.toList.filterMap (fun v => v.getStr?.toOption)
+                | .error _ => []
+              some { tStartMs := tStart, tEndMs := tStart, durationMs := 0, method := "WS", url,
+                     status := 101, resourceType := rtype, wsFrames := frames }
+        | .error _ => []
+      pure (motion, wsEntries)
 
 private def captureOriginStorageJs (expectedOrigin : String) : String :=
   let origJson := (toJson expectedOrigin).compress
@@ -434,269 +465,136 @@ private def navQueryGroupKey (href curUrl : String) : Option String :=
         let sortedKeys := dedupSorted keys
         some (p.pathname ++ "?" ++ String.intercalate "&" sortedKeys)
 
-/-- Parse `agent-browser console --json` and `agent-browser errors --json` into unified `ConsoleEntry` records. -/
-def collectBrowserConsole (session? cdp? : Option String) (tOffsetMs : Nat := 0) (clearAfter : Bool := false) :
-    IO (List ConsoleEntry) := do
-  let mut out : Array ConsoleEntry := #[]
-  let (cCode, cRaw, _) ← runAgentBrowser session? cdp? #["console", "--json"]
-  if cCode == 0 then
-    match Json.parse cRaw.trimAscii.toString with
-    | .ok j =>
-        let items? : Option (Array Json) :=
-          ((j.getObjVal? "data").bind (·.getObjVal? "messages") |>.bind Json.getArr?).toOption
-          |>.orElse fun _ => ((j.getObjVal? "messages").bind Json.getArr?).toOption
-          |>.orElse fun _ => j.getArr?.toOption
-        if let some arr := items? then
-          for item in arr do
-            let level := ((item.getObjVal? "type").bind Json.getStr?).toOption
-              |>.orElse (fun _ => ((item.getObjVal? "level").bind Json.getStr?).toOption)
-              |>.getD "log"
-            let text := ((item.getObjVal? "text").bind Json.getStr?).toOption
-              |>.orElse (fun _ => ((item.getObjVal? "message").bind Json.getStr?).toOption)
-              |>.getD ""
-            let src := ((item.getObjVal? "url").bind Json.getStr?).toOption
-              |>.orElse (fun _ => ((item.getObjVal? "source").bind Json.getStr?).toOption)
-              |>.getD ""
-            let line := (item.getObjVal? "line").bind Json.getNat? |>.toOption |>.getD 0
-            let col := (item.getObjVal? "column").bind Json.getNat? |>.toOption |>.getD 0
-            if !text.trimAscii.toString.isEmpty then
-              out := out.push { tMs := tOffsetMs, level, text, sourceUrl := src, line, col }
-    | .error _ => pure ()
-  let (eCode, eRaw, _) ← runAgentBrowser session? cdp? #["errors", "--json"]
-  if eCode == 0 then
-    match Json.parse eRaw.trimAscii.toString with
-    | .ok j =>
-        let items? : Option (Array Json) :=
-          ((j.getObjVal? "data").bind (·.getObjVal? "errors") |>.bind Json.getArr?).toOption
-          |>.orElse fun _ => ((j.getObjVal? "errors").bind Json.getArr?).toOption
-          |>.orElse fun _ => j.getArr?.toOption
-        if let some arr := items? then
-          for item in arr do
-            let text := ((item.getObjVal? "message").bind Json.getStr?).toOption
-              |>.orElse (fun _ => item.getStr?.toOption) |>.getD ""
-            let stack := (item.getObjVal? "stack").bind Json.getStr? |>.toOption |>.getD ""
-            if !text.trimAscii.toString.isEmpty then
-              out := out.push { tMs := tOffsetMs, level := "pageerror", text, stack }
-    | .error _ => pure ()
-  if clearAfter then
-    let _ ← runAgentBrowser session? cdp? #["console", "--clear"]
-    let _ ← runAgentBrowser session? cdp? #["errors", "--clear"]
-  pure out.toList
+/-- One-time bootstrap applied to a fresh CDP session before the first snapshot: extra HTTP
+    headers, cookies, a Playwright-style `storageState` JSON file, and login steps executed
+    against `loginTarget?`. Built once by `PersonaRunner` so resolved secrets stay in memory. -/
+structure WebBootstrapConfig where
+  extraHeaders : List (String × String) := []
+  cookies : List (String × String) := []
+  storageStatePath? : Option System.FilePath := none
+  loginSteps : List Action := []
+  loginTarget? : Option String := none
+  deriving Repr, Inhabited
 
-private def resourcePerfJs : String :=
-  "(function(){" ++
-  "const t0=(window.__flowshotTrace&&window.__flowshotTrace.t0)||0;" ++
-  "const es=(performance.getEntriesByType?performance.getEntriesByType('resource'):[]);" ++
-  "const nav=(performance.getEntriesByType?performance.getEntriesByType('navigation')[0]:null);" ++
-  "const out=[];" ++
-  "if(nav){out.push({url:location.href,tStartMs:0,durationMs:Math.max(0,Math.round(nav.duration||0)),resSize:Math.max(0,Math.round(nav.transferSize||nav.encodedBodySize||0)),initiatorType:'document'});}" ++
-  "for(const e of es){out.push({url:String(e.name||''),tStartMs:Math.max(0,Math.round((e.startTime||0)-t0)),durationMs:Math.max(0,Math.round(e.duration||0)),resSize:Math.max(0,Math.round(e.transferSize||e.encodedBodySize||0)),initiatorType:String(e.initiatorType||'fetch')});}" ++
-  "return JSON.stringify(out);" ++
-  "})()"
+def applyWebBootstrap (cdp : CdpSession) (startTarget : String)
+    (boot : WebBootstrapConfig) : IO Unit := do
+  if let some stPath := boot.storageStatePath? then
+    cdp.loadStorageState stPath
+  if !boot.extraHeaders.isEmpty then
+    cdp.setExtraHeaders boot.extraHeaders
+  for (name, value) in boot.cookies do
+    cdp.setCookie name value startTarget
+  if !boot.loginSteps.isEmpty then
+    cdp.navigate (boot.loginTarget?.getD startTarget)
+    waitForPageSettleCdp cdp
+    for step in boot.loginSteps do
+      if step.kind == "navigate" then
+        cdp.navigate step.target
+        waitForPageSettleCdp cdp
+      else if step.kind == "fill" then
+        cdp.fillSelector step.target (step.value.getD "")
+      else if step.kind == "press" then
+        cdp.pressKey step.target
+        IO.sleep 80
+      else if step.kind == "wait" then
+        IO.sleep (step.target.toNat?.getD 300).toUInt32
+      else if step.kind == "submit_form" then
+        let out ← cdp.evalString (submitFormByTargetJs step.target "{}")
+        if out.startsWith "ERR:" then
+          throw (IO.userError s!"login submit_form failed for {step.target}: {out.trimAscii}")
+        waitForPageSettleCdp cdp 8
+      else
+        -- Support both Flowshot semantic targets (`button:Save`) and CSS selectors (`#btn`)
+        if step.target.contains ':' && !step.target.startsWith "http" &&
+            !step.target.startsWith "#" && !step.target.startsWith "." then
+          let out ← cdp.evalString (clickByTargetJs step.target)
+          if out.startsWith "ERR:" then
+            throw (IO.userError s!"login click failed for {step.target}: {out.trimAscii}")
+        else
+          cdp.clickSelector step.target
+        waitForPageSettleCdp cdp 4
 
-/-- Parse `agent-browser network requests --json` into secret-redacted `NetworkEntry` records,
-    enriching missing timestamps/durations/sizes from in-page `PerformanceResourceTiming`. -/
-def collectBrowserNetwork (session? cdp? : Option String) (tOffsetMs : Nat := 0) (clearAfter : Bool := false)
-    (fetchFailingBodies : Bool := false) : IO (List NetworkEntry) := do
-  -- Harvest browser PerformanceResourceTiming map keyed by URL for accurate timing & byte sizes
-  let mut perfMap : Std.HashMap String (Nat × Nat × Nat × String) := {}
-  let (pCode, pRaw, _) ← runAgentBrowser session? cdp? #["eval", resourcePerfJs]
-  if pCode == 0 then
-    if let .ok (.arr pArr) := parseEvalJsonOutput pRaw then
-      for item in pArr do
-        let u := (item.getObjVal? "url").bind Json.getStr? |>.toOption |>.getD ""
-        if !u.isEmpty then
-          let ts := (item.getObjVal? "tStartMs").bind Json.getNat? |>.toOption |>.getD 0
-          let dm := (item.getObjVal? "durationMs").bind Json.getNat? |>.toOption |>.getD 0
-          let sz := (item.getObjVal? "resSize").bind Json.getNat? |>.toOption |>.getD 0
-          let it := (item.getObjVal? "initiatorType").bind Json.getStr? |>.toOption |>.getD "fetch"
-          perfMap := perfMap.insert u (ts, dm, sz, it)
-
-  let mut out : Array NetworkEntry := #[]
-  let (code, raw, _) ← runAgentBrowser session? cdp? #["network", "requests", "--json"]
-  if code == 0 then
-    match Json.parse raw.trimAscii.toString with
-    | .ok j =>
-        let items? : Option (Array Json) :=
-          ((j.getObjVal? "data").bind (·.getObjVal? "requests") |>.bind Json.getArr?).toOption
-          |>.orElse fun _ => ((j.getObjVal? "requests").bind Json.getArr?).toOption
-          |>.orElse fun _ => j.getArr?.toOption
-        if let some arr := items? then
-          for item in arr do
-            let reqId := ((item.getObjVal? "id").bind Json.getStr?).toOption
-              |>.orElse (fun _ => ((item.getObjVal? "requestId").bind Json.getStr?).toOption)
-              |>.getD ""
-            let method := (item.getObjVal? "method").bind Json.getStr? |>.toOption |>.getD "GET"
-            let url := (item.getObjVal? "url").bind Json.getStr? |>.toOption |>.getD ""
-            let status := (item.getObjVal? "status").bind Json.getNat? |>.toOption |>.getD 0
-            let rawType := ((item.getObjVal? "resourceType").bind Json.getStr?).toOption
-              |>.orElse (fun _ => ((item.getObjVal? "type").bind Json.getStr?).toOption)
-              |>.getD ""
-            let rawDur := ((item.getObjVal? "duration").bind Json.getNat?).toOption
-              |>.orElse (fun _ => ((item.getObjVal? "durationMs").bind Json.getNat?).toOption)
-              |>.getD 0
-            let rawSize := ((item.getObjVal? "size").bind Json.getNat?).toOption
-              |>.orElse (fun _ => ((item.getObjVal? "transferSize").bind Json.getNat?).toOption)
-              |>.getD 0
-            let (tStart, dur, resSize, rtype) :=
-              match perfMap.get? url with
-              | some (pts, pdm, psz, pit) =>
-                  (pts, if rawDur > 0 then rawDur else pdm, if rawSize > 0 then rawSize else psz,
-                   if rawType.isEmpty then pit else rawType)
-              | none => (tOffsetMs, rawDur, rawSize, if rawType.isEmpty then "fetch" else rawType)
-            let failed := (item.getObjVal? "failed").bind Json.getBool? |>.toOption |>.getD (status >= 400)
-            let errTxt := ((item.getObjVal? "errorText").bind Json.getStr?).toOption
-              |>.orElse (fun _ => ((item.getObjVal? "failureText").bind Json.getStr?).toOption)
-              |>.getD ""
-            let mut reqHeaders : List (String × String) := []
-            let mut resHeaders : List (String × String) := []
-            let mut reqBody : Option String := none
-            let mut resBody : Option String := none
-            if fetchFailingBodies && !reqId.isEmpty && (failed || status >= 400) then
-              let (dCode, dRaw, _) ← runAgentBrowser session? cdp? #["network", "request", reqId, "--json"]
-              if dCode == 0 then
-                if let .ok dj := Json.parse dRaw.trimAscii.toString then
-                  let payload := (dj.getObjVal? "data").toOption.getD dj
-                  if let .ok (.obj rh) := payload.getObjVal? "requestHeaders" then
-                    reqHeaders := rh.toList.filterMap fun (k, v) => v.getStr?.toOption.map (k, ·)
-                  if let .ok (.obj sh) := payload.getObjVal? "responseHeaders" then
-                    resHeaders := sh.toList.filterMap fun (k, v) => v.getStr?.toOption.map (k, ·)
-                  reqBody := (payload.getObjVal? "postData").bind Json.getStr? |>.toOption
-                  resBody := ((payload.getObjVal? "responseBody").bind Json.getStr?).toOption
-                    |>.orElse (fun _ => ((payload.getObjVal? "body").bind Json.getStr?).toOption)
-            if !url.isEmpty then
-              out := out.push (redactNetworkEntry {
-                tStartMs := tStart, tEndMs := tStart + dur, durationMs := dur,
-                requestId := reqId, method, url, status, resourceType := rtype,
-                failed := failed || status >= 400, errorText := errTxt, resSize,
-                reqHeaders, resHeaders, reqBody, resBody
-              })
-    | .error _ => pure ()
-  if clearAfter then
-    let _ ← runAgentBrowser session? cdp? #["network", "requests", "--clear"]
-  pure out.toList
-
-/-- Harvest motion samples and WS/SSE frame logs from the in-page `__flowshotTrace` probe. -/
-def harvestMotionAndWsProbe (session? cdp? : Option String) : IO (List MotionSample × List NetworkEntry) := do
-  let (code, out, _) ← runAgentBrowser session? cdp? #["eval", motionAndWsProbeHarvestJs]
-  if code != 0 then return ([], [])
-  match parseEvalJsonOutput out with
-  | .error _ => pure ([], [])
-  | .ok j =>
-      let motion : List MotionSample := match (j.getObjVal? "motion").bind Json.getArr? with
-        | .ok arr => arr.toList.filterMap fun item => (fromJson? item).toOption
-        | .error _ => []
-      let wsEntries : List NetworkEntry := match (j.getObjVal? "ws").bind Json.getArr? with
-        | .ok arr => arr.toList.filterMap fun item =>
-            let url := (item.getObjVal? "url").bind Json.getStr? |>.toOption |>.getD ""
-            if url.isEmpty then none
-            else
-              let tStart := (item.getObjVal? "tStartMs").bind Json.getNat? |>.toOption |>.getD 0
-              let rtype := (item.getObjVal? "resourceType").bind Json.getStr? |>.toOption |>.getD "websocket"
-              let frames := match (item.getObjVal? "frames").bind Json.getArr? with
-                | .ok fa => fa.toList.filterMap (fun v => v.getStr?.toOption)
-                | .error _ => []
-              some { tStartMs := tStart, tEndMs := tStart, durationMs := 0, method := "WS", url,
-                     status := 101, resourceType := rtype, wsFrames := frames }
-        | .error _ => []
-      pure (motion, wsEntries)
-
-/-- Create a Zero-Node Web / Electron driver backed by native `agent-browser` (or `--cdp`). -/
-def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
-    (sessionName? cdpUrl? : Option String := none) (seed? : Option SeedConfig := none)
-    (keepSessionOpen : Bool := false) : IO AppDriver := do
-  let session := sessionName?.orElse (fun _ => some "flowshot-lean")
-  let t0 ← IO.monoMsNow
+/-- Create a Zero-Node Web / Electron driver over one persistent native CDP session.
+    The same session backs `reset`, `snapshot`, `perform`, and `screenshot`. `close` always
+    tears the session down: when flowshot launched Chrome it is terminated so no orphan
+    processes leak (persistent `--session` profiles keep cookies and storage on disk, so
+    nothing is lost), while an external `--cdp` browser is only disconnected. -/
+def createCdpWebDriver (startTarget : String) (platform : String := "web")
+    (sessionName? cdpUrl? : Option String := none) (seedForm? : Option Json := none)
+    (keepSessionOpen : Bool := false) (bootstrap? : Option WebBootstrapConfig := none) :
+    IO AppDriver := do
   let startOriginStr := (parseHref startTarget startTarget).map (·.origin) |>.getD ""
   let initStorageRef ← IO.mkRef (none : Option (String × String × String × Bool))
-  let seedFormJson : String :=
-    match seed? with
-    | none => "{}"
-    | some sd =>
-        let pairs := sd.formValues.map fun fv => (fv.matchPattern, toJson fv.value)
-        (Json.mkObj pairs).compress
+  let seedFormJson : String := (seedForm?.getD (Json.mkObj [])).compress
+  let cdp ← CdpSession.open sessionName? cdpUrl?
+  try
+    -- Persist the Motion/WS telemetry probe across full page navigations
+    cdp.addInitScript motionAndWsProbeInitJs
+    applyWebBootstrap cdp startTarget (bootstrap?.getD {})
+  catch e =>
+    try cdp.close catch _ => pure ()
+    throw e
+
+  let ensureProbe : IO Unit := do
+    -- Idempotent: the probe returns 'ALREADY' if `window.__flowshotTrace` exists
+    let _ ← try cdp.evalString motionAndWsProbeInitJs catch _ => pure ""
+    pure ()
 
   let restoreStorageIfNeeded : IO Bool := do
     if let some (lsJ, ssJ, idbsJ, clearCookies) ← initStorageRef.get then
-      let (rCode, rOut, _) ← runAgentBrowser session cdpUrl? #["eval", restoreOriginStorageJs startOriginStr lsJ ssJ idbsJ]
+      let out? ← try
+        some <$> cdp.evalString (restoreOriginStorageJs startOriginStr lsJ ssJ idbsJ)
+      catch _ => pure none
       if clearCookies then
-        let _ ← runAgentBrowser session cdpUrl? #["cookies", "clear"]
-      let skipped := rCode != 0 || (rOut.splitOn "SKIP").length > 1
-      pure (!skipped)
+        try cdp.clearCookies catch _ => pure ()
+      pure (out? != some "SKIP")
     else
       pure true
 
   let reset : IO Unit := do
-    let _ ← runAgentBrowser session cdpUrl? #["console", "--clear"]
-    let _ ← runAgentBrowser session cdpUrl? #["errors", "--clear"]
-    let _ ← runAgentBrowser session cdpUrl? #["network", "requests", "--clear"]
     let firstReset := (← initStorageRef.get).isNone
-    let mut deferredAuthCapture := false
     if firstReset then
-      -- Capture any pre-loaded auth storage & cookies on the same origin (e.g. via `state load`)
-      -- before first open; fresh unauthenticated sessions start empty and reset hermetically.
+      -- Land on the start origin first so any pre-loaded auth storage & cookies (bootstrap
+      -- `state load` / cookies on a persistent profile) can be captured for hermetic later resets.
+      cdp.clearBuffers
+      cdp.navigate startTarget
+      waitForPageSettleCdp cdp
       let mut lsJ := "{}"
       let mut ssJ := "{}"
       let mut idbsJ := "[]"
-      let mut clearCookies := true
-      let (ckCode, ckOut, _) ← runAgentBrowser session cdpUrl? #["cookies", "get", "--json"]
-      if ckCode == 0 then
-        if let .ok ckj := Json.parse ckOut.trimAscii.toString then
-          let ckArr? : Option (Array Json) :=
-            ((ckj.getObjVal? "data").bind (·.getObjVal? "cookies") |>.bind Json.getArr?).toOption
-            |>.orElse fun _ => ((ckj.getObjVal? "cookies").bind Json.getArr?).toOption
-            |>.orElse fun _ => ckj.getArr?.toOption
-          if let some arr := ckArr? then
-            if !arr.isEmpty then clearCookies := false
-      let (cCode, cOut, _) ← runAgentBrowser session cdpUrl? #["eval", captureOriginStorageJs startOriginStr]
-      let mut matched := false
-      if cCode == 0 then
-        if let .ok cj := parseEvalJsonOutput cOut then
-          matched := (cj.getObjVal? "matched").bind Json.getBool? |>.toOption |>.getD false
-          if matched then
-            lsJ := (cj.getObjVal? "ls").toOption.map Json.compress |>.getD "{}"
-            ssJ := (cj.getObjVal? "ss").toOption.map Json.compress |>.getD "{}"
-            idbsJ := (cj.getObjVal? "idbs").toOption.map Json.compress |>.getD "[]"
-      if !clearCookies && !matched then
-        -- Pre-authenticated session still on `about:blank` (e.g. after `state load`):
-        -- capture its pre-loaded localStorage right after landing on `startOriginStr`.
-        deferredAuthCapture := true
+      let ckCount ← try
+        let ckj ← cdp.getCookies
+        pure (((ckj.getObjVal? "cookies").bind Json.getArr? |>.toOption).getD #[]).size
+      catch _ => pure 0
+      let mut clearCookies := ckCount == 0
+      let j? ← try some <$> evalProbeJson cdp (captureOriginStorageJs startOriginStr) catch _ => pure none
+      if let some cj := j? then
+        if probeBool cj "matched" then
+          lsJ := ((cj.getObjVal? "ls").toOption.map Json.compress).getD "{}"
+          ssJ := ((cj.getObjVal? "ss").toOption.map Json.compress).getD "{}"
+          idbsJ := ((cj.getObjVal? "idbs").toOption.map Json.compress).getD "[]"
       initStorageRef.set (some (lsJ, ssJ, idbsJ, clearCookies))
+      if clearCookies then
+        try cdp.clearCookies catch _ => pure ()
     else
       let restored ← restoreStorageIfNeeded
       if !restored then
         -- Currently on an external origin (e.g. OAuth/checkout): bounce back to startOrigin to
         -- restore same-origin localStorage/IndexedDB cleanly before reopening startTarget.
-        let _ ← runAgentBrowser session cdpUrl? #["open", startTarget]
+        cdp.navigate startTarget
+        waitForPageSettleCdp cdp 6
         let _ ← restoreStorageIfNeeded
         pure ()
-    let (code, _, err) ← runAgentBrowser session cdpUrl? #["open", startTarget]
-    if code != 0 then
-      throw (IO.userError s!"agent-browser open failed ({code}): {err.trimAscii}")
-    waitForPageSettle session cdpUrl?
-    if deferredAuthCapture then
-      let (cCode, cOut, _) ← runAgentBrowser session cdpUrl? #["eval", captureOriginStorageJs startOriginStr]
-      if cCode == 0 then
-        if let .ok cj := parseEvalJsonOutput cOut then
-          let matched := (cj.getObjVal? "matched").bind Json.getBool? |>.toOption |>.getD false
-          if matched then
-            let lsJ := (cj.getObjVal? "ls").toOption.map Json.compress |>.getD "{}"
-            let ssJ := (cj.getObjVal? "ss").toOption.map Json.compress |>.getD "{}"
-            let idbsJ := (cj.getObjVal? "idbs").toOption.map Json.compress |>.getD "[]"
-            initStorageRef.set (some (lsJ, ssJ, idbsJ, false))
-    let _ ← runAgentBrowser session cdpUrl? #["eval", motionAndWsProbeInitJs]
-    pure ()
+      cdp.clearBuffers
+      cdp.navigate startTarget
+      waitForPageSettleCdp cdp
+    ensureProbe
 
   let snapshot : IO DriverSnapshot := do
-    let (code, out, err) ← runAgentBrowser session cdpUrl? #["eval", domCollectJs]
-    if code != 0 then
-      throw (IO.userError s!"agent-browser eval failed ({code}): {err.trimAscii}")
-    let j ← match parseEvalJsonOutput out with
-      | .ok v => pure v
-      | .error e => throw (IO.userError e)
+    let j ← evalProbeJson cdp domCollectJs
     let curUrl := (j.getObjVal? "url").bind Json.getStr? |>.toOption |>.getD startTarget
-    let title := ((j.getObjVal? "title").bind Json.getStr? |>.toOption |>.getD "").trimAscii.toString
-    let httpStatus := (j.getObjVal? "status").bind Json.getNat? |>.toOption |>.getD 200
+    let title := probeStr j "title" |>.trimAscii.toString
+    let httpStatus := probeNat j "status"
     let startOrigin := (parseHref startTarget startTarget).map (·.origin)
     let curOrigin := (parseHref curUrl curUrl).map (·.origin)
     let isCrossOrigin := match startOrigin, curOrigin with
@@ -741,15 +639,9 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
             if kind == "disclose" || kind == "submit_form" || kind == "bulk_click" then kind
             else "click"
           actions := actions.push { kind := actKind, role, name, target := tgt }
-    if let some seed := seed? then
-      for extra in seed.extraUrls do
-        if let some navHref := canonicalNavHref extra curUrl then
-          actions := actions.push { kind := "navigate", role := "link", name := extra, target := navHref }
-    let nowMs ← IO.monoMsNow
-    let relMs := nowMs - t0
-    let consoleEntries ← collectBrowserConsole session cdpUrl? relMs true
-    let networkEntries ← collectBrowserNetwork session cdpUrl? relMs true false
-    let (motionSamples, wsEntries) ← harvestMotionAndWsProbe session cdpUrl?
+    let consoleEntries ← cdp.drainConsole true
+    let networkEntries ← cdp.drainNetwork true false
+    let (motionSamples, wsEntries) ← harvestMotionAndWsProbeCdp cdp
     let errLines := consoleEntries.filterMap fun c =>
       let lv := c.level.toLower
       if lv == "pageerror" then some c.text else none
@@ -759,95 +651,80 @@ def createAgentBrowserDriver (startTarget : String) (platform : String := "web")
       consoleEntries, networkEntries := networkEntries ++ wsEntries, motionSamples, httpStatus
     }
 
-  let settleAfterClick (beforeUrl : String) : IO Unit := do
-    let _ ← runAgentBrowser session cdpUrl? #["wait", "180"]
-    let (pCode, pOut, _) ← runAgentBrowser session cdpUrl? #["eval", pageSettleProbeJs]
-    if pCode == 0 then
-      if let .ok pj := parseEvalJsonOutput pOut then
-        let nowUrl := (pj.getObjVal? "url").bind Json.getStr? |>.toOption |>.getD ""
-        let busy := (pj.getObjVal? "busy").bind Json.getBool? |>.toOption |>.getD false
-        let btn := (pj.getObjVal? "btn").bind Json.getNat? |>.toOption |>.getD 0
-        if (!beforeUrl.isEmpty && nowUrl != beforeUrl) || busy || btn == 0 then
-          waitForPageSettle session cdpUrl? 12
-          let _ ← runAgentBrowser session cdpUrl? #["eval", motionAndWsProbeInitJs]
-          pure ()
-
   let extractBeforeUrl (rawOut : String) : String :=
-    let trimmed := rawOut.trimAscii.toString
-    let unwrapped :=
-      match Json.parse trimmed with
-      | .ok (.str s) => s
-      | _ => trimmed
-    if unwrapped.startsWith "OK:" then (unwrapped.drop 3).toString else ""
+    if rawOut.startsWith "OK:" then (rawOut.drop 3).toString else ""
+
+  let settleAfterClick (beforeUrl : String) : IO Unit := do
+    IO.sleep 180
+    let pj? ← try some <$> evalProbeJson cdp pageSettleProbeJs catch _ => pure none
+    if let some pj := pj? then
+      let nowUrl := probeStr pj "url"
+      let busy := probeBool pj "busy"
+      let btn := probeNat pj "btn"
+      if (!beforeUrl.isEmpty && nowUrl != beforeUrl) || busy || btn == 0 then
+        waitForPageSettleCdp cdp 12
+        ensureProbe
 
   let perform (action : Action) : IO Unit := do
     if action.kind == "navigate" then
-      let (code, _, err) ← runAgentBrowser session cdpUrl? #["open", action.target]
-      if code != 0 then throw (IO.userError s!"navigate failed: {err.trimAscii}")
-      waitForPageSettle session cdpUrl?
-      let _ ← runAgentBrowser session cdpUrl? #["eval", motionAndWsProbeInitJs]
-      pure ()
+      cdp.navigate action.target
+      waitForPageSettleCdp cdp
+      ensureProbe
     else if action.kind == "wait" then
       let ms := action.target.toNat?.getD (action.value.bind String.toNat? |>.getD 250)
-      let _ ← runAgentBrowser session cdpUrl? #["wait", toString ms]
-      pure ()
+      IO.sleep ms.toUInt32
     else if action.kind == "press" then
-      let (code, _, err) ← runAgentBrowser session cdpUrl? #["press", action.target]
-      if code != 0 then throw (IO.userError s!"press failed: {err.trimAscii}")
-      let _ ← runAgentBrowser session cdpUrl? #["wait", "80"]
-      pure ()
+      cdp.pressKey action.target
+      IO.sleep 80
     else if action.kind == "fill" then
-      let val := action.value.getD ""
-      let (code, _, err) ← runAgentBrowser session cdpUrl? #["fill", action.target, val]
-      if code != 0 then throw (IO.userError s!"fill failed: {err.trimAscii}")
-      let _ ← runAgentBrowser session cdpUrl? #["wait", "80"]
-      pure ()
+      cdp.fillSelector action.target (action.value.getD "")
+      IO.sleep 80
     else if action.kind == "hover" then
-      let (code, _, err) ← runAgentBrowser session cdpUrl? #["hover", action.target]
-      if code != 0 then throw (IO.userError s!"hover failed: {err.trimAscii}")
-      let _ ← runAgentBrowser session cdpUrl? #["wait", "80"]
-      pure ()
+      cdp.hoverSelector action.target
+      IO.sleep 80
     else if action.kind == "scroll" then
       let dir := if action.target.isEmpty then "down" else action.target
-      let px := action.value.getD "400"
-      let (code, _, err) ← runAgentBrowser session cdpUrl? #["scroll", dir, px]
-      if code != 0 then throw (IO.userError s!"scroll failed: {err.trimAscii}")
-      let _ ← runAgentBrowser session cdpUrl? #["wait", "120"]
-      pure ()
+      let px := (action.value.getD "400").toNat?.getD 400
+      cdp.scroll dir px
+      IO.sleep 120
     else if action.kind == "submit_form" then
-      let (code, out, _) ← runAgentBrowser session cdpUrl? #["eval", submitFormByTargetJs action.target seedFormJson]
-      if code != 0 || (out.splitOn "ERR:").length > 1 then
-        waitForPageSettle session cdpUrl? 4
-        let (code2, out2, err2) ← runAgentBrowser session cdpUrl? #["eval", submitFormByTargetJs action.target seedFormJson]
-        if code2 != 0 || (out2.splitOn "ERR:").length > 1 then
-          throw (IO.userError s!"submit_form failed for {action.target}: {err2.trimAscii} {out2.trimAscii}")
+      let out? ← try some <$> cdp.evalString (submitFormByTargetJs action.target seedFormJson)
+        catch _ => pure none
+      let out := out?.getD "ERR:eval_failed"
+      if out.startsWith "ERR:" then
+        -- Retry once after a brief settle in case a SPA transition just rendered the form
+        waitForPageSettleCdp cdp 4
+        let out2 ← cdp.evalString (submitFormByTargetJs action.target seedFormJson)
+        if out2.startsWith "ERR:" then
+          throw (IO.userError s!"submit_form failed for {action.target}: {out2.trimAscii}")
         settleAfterClick (extractBeforeUrl out2)
       else
         settleAfterClick (extractBeforeUrl out)
-      pure ()
     else
       -- Stable semantic control lookup eliminates DOM-index ref-shift across reloads
-      let (code, out, _) ← runAgentBrowser session cdpUrl? #["eval", clickByTargetJs action.target]
-      if code != 0 || (out.splitOn "ERR:").length > 1 then
+      let out? ← try some <$> cdp.evalString (clickByTargetJs action.target)
+        catch _ => pure none
+      let out := out?.getD "ERR:eval_failed"
+      if out.startsWith "ERR:" then
         -- Retry once after a brief settle in case a SPA transition just rendered the control
-        waitForPageSettle session cdpUrl? 4
-        let (code2, out2, err2) ← runAgentBrowser session cdpUrl? #["eval", clickByTargetJs action.target]
-        if code2 != 0 || (out2.splitOn "ERR:").length > 1 then
-          throw (IO.userError s!"click failed for {action.target}: {err2.trimAscii} {out2.trimAscii}")
+        waitForPageSettleCdp cdp 4
+        let out2 ← cdp.evalString (clickByTargetJs action.target)
+        if out2.startsWith "ERR:" then
+          throw (IO.userError s!"click failed for {action.target}: {out2.trimAscii}")
         settleAfterClick (extractBeforeUrl out2)
       else
         settleAfterClick (extractBeforeUrl out)
-      pure ()
 
   let screenshot (filePath : System.FilePath) : IO Unit := do
-    let (code, _, err) ← runAgentBrowser session cdpUrl? #["screenshot", filePath.toString]
-    if code != 0 then
-      throw (IO.userError s!"screenshot failed: {err.trimAscii}")
+    cdp.screenshot filePath
 
   let close : IO Unit := do
-    if !keepSessionOpen then
-      let _ ← runAgentBrowser session cdpUrl? #["close"]
-      pure ()
+    -- flowshot-owned Chrome is always terminated here so no orphan processes can leak
+    -- (persistent `--session` profiles keep cookies/storage on disk, so nothing is lost);
+    -- `keepSessionOpen` only ever relaxed teardown for external `--cdp` browsers, which
+    -- `CdpSession.close` never kills anyway.
+    let _ := keepSessionOpen
+    try cdp.close catch _ => pure ()
 
   pure { platform, startTarget, reset, snapshot, perform, screenshot, close }
 

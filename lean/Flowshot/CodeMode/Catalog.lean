@@ -94,7 +94,7 @@ def catalogOps : List OperationMeta := [
       natP "maxDepth" "Max BFS depth (default 2)",
       natP "maxStates" "Max states (default 45)",
       natP "maxSteps" "Max steps (default 80)",
-      strP "session" "Optional agent-browser session name (for signed-in web apps)",
+      strP "session" "Optional persistent Chromium profile session name (for signed-in web apps)",
       strP "cdp" "Optional Chrome/Electron DevTools WebSocket URL",
       strP "runeBin" "Optional Anomaly Rune desktop binary path",
       strP "scene" "Optional Rune scene name (or 'all' for multi-scene discovery)",
@@ -122,7 +122,7 @@ def catalogOps : List OperationMeta := [
       natP "maxPages" "Max distinct page loads (default 50)",
       natP "maxSteps" "Max total steps (default 120)",
       natP "samples" "Samples loaded per URL pattern before matching without visit (default 2)",
-      strP "session" "Optional agent-browser session name",
+      strP "session" "Optional persistent Chromium profile session name",
       strP "cdp" "Optional Chrome DevTools WebSocket URL"
     ]
     access := .spawns
@@ -331,7 +331,7 @@ def catalogOps : List OperationMeta := [
       boolP "offline" "Simulate offline network (default false)",
       jsonP "mockRoutes" "Network fault injection rules [{urlPattern, abort?, body?}]",
       natP "settleMs" "Post-action settle wait in ms (default 300)",
-      strP "session" "Optional agent-browser session name",
+      strP "session" "Optional persistent Chromium profile session name",
       strP "cdp" "Optional Chrome/Electron CDP WebSocket URL",
       strP "iosUdid" "Optional iOS Simulator UDID (or 'booted') for native video + OS logs",
       strP "androidSerial" "Optional Android Emulator serial for native screenrecord + logcat",
@@ -360,7 +360,7 @@ def catalogOps : List OperationMeta := [
       strP "playbackRate" "Optional CDP Animation.setPlaybackRate slowdown",
       boolP "reducedMotion" "Emulate prefers-reduced-motion: reduce",
       boolP "offline" "Simulate offline network",
-      strP "session" "Optional agent-browser session name",
+      strP "session" "Optional persistent Chromium profile session name",
       strP "cdp" "Optional Chrome/Electron CDP URL",
       strP "iosUdid" "Optional iOS Simulator UDID",
       strP "androidSerial" "Optional Android Emulator serial"

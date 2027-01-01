@@ -173,10 +173,55 @@ def imagesToVideo (framePaths : List System.FilePath) (outputVideo : System.File
     "-y", "-hide_banner", "-loglevel", "error",
     "-f", "concat", "-safe", "0", "-i", safeFfmpegPath listPath,
     "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-    "-vsync", "vfr", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-movflags", "+faststart",
+    "-fps_mode", "vfr", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-movflags", "+faststart",
     safeFfmpegPath outputVideo
   ]
   try IO.FS.removeFile listPath catch _ => pure ()
   pure (code == 0 && (← outputVideo.pathExists))
+
+/-- Encode timestamped JPEG/PNG screencast frames into an H.264 `yuv420p` `+faststart` MP4 using
+    `ffmpeg`'s concat demuxer. Inter-frame durations come from consecutive `tMs` deltas clamped to
+    `[33ms, 2000ms]` (a zero delta falls back to the nominal `fallbackFps` frame duration); the
+    final frame is held for 250ms, and a lone frame is written twice at 0.5s so ffmpeg always
+    emits a valid video of at least 500ms. -/
+def screencastFramesToVideo (frames : List (Nat × System.FilePath)) (outputVideo : System.FilePath)
+    (fallbackFps : Nat := 15) : IO Bool := do
+  let kept := frames.filter fun (_, p) =>
+    let s := safeFfmpegPath p
+    !s.isEmpty && !(s.contains '\n') && !(s.contains '\r')
+  let existing ← kept.filterM fun (_, p) => p.pathExists
+  match existing with
+  | [] => return false
+  | [(_, p)] =>
+      -- ffmpeg needs at least two duration entries to emit a non-empty video
+      imagesToVideo [p, p] outputVideo 2
+  | _ =>
+      if let some parent := outputVideo.parent then IO.FS.createDirAll parent
+      let listPath := outputVideo.withExtension "concat.txt"
+      let nominalMs := min 2000 (max 33 (1000 / max 1 fallbackFps))
+      let n := existing.length
+      let durs : List Nat :=
+        (List.range n).map fun i =>
+          if i + 1 == n then 250
+          else
+            let cur := (existing[i]!).1
+            let next := (existing[i + 1]!).1
+            let raw := if next > cur then next - cur else 0
+            if raw == 0 then nominalMs else min 2000 (max 33 raw)
+      let lines := ((existing.map (·.2)).zip durs).filterMap fun (p, d) =>
+        let escaped := (safeFfmpegPath p).replace "'" "'\\''"
+        s!"file '{escaped}'\nduration {formatMsAsSec d}"
+      let lastEscaped := (safeFfmpegPath (existing.getLast!).2).replace "'" "'\\''"
+      let content := String.intercalate "\n" (lines ++ [s!"file '{lastEscaped}'"]) ++ "\n"
+      IO.FS.writeFile listPath content
+      let (code, _, _) ← runTool "ffmpeg" #[
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "concat", "-safe", "0", "-i", safeFfmpegPath listPath,
+        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        "-fps_mode", "vfr", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-movflags", "+faststart",
+        safeFfmpegPath outputVideo
+      ]
+      try IO.FS.removeFile listPath catch _ => pure ()
+      pure (code == 0 && (← outputVideo.pathExists))
 
 end Flowshot.Runtime.Media

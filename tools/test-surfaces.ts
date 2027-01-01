@@ -131,6 +131,21 @@ const assert = (cond: boolean, msg: string): void => {
 const tmp = mkdtempSync(join(tmpdir(), "flowshot-surfaces-"));
 
 try {
+  // 0. Dependency doctor (`flowshot doctor --json` valid JSON + human output exits 0)
+  const doctorJson = z
+    .object({
+      browser: z.object({ status: z.string() }),
+      ffmpeg: z.object({ status: z.string() }),
+    })
+    .parse(JSON.parse(runBin(["doctor", "--json"])));
+
+  assert(
+    doctorJson.browser.status === "ok",
+    `flowshot doctor --json browser not ok: ${JSON.stringify(doctorJson.browser)}`,
+  );
+  // Human output must also exit 0 (runBin throws on non-zero exit)
+  runBin(["doctor"]);
+
   // 1. CLI Path-Finding
   const cliOut = join(tmp, "cli-out");
   runBin([
@@ -1176,22 +1191,27 @@ try {
 
   try {
     const uiOut = join(tmp, "ui-discovery-out");
-    await runBinAsync([
-      "explore",
-      uiUrl,
-      "--platform",
-      "web",
-      "--session",
-      `flowshot-ui-disc-${process.pid}`,
-      "-o",
-      uiOut,
-      "--max-depth",
-      "2",
-      "--max-states",
-      "30",
-      "--max-steps",
-      "35",
-    ]);
+    await runBinAsync(
+      [
+        "explore",
+        uiUrl,
+        "--platform",
+        "web",
+        "--session",
+        `flowshot-ui-disc-${process.pid}`,
+        "-o",
+        uiOut,
+        "--max-depth",
+        "2",
+        "--max-states",
+        "30",
+        "--max-steps",
+        "35",
+      ],
+      undefined,
+      // Persistent Chromium profile dirs land inside tmp so they are cleaned up with it
+      { FLOWSHOT_SESSIONS_DIR: join(tmp, "sessions") },
+    );
     const qaUi = readQa(uiOut);
     const locs = new Set(qaUi.discovered.map((s) => s.location));
     assert(qaUi.errors.length === 0, `UI discovery had errors: ${qaUi.errors.join("; ")}`);
@@ -1243,9 +1263,6 @@ try {
     );
   } finally {
     uiFixtureSrv.close();
-    spawnSync("agent-browser", ["--session", `flowshot-ui-disc-${process.pid}`, "close"], {
-      stdio: "ignore",
-    });
   }
 
   // 8. Static Codeflow Automatic Algorithm & State-Machine Discovery E2E (TS + Go + Pathfind + Topology + HTTP + MCP)

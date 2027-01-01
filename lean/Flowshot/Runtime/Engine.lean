@@ -391,7 +391,8 @@ def runExplore (ctx : EngineContext) (req : ExploreRequest) : IO ExploreSummary 
         else if req.platform == "desktop" then
           createMacOsDesktopDriver req.target
         else
-          createAgentBrowserDriver req.target req.platform req.session? req.cdp? seed?
+          createCdpWebDriver req.target req.platform req.session? req.cdp?
+            (seed?.map fun sd => Json.mkObj (sd.formValues.map fun fv => (fv.matchPattern, toJson fv.value)))
             (req.keepSession || req.session?.isSome)
   let kw := (seed?.bind (·.destructiveKeywords)).getD ({} : ExplorerConfig).destructiveKeywords
   let summary ← exploreApp driver {
@@ -499,34 +500,31 @@ def runRecordFlow (ctx : EngineContext) (inp : FlowRecordInput) : IO (Json × Op
                   if !linkedFiles.contains f then linkedFiles := linkedFiles ++ [f]
           catch _ => pure ()
   let mut sess? := inp.session?
-  let mut keepSess := inp.keepSession
-  let mut closePersonaSess? : Option String := none
+  let mut boot? : Option WebBootstrapConfig := none
   if let some persona := inp.persona? then
     if inp.platform == "web" || inp.platform == "electron" then
-      let (ps, shouldClose) ← preparePersonaWebSession persona target inp.cdp?
-      sess? := some ps
-      keepSess := true
-      if shouldClose then closePersonaSess? := some ps
+      if persona.authKind == "session" then
+        match persona.sessionName with
+        | some s => sess? := some s
+        | none => throw (IO.userError s!"Persona `{persona.id}` has authKind `session` but missing `sessionName`")
+      else
+        boot? := some (← personaWebBootstrap persona target)
     if target.isEmpty then target := persona.startTarget.getD ""
 
   let (bundle, mAudit, bugs, reg?) ←
-    try
-      recordFlow {
-        target, outDir := inp.outDir, platform := inp.platform, steps, stepStates,
-        video := inp.video, fps := inp.fps, cursor := inp.cursor, slowMo? := inp.slowMo?,
-        filmstrip := inp.filmstrip, filmstripFrames := inp.filmstripFrames, clipSteps := inp.clipSteps,
-        har := inp.har, motionTelemetry := inp.motionTelemetry, playbackRate? := inp.playbackRate?,
-        reducedMotion := inp.reducedMotion, checkReducedMotion := inp.checkReducedMotion,
-        offline := inp.offline, mockRoutes := inp.mockRoutes, settleMs := inp.settleMs,
-        session? := sess?, cdp? := inp.cdp?, keepSession := keepSess,
-        iosUdid? := inp.iosUdid?, androidSerial? := inp.androidSerial?,
-        runeBin? := inp.runeBin?, scene? := inp.scene?, theme := inp.theme, size := inp.size,
-        linkedFiles, baselineTraceDir? := inp.baselineTraceDir?
-      }
-    finally
-      if let some ps := closePersonaSess? then
-        let _ ← runAgentBrowser (some ps) inp.cdp? #["close"]
-        pure ()
+    recordFlow {
+      target, outDir := inp.outDir, platform := inp.platform, steps, stepStates,
+      video := inp.video, fps := inp.fps, cursor := inp.cursor, slowMo? := inp.slowMo?,
+      filmstrip := inp.filmstrip, filmstripFrames := inp.filmstripFrames, clipSteps := inp.clipSteps,
+      har := inp.har, motionTelemetry := inp.motionTelemetry, playbackRate? := inp.playbackRate?,
+      reducedMotion := inp.reducedMotion, checkReducedMotion := inp.checkReducedMotion,
+      offline := inp.offline, mockRoutes := inp.mockRoutes, settleMs := inp.settleMs,
+      session? := sess?, cdp? := inp.cdp?, keepSession := inp.keepSession,
+      bootstrap? := boot?,
+      iosUdid? := inp.iosUdid?, androidSerial? := inp.androidSerial?,
+      runeBin? := inp.runeBin?, scene? := inp.scene?, theme := inp.theme, size := inp.size,
+      linkedFiles, baselineTraceDir? := inp.baselineTraceDir?
+    }
 
   ctx.activeTraceDir.set (some inp.outDir)
   let stripB64? ← match bundle.filmstripPath with

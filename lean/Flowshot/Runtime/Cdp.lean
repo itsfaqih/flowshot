@@ -267,10 +267,12 @@ def formatDoctorReport (r : DoctorReport) : String :=
     s!"  [{(if d.status == "ok" then "OK" else "MISSING")}] {d.name}{pathInfo} — {d.requiredFor}{hintInfo}"
   String.intercalate "\n" [
     s!"flowshot doctor (os: {r.os})",
+    "  Zero external dependencies: core CLI, MCP server, static Codeflow analysis, and the CLI/TUI/HTTP/WS/MCP drivers need nothing beyond the flowshot binary.",
     statusLine r.browser,
     statusLine r.ffmpeg,
     s!"  Web/Electron ready: {if r.allWebReady then "yes" else "no"}",
-    s!"  Media ready: {if r.allMediaReady then "yes" else "no (filmstrip falls back to pure-CDP canvas)"}"
+    s!"  Media ready: {if r.allMediaReady then "yes" else "no (filmstrip falls back to pure-CDP canvas)"}",
+    "  Chromium above is needed only for Web/Electron exploration; ffmpeg is optional (MP4 video, slow-mo, step clips)."
   ]
 
 /-- Actionable error raised when no Chromium browser binary can be found. -/
@@ -1097,6 +1099,28 @@ def CdpSession.screenshot (s : CdpSession) (path : System.FilePath) : IO Unit :=
   let bytes := base64Decode data
   if let some parent := path.parent then IO.FS.createDirAll parent
   IO.FS.writeBinFile path bytes
+
+/-- Register a JS snippet that re-executes on every new document, so probes like
+    `motionAndWsProbeInitJs` automatically persist across full page navigations. -/
+def CdpSession.addInitScript (s : CdpSession) (source : String) : IO Unit := do
+  let _ ← s.call "Page.addScriptToEvaluateOnNewDocument" (Json.mkObj [("source", toJson source)])
+  pure ()
+
+/-- Capture a single JPEG screenshot (`Page.captureScreenshot`), used as the static-page
+    screencast fallback when `Page.startScreencast` emits zero frames. -/
+def CdpSession.captureJpeg (s : CdpSession) (path : System.FilePath) (quality : Nat := 80) : IO Bool := do
+  try
+    let res ← s.call "Page.captureScreenshot" (Json.mkObj [
+      ("format", toJson "jpeg"), ("quality", toJson quality)
+    ])
+    let data := jStr res "data" ""
+    if data.isEmpty then return false
+    let bytes := base64Decode data
+    if bytes.isEmpty then return false
+    if let some parent := path.parent then IO.FS.createDirAll parent
+    IO.FS.writeBinFile path bytes
+    pure true
+  catch _ => pure false
 
 private def jsQuote (s : String) : String :=
   (toJson s).compress
