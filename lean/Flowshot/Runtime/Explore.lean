@@ -863,11 +863,13 @@ def exploreApp (driver : AppDriver) (opts : ExploreOptions := {}) : IO ExploreSu
                   if !other.isEmpty then
                     quiet := quiet.push { effect := .textVariants, press := s!"{press}--> {toId} shows: {other}" }
                 else if work.action.kind != "navigate" then
-                  let effect :=
-                    if origin.text != nextSnap.text then .textOnlyChanges
-                    else if origin.markup != nextSnap.markup then .markupOnlyChanges
-                    else .noEffect
-                  quiet := quiet.push { effect, press }
+                  let passing := newWords origin.text (String.intercalate " " nextSnap.passingTexts)
+                  quiet := quiet.push <|
+                    if origin.text != nextSnap.text then { effect := .textOnlyChanges, press }
+                    else if !passing.isEmpty then
+                      { effect := .textOnlyChanges, press := s!"{press} showed for a moment: {passing}" }
+                    else if origin.markup != nextSnap.markup then { effect := .markupOnlyChanges, press }
+                    else { effect := .noEffect, press }
               let fromTitle := origin.title
               let displayTitle :=
                 if work.action.kind != "navigate" &&

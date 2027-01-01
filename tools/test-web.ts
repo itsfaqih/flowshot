@@ -140,6 +140,11 @@ document.title = [innerWidth + "x" + innerHeight, is("(prefers-color-scheme: dar
     `<!doctype html><title>Counter</title><h1>Counter</h1><p id="n">0</p><button onclick="n.textContent = +n.textContent + 1">Increase</button><button>Broken</button><button onclick="art.setAttribute('class', 'grown')">Grow</button><svg aria-hidden="true"><rect id="art" width="9" height="9"/></svg>`,
   ],
   [
+    "/copy",
+    // The label is back before the slow request lets the page rest
+    `<!doctype html><title>Copy</title><h1>Share</h1><button onclick="fetch('/slow-answer'); said.textContent = 'Copied'; setTimeout(() => { said.textContent = ''; }, 600)">Copy</button><button>Broken</button><p id="said"></p>`,
+  ],
+  [
     "/twins",
     `<!doctype html><title>Twins</title><h1>Plans</h1><section><h2>Free</h2><button onclick="this.after(document.createElement('hr'))">Choose</button></section><section><h2>Pro</h2><button onclick="this.after(document.createElement('nav'))">Choose</button></section>`,
   ],
@@ -532,6 +537,15 @@ const cases: readonly (readonly [string, () => Promise<void>])[] = [
     },
   ],
   [
+    "reports a message that came and went while the page settled",
+    async () => {
+      const copy = await explore("/copy");
+      const textOnly = copy.qa.textOnlyChanges.join();
+      assert(textOnly.includes('"Copy"] showed for a moment: Copied'), copy.stdout + textOnly);
+      assert(copy.qa.noEffect.join().includes("Broken"), copy.qa.noEffect.join());
+    },
+  ],
+  [
     "leaves the page's own view of its sockets as it was",
     async () => {
       const socket = await explore("/socket");
@@ -796,6 +810,11 @@ const [part = 1, parts = 1] = (process.argv.find((word) => /^\d\/\d$/.test(word)
 const queue = cases.filter(
   ([name], n) => n % parts === part - 1 && words.every((word) => name.includes(word)),
 );
+
+if (queue.length === 0) {
+  server.close();
+  throw new Error(`no case has all of these words in its name: ${words.join(", ")}`);
+}
 
 let failed = 0;
 

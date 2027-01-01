@@ -38,6 +38,8 @@ structure DriverSnapshot where
   text : String := ""
   /-- Hash of the page's markup, for changes that are neither text nor structure, like a drawing. -/
   markup : String := ""
+  /-- What the page read while it came to rest after the last action, like a message that came and went. -/
+  passingTexts : List String := []
   deriving Repr, BEq, Inhabited
 
 structure AppDriver where
@@ -374,12 +376,12 @@ private def pageSettleProbeJs : String :=
   "const busy=!!document.querySelector('[aria-busy=\"true\"],.skeleton,[data-skeleton=\"true\"]');" ++
   "const ready=document.readyState==='complete';" ++
   "const a=document.querySelectorAll('a[href]').length;" ++
-  "const tx=(document.body&&document.body.innerText?document.body.innerText:'').trim();" ++
+  "const tx=(document.body?document.body.innerText:'').replace(/\\s+/g,' ').trim().slice(0,20000);" ++
   "const media=[...document.querySelectorAll('canvas,iframe,video,embed,object')].some(e=>{const r=e.getBoundingClientRect();return r.width>100&&r.height>100;});" ++
   "const blank=!media&&vis===0&&(!tx||(tx.length<60&&/^\\W*(loading|please wait|initiali[sz]ing|starting)/i.test(tx)));" ++
   "const btn=document.querySelectorAll('button,[role=\"button\"],[role=\"tab\"],[role=\"switch\"],[role=\"combobox\"],[role=\"radio\"],[role=\"checkbox\"],input,select').length;" ++
   "const res=(performance.getEntriesByType?performance.getEntriesByType('resource').length:0);" ++
-  "return JSON.stringify({ready,busy,blank,anim,vis,hid,a,btn,res,url:location.href,title:document.title||'',len:tx.length});" ++
+  "return JSON.stringify({ready,busy,blank,anim,vis,hid,a,btn,res,url:location.href,title:document.title||'',text:tx});" ++
   "})()"
 
 /-- Inject non-intrusive Motion (WAAPI/CSS animations, CLS, LoAF) telemetry probe. Sockets are
@@ -457,9 +459,11 @@ abbrev Wait := Unrest × String
 structure Patience where
   timeoutMs : Nat := 10000
   endless : IO.Ref (Array Wait)
+  /-- Every text the page showed since the last action began. A message can be gone before the page rests. -/
+  texts : IO.Ref (Array String)
 
 def Patience.new (timeoutMs : Nat := 10000) : IO Patience := do
-  pure { timeoutMs, endless := ← IO.mkRef #[] }
+  pure { timeoutMs, endless := ← IO.mkRef #[], texts := ← IO.mkRef #[] }
 
 /-- The longest wait for one thing; much less once it proved endless. -/
 private def Patience.limitMs (p : Patience) (what : Unrest) (endless : Bool) : Nat :=
@@ -479,13 +483,15 @@ def Patience.warnings (p : Patience) : IO (List String) := do
     | _ => none
 
 /-- Everything that keeps the page busy, and what the page looks like now. -/
-private def lookForUnrest (cdp : CdpSession) (before : String) : IO (List Wait × String) := do
+private def lookForUnrest (cdp : CdpSession) (patience : Patience) (before : String) : IO (List Wait × String) := do
   -- While one document takes over from another there is none to ask
   let j? ← try some <$> evalProbeJson cdp pageSettleProbeJs catch _ => pure none
   let some j := j? | return ([(.loading, "the next page")], "")
   let page := ((probeStr j "url").splitOn "?").headD ""
+  let text := probeStr j "text"
+  patience.texts.modify fun texts => if texts.contains text then texts else texts.push text
   let look := String.intercalate ":" <|
-    [probeStr j "url", probeStr j "title"] ++ ["res", "a", "btn", "vis", "len"].map (toString <| probeNat j ·)
+    [probeStr j "url", probeStr j "title", toString text.length] ++ ["res", "a", "btn", "vis"].map (toString <| probeNat j ·)
   let waits :=
     (if probeBool j "blank" || probeBool j "busy" || !probeBool j "ready" then [(.loading, page)] else []) ++
     (← cdp.openRequests).map (.request, ·) ++
@@ -502,7 +508,7 @@ def waitForRest (cdp : CdpSession) (patience : Patience) (quietMs : Nat := 480) 
   let mut look := ""
   let mut calmMs : Nat := 0
   while calmMs < quietMs do
-    let (waits, now) ← lookForUnrest cdp look
+    let (waits, now) ← lookForUnrest cdp patience look
     look := now
     let endless ← patience.endless.get
     let waiting := waits.filter fun w => waited.getD w 0 < patience.limitMs w.1 (endless.contains w)
@@ -554,6 +560,7 @@ private def pressByTarget (cdp : CdpSession) (what target : String) (seedValuesJ
     logging in all act through this, so a step means the same in each. -/
 def performWebAction (cdp : CdpSession) (patience : Patience) (act : Action)
     (seedValuesJson : String := "{}") : IO Unit := do
+  patience.texts.set #[]
   let rest (quietMs : Nat := 160) : IO Unit := do
     -- Let the press start what it starts, like a request sent from a timer
     IO.sleep 120
@@ -893,6 +900,7 @@ def createCdpWebDriver (startTarget : String) (platform : String := "web")
         | .error _ => []
       text := probeStr j "text"
       markup := probeStr j "markup"
+      passingTexts := (← patience.texts.get).toList
     }
 
   let perform (action : Action) : IO Unit :=
