@@ -721,6 +721,8 @@ try {
       "sha256sum",
       "shasum",
       "tar",
+      "gzip",
+      "gunzip",
       "mktemp",
       "cp",
       "chmod",
