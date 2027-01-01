@@ -26,4 +26,4 @@ Every check here is a command with a deterministic verdict. A check done by hand
 - Layout: `lean/` is the Zero-Node native Lean 4 binary (`lean/.lake/build/bin/flowshot` — CLI, crawler, verified BFS explorer, 16-language Codeflow analyzers, static inventory, HTTP viewer server, MCP server, and drivers with zero external Lean dependencies and zero Node runtime dependency). `apps/viewer` is the static React browser UI served by `flowshot view`.
 - Dev URLs: `vp run dev` serves the viewer through portless at `https://<branch>.viewer.localhost` (it prints the URL), backed by the Lean 4 `flowshot view --port 0` API for `flowshot-output/` (override with `FLOWSHOT_DIR`).
 - E2E tests crawl `e2e/fixture-site.ts`, a local site on port 0, using the compiled Lean 4 `flowshot` binary.
-- Tool guides: agent-browser (`agent-browser skills get core`); flowshot's own skill is `skills/flowshot/SKILL.md`.
+- Tool guides: flowshot's own skill is `skills/flowshot/SKILL.md`.

@@ -90,7 +90,7 @@ const sanitizedPath = (() => {
   return dirs.length > 0 ? dirs.join(":") : "/usr/bin:/bin:/usr/sbin:/sbin";
 })();
 
-const installEnv = (home: string, baseUrl: string) => ({
+const installEnv = (home: string, baseUrl: string, extraEnv: Record<string, string> = {}) => ({
   PATH: sanitizedPath,
   HOME: home,
   XDG_CONFIG_HOME: join(home, ".config"),
@@ -98,6 +98,7 @@ const installEnv = (home: string, baseUrl: string) => ({
   TMPDIR: tmpdir(),
   FLOWSHOT_VERSION: "latest",
   FLOWSHOT_RELEASE_BASE_URL: baseUrl,
+  ...extraEnv,
 });
 
 const runProcess = (
@@ -123,6 +124,7 @@ const runCurlInstall = (
   home: string,
   args: readonly string[],
   cwd: string = root,
+  extraEnv: Record<string, string> = {},
 ): Promise<RunResult> =>
   new Promise((done, fail) => {
     const child = spawn(
@@ -131,7 +133,7 @@ const runCurlInstall = (
       {
         cwd,
         env: {
-          ...installEnv(home, releaseBaseUrl),
+          ...installEnv(home, releaseBaseUrl, extraEnv),
           FLOWSHOT_TEST_INSTALL_URL: `${scriptBaseUrl}/install.sh`,
         },
         stdio: ["ignore", "pipe", "pipe"],
@@ -342,6 +344,14 @@ try {
   assert(
     install1.status === 0,
     `first install failed (exit ${install1.status ?? "signal"}):\n${install1.stdout}\n${install1.stderr}`,
+  );
+  assert(
+    install1.stdout.includes("chromium-browser"),
+    `install output missing chromium-browser readiness line:\n${install1.stdout}`,
+  );
+  assert(
+    install1.stdout.includes("ffmpeg"),
+    `install output missing ffmpeg readiness line:\n${install1.stdout}`,
   );
 
   const versionRes = runInstalled(bin1Path, ["version"]);
@@ -695,8 +705,96 @@ try {
   );
   assert(!existsSync(cursorConfigPath(home11)), "newline in --dir wrote an MCP config");
 
+  // 12. Missing Chromium and ffmpeg are reported non-fatally (install still exits 0).
+  const home12 = join(tmp, "home-12");
+  const bin12 = join(tmp, "bin-12");
+  const cleanToolsDir = join(tmp, "clean-tools");
+
+  const cleanToolsPath = (() => {
+    mkdirSync(cleanToolsDir, { recursive: true });
+
+    const tools = [
+      "sh",
+      "curl",
+      "awk",
+      "tr",
+      "sha256sum",
+      "shasum",
+      "tar",
+      "mktemp",
+      "cp",
+      "chmod",
+      "mv",
+      "rm",
+      "dirname",
+      "cat",
+      "uname",
+      "mkdir",
+    ];
+
+    const searchDirs = sanitizedPath.split(":");
+
+    for (const tool of tools) {
+      for (const searchDir of searchDirs) {
+        const candidate = join(searchDir, tool);
+
+        if (existsSync(candidate)) {
+          symlinkSync(candidate, join(cleanToolsDir, tool));
+          break;
+        }
+      }
+    }
+
+    return cleanToolsDir;
+  })();
+
+  mkdirSync(home12, { recursive: true });
+
+  const install12 = await runCurlInstall(baseUrl, baseUrl, home12, ["--dir", bin12], root, {
+    PATH: cleanToolsPath,
+  });
+
+  assert(
+    install12.status === 0,
+    `install with missing browser/ffmpeg failed (exit ${install12.status ?? "signal"}):\n${install12.stdout}\n${install12.stderr}`,
+  );
+  assert(
+    install12.stdout.includes("chromium-browser"),
+    `missing-deps install output missing chromium-browser line:\n${install12.stdout}`,
+  );
+  assert(
+    install12.stdout.includes("ffmpeg"),
+    `missing-deps install output missing ffmpeg line:\n${install12.stdout}`,
+  );
+  assert(
+    !`${install12.stdout}\n${install12.stderr}`.includes("Unknown command: doctor"),
+    `install output leaked unknown doctor command:\n${install12.stdout}\n${install12.stderr}`,
+  );
+
+  // 13. Explicit FLOWSHOT_CHROME_BIN is detected and reported with its path.
+  const home13 = join(tmp, "home-13");
+  const bin13 = join(tmp, "bin-13");
+  const fakeChrome = join(tmp, "fake-chrome");
+
+  writeFileSync(fakeChrome, "#!/bin/sh\nexit 0\n");
+  chmodSync(fakeChrome, 0o755);
+  mkdirSync(home13, { recursive: true });
+
+  const install13 = await runCurlInstall(baseUrl, baseUrl, home13, ["--dir", bin13], root, {
+    FLOWSHOT_CHROME_BIN: fakeChrome,
+  });
+
+  assert(
+    install13.status === 0,
+    `FLOWSHOT_CHROME_BIN install failed (exit ${install13.status ?? "signal"}):\n${install13.stdout}\n${install13.stderr}`,
+  );
+  assert(
+    install13.stdout.includes(`[OK] chromium-browser (${fakeChrome})`),
+    `install output did not report FLOWSHOT_CHROME_BIN as OK:\n${install13.stdout}`,
+  );
+
   process.stdout.write(
-    `Install verification PASS: curl install, SHA256 checksum rejection, idempotent codex/cursor/claude-desktop/windsurf MCP setup, auto detection, absolute paths, symlink/permission preservation, Code Mode MCP (${toolsList.result.tools.length} code tool).\n`,
+    `Install verification PASS: curl install, SHA256 checksum rejection, idempotent codex/cursor/claude-desktop/windsurf MCP setup, auto detection, absolute paths, symlink/permission preservation, dependency readiness, Code Mode MCP (${toolsList.result.tools.length} code tool).\n`,
   );
 } finally {
   server?.close();

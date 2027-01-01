@@ -5,7 +5,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "setup": "vp install && vp exec playwright install chromium && vp exec agent-browser install",
+    "setup": "vp install && vp exec playwright install chromium",
     "dev": "node tools/dev.ts",
     "build": "vp run build:lean && vp run --filter @flowshot/viewer build",
     "build:lean": "cd lean && lake build",
@@ -31,7 +31,6 @@
   "devDependencies": {
     "@playwright/test": "catalog:",
     "@types/node": "catalog:",
-    "agent-browser": "0.45.0",
     "eslint-plugin-playwright": "2.12.2",
     "lefthook": "2.2.2",
     "portless": "0.16.0",

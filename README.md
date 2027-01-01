@@ -4,7 +4,7 @@
 
 **Formally verified deterministic flow/state explorer, path-finder, causal flight recorder, and static code algorithm/state-machine discovery engine. Shipped as a single zero-Node Lean 4 binary with a Code Mode MCP server.**
 
-`flowshot` models every software surface — **Web, Electron, Desktop (Anomaly Rune & macOS AX), Mobile (iOS & Android), CLI, TUI, HTTP/REST, WebSocket, MCP, and Static Source Code (16 languages)** — as a deterministic Labeled Transition System backed by **101 machine-checked Lean 4 theorems** (0 `sorryAx`, 0 external Lean dependencies).
+`flowshot` models every software surface — **Web, Electron, Desktop (Anomaly Rune & macOS AX), Mobile (iOS & Android), CLI, TUI, HTTP/REST, WebSocket, MCP, and Static Source Code (16 languages)** — as a deterministic Labeled Transition System backed by **103 machine-checked Lean 4 theorems** (0 `sorryAx`, 0 external Lean dependencies).
 
 ## Key Capabilities
 
@@ -39,7 +39,7 @@ Pass options after `sh -s --`:
 - `--dir /usr/local/bin` — choose the install directory (default: `~/.local/bin`).
 - `--from-source` — clone and build the Lean 4 binary locally with `elan` / `lake`.
 
-Release binaries are published for macOS and Linux on both `arm64` and `x86_64`, with `SHA256SUMS.txt` verified before installation.
+Release binaries are published for macOS and Linux on both `arm64` and `x86_64`, with `SHA256SUMS.txt` verified before installation. The installer finishes by printing a dependency readiness summary; run `flowshot doctor` at any time to check the same prerequisites.
 
 ### Build from Source (Lean 4)
 
@@ -57,21 +57,24 @@ This produces the standalone native binary at:
 /absolute/path/to/flowshot/lean/.lake/build/bin/flowshot
 ```
 
-Verify the build and all 101 formal theorems:
+Verify the build and all 103 formal theorems:
 
 ```bash
 ./lean/.lake/build/bin/flowshot self-test
 cd lean && lake env lean Flowshot/Verify.lean
 ```
 
-### Optional Companion Tools (By Surface)
+### System Prerequisites (Zero CLI/Node Dependencies)
 
-| Surface / Feature                                      | Optional Tool             | Install                                                    |
-| :----------------------------------------------------- | :------------------------ | :--------------------------------------------------------- |
-| Web / Electron exploration & recording                 | `agent-browser`           | `vp run setup` (or `npm i -g agent-browser`)               |
-| Video, slow-mo, filmstrip PNGs & motion diffs          | `ffmpeg` / `ffprobe`      | `brew install ffmpeg`                                      |
-| iOS Simulator / Android Emulator exploration & capture | `agent-device`            | Bound via T3 Code `device_open` or `--agent-device <path>` |
-| Interactive Web Viewer (`flowshot view`)               | Node >= 24 + `vp` (Vite+) | `vp install && vp run build`                               |
+`flowshot` has **zero external CLI or Node dependencies** for its core product: the CLI, MCP server, static 16-language Codeflow analysis, and the CLI/TUI/HTTP/WebSocket/MCP surfaces all run from the single Lean 4 binary. Web/Electron automation drives the Chrome DevTools Protocol directly, so the only runtime requirements are an existing Chromium-based browser binary and, optionally, `ffmpeg`.
+
+| Surface / Feature                                      | Requirement                                                                                                                                       | Install / Setup                                                                                                           |
+| :----------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------ |
+| Core CLI, MCP server, static Codeflow analysis         | None — zero external dependencies                                                                                                                 | Included in the single Lean 4 binary                                                                                      |
+| Web / Electron exploration & recording                 | Any Chromium-based browser binary (auto-detects Chrome, Chromium, Brave, Edge, Arc, Playwright cache, `FLOWSHOT_CHROME_BIN`, or `--cdp <ws-url>`) | `brew install --cask chromium` or `sudo apt-get update && sudo apt-get install -y chromium`; check with `flowshot doctor` |
+| MP4 video, slow-mo & per-step clips (optional)         | `ffmpeg` / `ffprobe` — filmstrips still work via the built-in pure-CDP canvas fallback                                                            | `brew install ffmpeg` or `sudo apt-get update && sudo apt-get install -y ffmpeg`                                          |
+| iOS Simulator / Android Emulator exploration & capture | `agent-device` (optional)                                                                                                                         | Bound via T3 Code `device_open` or `--agent-device <path>`                                                                |
+| Interactive Web Viewer (`flowshot view`)               | Node >= 24 + `vp` (Vite+) — viewer frontend only                                                                                                  | `vp install && vp run build`                                                                                              |
 
 _(Optional)_ Symlink the binary onto your `PATH` for convenient CLI usage:
 
@@ -183,7 +186,7 @@ flowshot explore http://127.0.0.1:3000 --platform web --source ./src -o ./out/we
 # Template-deduplicated crawl for large multi-page web apps
 flowshot crawl http://127.0.0.1:3000 --source ./src --max-depth 3 -o ./out/crawl
 
-# Signed-in web app reusing an existing agent-browser session or CDP endpoint
+# Signed-in web app reusing a persistent Chromium profile session or CDP endpoint
 flowshot explore http://127.0.0.1:3000 --session my-auth-session -o ./out/auth
 flowshot explore http://127.0.0.1:3000 --cdp ws://127.0.0.1:9222/devtools/browser/... -o ./out/electron
 
@@ -369,7 +372,7 @@ Each prompt returns a ready-to-run Code Mode `code` script for the task:
 # Build Lean 4 binary + viewer bundle
 vp run build
 
-# Verify all 101 Lean 4 theorems (0 sorryAx) + pure-Lean self-test suite
+# Verify all 103 Lean 4 theorems (0 sorryAx) + pure-Lean self-test suite
 vp run lint:lean
 
 # Run typecheck, oxlint, and formatting checks
@@ -379,4 +382,4 @@ vp run lint:types && vp run lint:oxlint && vp run lint:format
 vp run test
 ```
 
-See [`docs/lean-engine.md`](docs/lean-engine.md) for the formal architecture, Labeled Transition System design, and full list of 101 machine-checked Lean 4 theorems.
+See [`docs/lean-engine.md`](docs/lean-engine.md) for the formal architecture, Labeled Transition System design, and full list of 103 machine-checked Lean 4 theorems.

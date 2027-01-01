@@ -445,6 +445,75 @@ configure_mcp() {
 	IFS=$old_ifs
 }
 
+find_browser_binary() {
+	browser_path=""
+	if [ -n "${FLOWSHOT_CHROME_BIN:-}" ] && [ -f "${FLOWSHOT_CHROME_BIN}" ]; then
+		browser_path=$FLOWSHOT_CHROME_BIN
+		return 0
+	fi
+	if [ -n "${CHROME_PATH:-}" ] && [ -f "${CHROME_PATH}" ]; then
+		browser_path=$CHROME_PATH
+		return 0
+	fi
+	if [ "$(uname -s)" = "Darwin" ]; then
+		for app_root in /Applications "${HOME}/Applications"; do
+			for app_rel in \
+				"Google Chrome.app/Contents/MacOS/Google Chrome" \
+				"Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary" \
+				"Chromium.app/Contents/MacOS/Chromium" \
+				"Brave Browser.app/Contents/MacOS/Brave Browser" \
+				"Microsoft Edge.app/Contents/MacOS/Microsoft Edge" \
+				"Arc.app/Contents/MacOS/Arc"; do
+				if [ -f "${app_root}/${app_rel}" ]; then
+					browser_path="${app_root}/${app_rel}"
+					return 0
+				fi
+			done
+		done
+	fi
+	for name in \
+		google-chrome \
+		google-chrome-stable \
+		chromium \
+		chromium-browser \
+		brave-browser \
+		microsoft-edge \
+		microsoft-edge-stable; do
+		if command -v "$name" >/dev/null 2>&1; then
+			browser_path=$(command -v "$name")
+			return 0
+		fi
+	done
+	return 1
+}
+
+report_system_deps() {
+	os_name=$(uname -s)
+	printf '\nDependency readiness:\n'
+	printf '  Core CLI, MCP server, and static Codeflow analysis: ready (zero external dependencies)\n'
+	if find_browser_binary; then
+		printf '  [OK] chromium-browser (%s)\n' "$browser_path"
+	else
+		printf '  [MISSING] chromium-browser — required for Web & Electron exploration and recording\n'
+		if [ "$os_name" = "Darwin" ]; then
+			printf '      install: brew install --cask chromium (or brew install --cask google-chrome)\n'
+		else
+			printf '      install: sudo apt-get update && sudo apt-get install -y chromium\n'
+		fi
+		printf '      or set FLOWSHOT_CHROME_BIN=/path/to/chrome, or attach with --cdp <ws-url>\n'
+	fi
+	if ffmpeg_path=$(command -v ffmpeg 2>/dev/null) && [ -n "$ffmpeg_path" ]; then
+		printf '  [OK] ffmpeg (%s)\n' "$ffmpeg_path"
+	else
+		printf '  [OPTIONAL] ffmpeg — only needed for MP4 clips and slow-mo; filmstrips still work via built-in CDP canvas\n'
+		if [ "$os_name" = "Darwin" ]; then
+			printf '      install: brew install ffmpeg\n'
+		else
+			printf '      install: sudo apt-get update && sudo apt-get install -y ffmpeg\n'
+		fi
+	fi
+}
+
 if [ "$FROM_SOURCE" -eq 1 ]; then
 	install_from_source
 else
@@ -468,6 +537,12 @@ case ":${PATH}:" in
 	printf "  export PATH=\"%s:\$PATH\"\n" "$INSTALL_DIR"
 	;;
 esac
+
+if doctor_out=$("$BIN_PATH" doctor 2>/dev/null); then
+	printf '\n%s\n' "$doctor_out"
+else
+	report_system_deps
+fi
 
 if [ "$MCP_REQUESTED" -eq 0 ]; then
 	printf '\nRegister the flowshot MCP server automatically:\n'
