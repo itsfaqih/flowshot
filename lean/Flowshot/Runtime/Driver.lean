@@ -1357,6 +1357,9 @@ private def sanitizeAdbInputText (s : String) : String :=
 /-- Native Android explorer driver (`--platform android|mobile`) using only Google's
     official Android SDK `adb` + `uiautomator`. -/
 def createAndroidAdbDriver (pkgId : String) (androidSerial? : Option String := none) : IO AppDriver := do
+  -- `adb shell` concatenates arguments through the device shell, so reject non-identifier package names.
+  if !Flowshot.Runtime.NativeRecorder.isValidDeviceId pkgId then
+    throw (IO.userError s!"Invalid Android package ID: `{pkgId}`")
   let cleanSerial? := androidSerial?.map (fun s => s.trimAscii.toString) |>.filter (!·.isEmpty)
   if let some s := cleanSerial? then
     if !Flowshot.Runtime.NativeRecorder.isValidDeviceId s then
