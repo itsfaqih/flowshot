@@ -82,6 +82,11 @@ document.getElementById("enter").onclick = () => {
 ${script}
 </script>`;
 
+const storyPage = `<!doctype html><title>Story</title><main><h1>Story</h1><button onclick="this.insertAdjacentHTML('afterend', '<ul><li>One</li></ul>')">Look</button></main><script>
+if (location.search === "?open") history.replaceState(null, "", "/story");
+else document.querySelector("main").inert = true;
+</script>`;
+
 const pages = new Map([
   [
     "/css-fade",
@@ -238,6 +243,14 @@ caches.has("copy").then((kept) => { m.innerHTML = kept ? "<h1>Kept</h1><nav>Read
   [
     "/poll",
     `<!doctype html><title>Poll</title><h1>Poll</h1><button onclick="fetch('/slow-answer').then(() => { location.href = '/portal'; })">Open portal</button><script>fetch("/never");</script>`,
+  ],
+  // Opened by its link it shows its content and shortens its address; opened by the short one, a gate
+  ["/gate-home", '<!doctype html><title>Home</title><h1>Home</h1><a href="/story?open">Story</a>'],
+  ["/story?open", storyPage],
+  ["/story", storyPage],
+  [
+    "/focus",
+    `<!doctype html><title>Focus</title><h1>Focus</h1><button onclick="document.title = document.hasFocus() ? 'focused' : 'not focused'; this.insertAdjacentHTML('afterend', '<ul><li>One</li></ul>')">Look</button>`,
   ],
   [
     "/refused",
@@ -557,6 +570,21 @@ const cases: readonly (readonly [string, () => Promise<void>])[] = [
       const poll = await explore("/poll");
       assert(locations(poll) === "/poll,/portal,/a", poll.stdout);
       assert(poll.qa.warnings.join().includes("/never"), poll.qa.warnings.join());
+    },
+  ],
+  [
+    "opens a page again by the address that led to it",
+    async () => {
+      const story = await crawl("/gate-home");
+      assert(story.qa.errors.length === 0, story.qa.errors.join());
+      assert(story.qa.discovered.length === 3, story.stdout);
+    },
+  ],
+  [
+    "gives the page the keyboard focus, as a person who uses it would",
+    async () => {
+      const focus = await explore("/focus");
+      assert(focus.qa.discovered[1]?.title === "focused", focus.stdout);
     },
   ],
   [

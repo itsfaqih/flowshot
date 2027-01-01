@@ -1093,6 +1093,8 @@ def CdpSession.open (sessionName? cdpUrl? : Option String := none)
     let _ ← session.call "Network.enable"
     let _ ← session.call "Log.enable"
     let _ ← session.call "DOM.enable"
+    -- Without the focus, a page is refused the clipboard and holds back what it does for its reader
+    let _ ← session.call "Emulation.setFocusEmulationEnabled" (Json.mkObj [("enabled", toJson true)])
     let _ ← session.call "Emulation.setDeviceMetricsOverride" (Json.mkObj [
       ("width", toJson viewportW),
       ("height", toJson viewportH),

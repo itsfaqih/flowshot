@@ -522,8 +522,9 @@ private def runTemplateCrawl (driver : AppDriver) (opts : ExploreOptions) : IO E
             let controls := ((safe snap.actions).filter (·.kind != "navigate")).map (·, false) ++
               ((safe revealed).filter (·.kind != "navigate")).map (·, true)
             if !controls.isEmpty then
+              -- The address that was followed: the page can have changed its own since
               clickPages := clickPages ++ [{
-                url := snap.url, title := snap.title, id := sid, depth := page.depth,
+                url, title := snap.title, id := sid, depth := page.depth,
                 replayPath := page.replayPath, controls }]
             -- Enqueue discovered links in deterministic DOM order
             if page.depth < opts.maxDepth then

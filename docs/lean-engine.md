@@ -58,5 +58,6 @@ Every software surface — **Web, Electron, Mobile, Desktop (Rune/AX), CLI, TUI,
 - **One list of controls** (`listControls()` in `Driver.lean`): exploring, recording and logging in find and press controls through it, and act through `performWebAction`. Never filter or number controls a second time.
 - **The page is left as it is**: requests, sockets and event streams are followed through the browser's own events (`Cdp.lean`), not by replacing `WebSocket` or `fetch` in the page.
 - **State identity**: the page's structure plus the names of its buttons, so that `Add` turning into `Remove` is a new state. Text alone is not part of it; `qa-report.json` lists those presses in `textOnlyChanges`.
+- **Opening a page again**: by the address that was followed, never by the one the page shows afterwards, which can lead somewhere else.
 - **Order**: links first, then controls in turns across the pages (`runTemplateCrawl`), and at most 4 presses of a control with the same name.
 - **Errors over silence**: a step, an option or a tool parameter that flowshot cannot use is an error. Nothing is dropped or replaced by a default.
