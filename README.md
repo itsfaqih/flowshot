@@ -1,4 +1,4 @@
-<img src="assets/icon.svg" width="64" height="64" alt="flowshot icon">
+<img src="assets/icon.png" width="96" height="96" alt="flowshot icon">
 
 # flowshot
 

@@ -1,4 +1,20 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#dc2626"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">F</text>
+  <defs>
+    <linearGradient id="b" x2="0" y2="1">
+      <stop stop-color="#0b1550"/>
+      <stop offset="1" stop-color="#040820"/>
+    </linearGradient>
+    <linearGradient id="s" gradientUnits="userSpaceOnUse" x1="0" y1="9" x2="0" y2="55">
+      <stop stop-color="#c4f3ff"/>
+      <stop offset="1" stop-color="#1f55ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#b)"/>
+  <g fill="url(#s)">
+    <path d="M7.30 20.36Q12.00 15.34 16.70 13.04V50.96Q12.00 48.66 7.30 43.64Z"/>
+    <path d="M17.30 9.83Q22.00 8.24 26.70 7.43V56.57Q22.00 55.76 17.30 54.17Z"/>
+    <path d="M27.30 6.55Q32.00 6.25 36.70 6.55V57.45Q32.00 57.75 27.30 57.45Z"/>
+    <path d="M37.30 7.43Q42.00 8.24 46.70 9.83V54.17Q42.00 55.76 37.30 56.57Z"/>
+    <path d="M47.30 13.04Q52.00 15.34 56.70 20.36V43.64Q52.00 48.66 47.30 50.96Z"/>
+  </g>
 </svg>
